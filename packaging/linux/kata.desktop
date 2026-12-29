@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kata
+GenericName=Word Processor
+Comment=Open-source Microsoft Word-compatible word processor written in pure Rust
+Exec=kata %F
+Icon=io.github.kata_editor.Kata
+Terminal=false
+Categories=Office;WordProcessor;
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.wordprocessingml.template;application/vnd.oasis.opendocument.text;application/rtf;text/markdown;
+StartupNotify=true

@@ -1,0 +1,21 @@
+[package]
+name = "kata-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fontique.workspace = true
+indexmap.workspace = true
+kata-model.workspace = true
+kata-primitives.workspace = true
+parley.workspace = true
+serde.workspace = true
+skrifa.workspace = true
+thiserror.workspace = true
+unicode-bidi.workspace = true
+unicode-linebreak.workspace = true
+unicode-segmentation.workspace = true

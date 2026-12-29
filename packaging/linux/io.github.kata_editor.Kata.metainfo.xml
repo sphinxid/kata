@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kata_editor.Kata</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Kata</name>
+  <summary>Open-source Microsoft Word-compatible word processor in pure Rust</summary>
+  <description>
+    <p>
+      Kata is a cross-platform desktop word processor built in 100% pure Rust with true WYSIWYG
+      pagination, lossless OOXML (.docx/.dotx) fidelity, vector PDF export, OMML math equations,
+      Track Changes, threaded comments, and a headless MCP server (kata-mcp).
+    </p>
+  </description>
+  <launchable type="desktop-id">kata.desktop</launchable>
+  <provides>
+    <binary>kata</binary>
+    <binary>kata-mcp</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-29"/>
+  </releases>
+</component>

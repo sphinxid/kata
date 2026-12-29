@@ -1,0 +1,27 @@
+[package]
+name = "kata-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arboard.workspace = true
+fax.workspace = true
+image.workspace = true
+kata-layout.workspace = true
+kata-model.workspace = true
+kata-ooxml.workspace = true
+kata-primitives.workspace = true
+krilla.workspace = true
+lopdf.workspace = true
+pulldown-cmark.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+skrifa.workspace = true
+thiserror.workspace = true
+zip.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "kata-ooxml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap.workspace = true
+kata-model.workspace = true
+kata-primitives.workspace = true
+quick-xml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zip.workspace = true

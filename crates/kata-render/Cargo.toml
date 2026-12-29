@@ -1,0 +1,20 @@
+[package]
+name = "kata-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+image.workspace = true
+kata-layout.workspace = true
+kata-primitives.workspace = true
+peniko.workspace = true
+png.workspace = true
+thiserror.workspace = true
+vello.workspace = true
+vello_cpu.workspace = true
+wgpu.workspace = true

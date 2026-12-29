@@ -1,0 +1,106 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kata-primitives",
+    "crates/kata-model",
+    "crates/kata-ooxml",
+    "crates/kata-layout",
+    "crates/kata-review",
+    "crates/kata-io",
+    "crates/kata-render",
+    "crates/kata-ui",
+    "crates/kata-app",
+    "crates/kata-mcp",
+    "crates/kata-test-harness",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kata-editor/kata"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+return_self_not_must_use = "allow"
+many_single_char_names = "allow"
+similar_names = "allow"
+
+[workspace.dependencies]
+kata-primitives = { path = "crates/kata-primitives" }
+kata-model = { path = "crates/kata-model" }
+kata-ooxml = { path = "crates/kata-ooxml" }
+kata-layout = { path = "crates/kata-layout" }
+kata-review = { path = "crates/kata-review" }
+kata-io = { path = "crates/kata-io" }
+kata-render = { path = "crates/kata-render" }
+kata-ui = { path = "crates/kata-ui" }
+kata-app = { path = "crates/kata-app" }
+kata-mcp = { path = "crates/kata-mcp" }
+kata-test-harness = { path = "crates/kata-test-harness" }
+
+accesskit = "0.25"
+accesskit_winit = "0.34"
+arboard = "3.7"
+base64 = "0.22"
+bytemuck = "1.25"
+cargo_metadata = "0.19"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive"] }
+crc32fast = "1.5"
+criterion = "0.8"
+fontique = { version = "0.14", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+indexmap = { version = "2.15", features = ["serde"] }
+insta = { version = "1.49", features = ["yaml", "json"] }
+fax = "0.2"
+krilla = "0.8"
+lopdf = "0.48"
+parley = { version = "0.14", default-features = false, features = ["std"] }
+peniko = "0.6"
+png = "0.18"
+proptest = "1.12"
+pulldown-cmark = "0.13"
+quick-xml = "0.43"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+skrifa = "0.50"
+slotmap = { version = "1.1", features = ["serde"] }
+smallvec = { version = "1.15", features = ["serde"] }
+softbuffer = "0.4"
+taffy = "0.17"
+tempfile = "3.20"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+unicode-segmentation = "1.14"
+vello = "0.12"
+vello_cpu = { version = "0.5", default-features = false, features = ["std", "png", "text", "u8_pipeline", "multithreading"] }
+wgpu = "30.0"
+winit = "0.30"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

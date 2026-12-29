@@ -1,0 +1,68 @@
+use kata_model::{ImageCrop, ObjectTransform};
+use kata_primitives::{Color, HalfPt, RectTwip, Twip};
+use serde::{Deserialize, Serialize};
+
+use crate::fonts::FontId;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PositionedGlyph {
+    pub glyph_id: u32,
+    pub x_offset: Twip,
+    pub y_offset: Twip,
+    pub advance: Twip,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawCommand {
+    FillRect {
+        rect: RectTwip,
+        color: Color,
+    },
+    StrokeLine {
+        x0: Twip,
+        y0: Twip,
+        x1: Twip,
+        y1: Twip,
+        width: Twip,
+        dashed: bool,
+        dotted: bool,
+        color: Color,
+    },
+    DrawGlyphRun {
+        font_id: FontId,
+        font_size: HalfPt,
+        origin_x: Twip,
+        baseline_y: Twip,
+        color: Color,
+        text: String,
+        glyphs: Vec<PositionedGlyph>,
+    },
+    DrawImage {
+        media_id: String,
+        /// Unrotated frame; `transform` turns and mirrors it about its centre.
+        dest: RectTwip,
+        crop: ImageCrop,
+        #[serde(default)]
+        transform: ObjectTransform,
+    },
+    /// Turns everything up to the matching `PopTransform` about the centre of `frame`.
+    PushTransform {
+        frame: RectTwip,
+        transform: ObjectTransform,
+    },
+    PopTransform,
+    PushClip(RectTwip),
+    PopClip,
+}
+
+/// Platform-independent vector display list for one paginated page.
+/// Consumed identically by GPU `vello`, software `vello_cpu`, PDF `krilla`, and OS print.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageDisplayList {
+    pub page_index: usize,
+    pub width: Twip,
+    pub height: Twip,
+    pub commands: Vec<DrawCommand>,
+}

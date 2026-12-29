@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+tests/golden_images/*.actual.png
+tests/golden_images/*.diff.png
+*.kata-wal
+*.kata.tmp
