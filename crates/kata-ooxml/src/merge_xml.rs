@@ -215,19 +215,7 @@ pub(crate) fn read(settings: &str, source: Option<&str>) -> Option<MergeSettings
             _ => out.extras.push(node.outer.to_string()),
         }
     }
-    let source = source.unwrap_or("");
-    let path = source.strip_prefix("file:///").map_or_else(
-        || source.to_string(),
-        |p| {
-            // `C:\...` has no slash in front.
-            if p.as_bytes().get(1) == Some(&b':') {
-                p.to_string()
-            } else {
-                format!("/{p}")
-            }
-        },
-    );
-    out.source = percent_decoded(&path);
+    out.source = file_path(source.unwrap_or(""));
     if out.table == out.source {
         out.table.clear();
     }
@@ -260,10 +248,36 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
+/// The file that the address of a relationship means.
+fn file_path(address: &str) -> String {
+    let Some(rest) = address.strip_prefix("file://") else {
+        return percent_decoded(address);
+    };
+    let path = percent_decoded(rest);
+    match path.strip_prefix('/') {
+        // `C:\...` has no slash in front, and Windows writes paths the other way.
+        Some(p) if p.as_bytes().get(1) == Some(&b':') => p.replace('/', "\\"),
+        Some(_) => path,
+        // A file on another computer: `\\server\folder\...`
+        None => format!("//{path}").replace('/', "\\"),
+    }
+}
+
 /// The address of a file for a relationship.
 pub(crate) fn file_address(path: &str) -> String {
-    let mut out = String::from("file:///");
-    for b in path.trim_start_matches('/').replace('\\', "/").bytes() {
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        path.replace('\\', "/")
+    };
+    let mut out = String::from(if path.starts_with("//") {
+        "file:"
+    } else if path.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for b in path.bytes() {
         if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) {
             out.push(char::from(b));
         } else {
@@ -363,10 +377,14 @@ mod tests {
         };
         read_query(&write_query(&m), &mut back);
         assert_eq!(back, m);
-        assert_eq!(
-            percent_decoded(&file_address("/tmp/my people.csv")),
-            "file:///tmp/my people.csv"
-        );
+        for (path, address) in [
+            ("/tmp/my people.csv", "file:///tmp/my%20people.csv"),
+            (r"C:\Data\people.csv", "file:///C:/Data/people.csv"),
+            (r"\\server\lists\a.csv", "file://server/lists/a.csv"),
+        ] {
+            assert_eq!(file_address(path), address);
+            assert_eq!(file_path(address), path);
+        }
         // What Word writes
         let mut word = MergeSettings::default();
         let query = "SELECT * FROM `Office Address List`  WHERE ((`City` = 'Rome' AND `City` IS NOT NULL )) ORDER BY `City` ASC";

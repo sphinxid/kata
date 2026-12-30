@@ -141,7 +141,10 @@ impl Abandoned {
 
     /// Keeps unreadable data for support without offering it again.
     pub fn set_aside(self) {
-        let _ = std::fs::rename(&self.dir, self.dir.with_extension("damaged"));
+        let Self { dir, _lock: lock } = self;
+        // Windows does not rename a folder with an open file in it.
+        drop(lock);
+        let _ = std::fs::rename(&dir, dir.with_extension("damaged"));
     }
 }
 
