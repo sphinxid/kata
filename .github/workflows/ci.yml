@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# The tests only read the code.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # A fixed version, so that a new Rust with new rules does not stop a build.
