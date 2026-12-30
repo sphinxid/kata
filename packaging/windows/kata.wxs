@@ -36,7 +36,7 @@
       <Component Id="KataMcp" Guid="*" Win64="yes">
         <File Id="kata_mcp.exe" Source="$(var.Files)\kata-mcp.exe" KeyPath="yes" />
       </Component>
-      <Component Id="Licenses" Guid="*" Win64="yes">
+      <Component Id="Licenses" Guid="A5A6C7DE-D3B1-4E13-8972-26CCE2772820" Win64="yes">
         <File Id="LICENSE_MIT" Source="$(var.Files)\LICENSE-MIT" KeyPath="yes" />
         <File Id="LICENSE_APACHE" Source="$(var.Files)\LICENSE-APACHE" />
         <File Id="LICENSE_ICONS" Source="$(var.Files)\LICENSE-ICONS" />
