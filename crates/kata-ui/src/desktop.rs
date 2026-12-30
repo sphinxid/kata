@@ -2,15 +2,18 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kata_render::{CpuPageRenderer, RenderBackend, resolve_runtime_backend};
+use accesskit_winit::{Adapter, Event as AidEvent, WindowEvent as AidWindowEvent};
+use kata_render::CpuPageRenderer;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::controller::{AppController, DragMode, Modifiers, UiEvent, UiKey};
+use crate::graphics::{CardState, Graphics};
+use crate::screen::{Screen, first_size};
 use crate::widgets::{ActivePopover, HitTarget, UiRect, WidgetAction};
 use crate::workspace::{KeeperMaker, Shell, WindowKey, Workspace};
 
@@ -19,9 +22,13 @@ struct Pane {
     key: WindowKey,
     renderer: CpuPageRenderer,
     window: Rc<Window>,
+    screen: Screen,
+    /// Screen readers and other aids of the system
+    aids: Adapter,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     surface_size: (u32, u32),
     modifiers: ModifiersState,
+    /// In the units of Kata, as all places here
     cursor_pos: (f32, f32),
     last_click_time: Instant,
     last_click_pos: (f32, f32),
@@ -43,6 +50,8 @@ struct Pane {
 struct DesktopApp {
     space: Workspace,
     panes: Vec<Pane>,
+    proxy: EventLoopProxy<AidEvent>,
+    graphics: Graphics,
 }
 
 impl Pane {
@@ -103,12 +112,13 @@ impl Pane {
         hover_changed
     }
 
-    fn redraw(&mut self, ctrl: &mut AppController) {
+    fn redraw(&mut self, ctrl: &mut AppController, graphics: &mut Graphics) {
+        graphics.follow(ctrl.settings.look.graphics_card);
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        let w = ctrl.viewport_width.max(1);
-        let h = ctrl.viewport_height.max(1);
+        let screen = self.screen;
+        let (w, h) = (screen.width, screen.height);
         if self.surface_size != (w, h)
             && let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h))
         {
@@ -116,24 +126,46 @@ impl Pane {
             self.surface_size = (w, h);
         }
         if let Ok(mut buf) = surface.buffer_mut() {
-            let (hits, canvas_rect) = ctrl.render_frame_into_xrgb(&mut self.renderer, &mut buf);
+            let renderer = &mut self.renderer;
+            let (_, hits, canvas_rect) =
+                ctrl.draw_frame(|frame| graphics.draw(renderer, &screen.frame(frame), &mut buf));
             let _ = buf.present();
             self.cached_hits = hits;
             self.cached_canvas = canvas_rect;
             let (x, y) = self.cursor_pos;
             self.last_hover_idx = self.cached_hits.iter().rposition(|h| h.rect.contains(x, y));
         }
+        let state = graphics.state();
+        if ctrl.graphics != state {
+            if let CardState::Failed(_) = state {
+                ctrl.say(state.describe());
+                self.window.request_redraw();
+            }
+            ctrl.graphics = state;
+        }
+    }
+
+    /// Takes over the size of the window and the scaling of the system.
+    fn fit(&mut self, ctrl: &mut AppController, size: PhysicalSize<u32>, scale: f64) {
+        self.screen = Screen::new(size.width, size.height, scale);
+        let (width, height) = self.screen.units();
+        ctrl.handle_event(UiEvent::Resize { width, height });
+        self.window.request_redraw();
+    }
+
+    fn describe(&mut self, ctrl: &AppController) {
+        let screen = self.screen;
+        self.aids
+            .update_if_active(|| screen.described(ctrl.build_accesskit_tree()));
     }
 
     /// Passes what the user does on to the controller, which shows this window.
     fn handle(&mut self, ctrl: &mut AppController, event: WindowEvent) {
         match event {
-            WindowEvent::Resized(size) => {
-                ctrl.handle_event(UiEvent::Resize {
-                    width: size.width,
-                    height: size.height,
-                });
-                self.window.request_redraw();
+            WindowEvent::Resized(size) => self.fit(ctrl, size, self.window.scale_factor()),
+            // Another scaling was chosen, or the window came to another screen.
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.fit(ctrl, self.window.inner_size(), scale_factor);
             }
             WindowEvent::ModifiersChanged(m) => {
                 let next = m.state();
@@ -167,7 +199,8 @@ impl Pane {
                 self.window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_pos = (position.x as f32, position.y as f32);
+                let screen = self.screen;
+                self.cursor_pos = (screen.to_units(position.x), screen.to_units(position.y));
                 ctrl.handle_event(UiEvent::PointerMove {
                     x: self.cursor_pos.0,
                     y: self.cursor_pos.1,
@@ -184,7 +217,8 @@ impl Pane {
             }
             // Only pens tell how hard they press. Other touches come as clicks as well.
             WindowEvent::Touch(touch) if ctrl.ink.tool.is_some() => {
-                let (x, y) = (touch.location.x as f32, touch.location.y as f32);
+                let (screen, at) = (self.screen, touch.location);
+                let (x, y) = (screen.to_units(at.x), screen.to_units(at.y));
                 self.cursor_pos = (x, y);
                 ctrl.ink.force = touch.force.map(|f| f.normalized() as f32);
                 ctrl.handle_event(match touch.phase {
@@ -255,7 +289,7 @@ impl Pane {
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                    MouseScrollDelta::PixelDelta(p) => self.screen.to_units(p.y),
                 };
                 if map_mods(self.modifiers).primary() {
                     ctrl.handle_event(UiEvent::ZoomWheel { delta: dy });
@@ -380,30 +414,38 @@ impl DesktopApp {
         let Some(ctrl) = self.space.enter(key) else {
             return;
         };
+        let on = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next());
+        let on = on.map(|m| Screen::new(m.size().width, m.size().height, m.scale_factor()));
+        let wanted = (
+            ctrl.viewport_width.min(1_600),
+            ctrl.viewport_height.min(1_000),
+        );
+        let (width, height) = first_size(wanted, on);
         let attrs = WindowAttributes::default()
             .with_title(title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                ctrl.viewport_width.min(1_600),
-                ctrl.viewport_height.min(1_000),
-            ));
+            // Screen readers must be told about it before it shows.
+            .with_visible(false)
+            .with_inner_size(winit::dpi::LogicalSize::new(width, height));
         let Ok(win) = event_loop.create_window(attrs) else {
             return;
         };
-        let phys = win.inner_size();
-        ctrl.handle_event(UiEvent::Resize {
-            width: phys.width.max(320),
-            height: phys.height.max(240),
-        });
+        let aids = Adapter::with_event_loop_proxy(event_loop, &win, self.proxy.clone());
+        win.set_visible(true);
+        let size = win.inner_size();
+        let scale = win.scale_factor();
         win.set_ime_allowed(true);
         let win = Rc::new(win);
         let context = softbuffer::Context::new(Rc::clone(&win)).ok();
         let surface = context.and_then(|c| softbuffer::Surface::new(&c, Rc::clone(&win)).ok());
-        win.request_redraw();
         let now = Instant::now();
-        self.panes.push(Pane {
+        let mut pane = Pane {
             key,
             renderer: CpuPageRenderer::new_desktop(),
             window: win,
+            screen: Screen::new(size.width, size.height, scale),
+            aids,
             surface,
             surface_size: (0, 0),
             modifiers: ModifiersState::empty(),
@@ -421,7 +463,9 @@ impl DesktopApp {
             alt_solo_pending: false,
             focused: true,
             before: None,
-        });
+        };
+        pane.fit(ctrl, size, scale);
+        self.panes.push(pane);
     }
 
     fn pane(&mut self, key: WindowKey) -> Option<&mut Pane> {
@@ -464,7 +508,7 @@ impl DesktopApp {
     }
 }
 
-impl ApplicationHandler for DesktopApp {
+impl ApplicationHandler<AidEvent> for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.panes.is_empty() {
             for key in self.space.keys() {
@@ -508,6 +552,7 @@ impl ApplicationHandler for DesktopApp {
         let Some(pane) = self.panes.iter_mut().find(|p| p.window.id() == id) else {
             return;
         };
+        pane.aids.process_event(&pane.window, &event);
         let key = pane.key;
         if event == WindowEvent::CloseRequested {
             let desk = pane.desk();
@@ -522,7 +567,8 @@ impl ApplicationHandler for DesktopApp {
         };
         if event == WindowEvent::RedrawRequested {
             pane.sync_window_title(&title);
-            pane.redraw(ctrl);
+            pane.redraw(ctrl, &mut self.graphics);
+            pane.describe(ctrl);
             return;
         }
         pane.handle(ctrl, event);
@@ -530,6 +576,35 @@ impl ApplicationHandler for DesktopApp {
         let desk = pane.desk();
         let orders = self.space.settle(key, desk);
         self.obey(event_loop, orders);
+    }
+
+    /// A screen reader or another aid wants to know or do something.
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AidEvent) {
+        let Some(pane) = self
+            .panes
+            .iter_mut()
+            .find(|p| p.window.id() == event.window_id)
+        else {
+            return;
+        };
+        let key = pane.key;
+        let Some(ctrl) = self.space.enter(key) else {
+            return;
+        };
+        match event.window_event {
+            AidWindowEvent::InitialTreeRequested => {
+                pane.describe(ctrl);
+            }
+            AidWindowEvent::ActionRequested(request) => {
+                if ctrl.do_accesskit_action(&request) {
+                    pane.window.request_redraw();
+                    let desk = pane.desk();
+                    let orders = self.space.settle(key, desk);
+                    self.obey(event_loop, orders);
+                }
+            }
+            AidWindowEvent::AccessibilityDeactivated => {}
+        }
     }
 }
 
@@ -586,9 +661,10 @@ pub fn run_desktop_app(
     mut controller: AppController,
     keepers: Option<KeeperMaker>,
 ) -> Result<(), String> {
-    let backend = resolve_runtime_backend(RenderBackend::select_default());
-    tracing::info!("Starting Kata desktop shell (resolved backend: {backend:?})");
-    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    tracing::info!("Starting Kata desktop shell");
+    let event_loop = EventLoop::<AidEvent>::with_user_event()
+        .build()
+        .map_err(|e| e.to_string())?;
     if controller.current_file.is_none() {
         controller.use_document_folder();
     }
@@ -599,6 +675,8 @@ pub fn run_desktop_app(
             ctrl.refresh_spellcheck();
         }),
         panes: Vec::new(),
+        proxy: event_loop.create_proxy(),
+        graphics: Graphics::default(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.space.finish();

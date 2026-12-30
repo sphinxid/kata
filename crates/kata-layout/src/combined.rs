@@ -42,6 +42,7 @@ fn line(
                 byte_start: 0,
                 byte_end: c.len_utf8(),
             }],
+            shaped: Vec::new(),
         });
         x += advance + extra;
     }

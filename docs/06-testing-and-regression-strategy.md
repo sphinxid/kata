@@ -33,9 +33,9 @@ The tests that need several crates are in `crates/kata-test-harness/tests`:
 |---|---|
 | Ribbon, commands, dialogs | `ribbon_buttons`, `word_commands`, `word_parity`, `word_ui_interactive`, `dialogs`, `popup_scrolling`, `colors` |
 | Files and printing | `file_page`, `file_screen`, `print_page`, `protection`, `save_fidelity`, `ooxml_interop` |
-| Text and review | `copy_paste`, `paragraphs_everywhere`, `references`, `tracking`, `outline`, `undo_everything`, `mailings`, `content_controls` |
+| Text and review | `scripts`, `copy_paste`, `paragraphs_everywhere`, `references`, `tracking`, `outline`, `undo_everything`, `mailings`, `content_controls` |
 | Tables and objects | `tables`, `picture_editing`, `shape_editing`, `object_transform`, `object_persistence`, `charts`, `smart_art`, `ink`, `equations`, `embedded` |
-| Views and windows | `views`, `windows`, `ui_e2e_and_recovery` |
+| Views and windows | `views`, `windows`, `ui_e2e_and_recovery`, `screen_readers`, `graphics_card`, `scaling` |
 | PDF and other formats | `pdf_import`, `pdf_import_forms`, `io_pdf_and_converters` |
 | Numbered cases of the first phases | `phase4_*`, `phase5_*`, `phase6_*`, see [07](07-deep-test-cases-catalog.md) |
 

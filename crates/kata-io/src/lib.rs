@@ -8,6 +8,7 @@ pub mod odt;
 pub mod pdf;
 pub mod pdf_import;
 pub mod print;
+mod print_windows;
 mod recipients;
 pub mod rtf;
 pub mod svg;
@@ -30,7 +31,10 @@ pub use markdown::{export_markdown, import_markdown, import_markdown_near};
 pub use odt::{export_odt_bytes, import_odt_bytes};
 pub use pdf::{export_pdf_bytes, export_pdf_file};
 pub use pdf_import::{PdfImport, import_pdf_bytes, is_pdf};
-pub use print::{PrintJobOptions, PrintPaper, Printer, Sides, list_printers, print_pdf};
+pub use print::{
+    PRINTS_PICTURES, PrintJobOptions, PrintPaper, PrintedPage, Printer, Sides, arrangement,
+    list_printers, print_pages, print_pdf,
+};
 pub use recipients::{
     NamedList, parse_csv_list, parse_json_list, read_recipient_lists, write_csv_list,
 };
@@ -87,6 +91,18 @@ fn windows_1252(byte: u8) -> char {
         0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
         _ => char::from(byte),
     }
+}
+
+/// Shows a document with the fonts that its file brings along. Those of the document before go.
+pub fn use_embedded_fonts(doc: &kata_model::Document, engine: &mut kata_layout::LayoutEngine) {
+    let fonts = kata_ooxml::embedded_fonts(doc);
+    if fonts.is_empty() && !engine.fonts().has_document_fonts() {
+        return;
+    }
+    let faces = fonts
+        .into_iter()
+        .map(|f| (f.family, f.bold, f.italic, f.bytes));
+    engine.fonts_mut().set_document_fonts(faces);
 }
 
 /// Opens any supported document format (`.docx`, `.dotx`, `.doc`, `.odt`, `.rtf`, `.md`, `.html`,

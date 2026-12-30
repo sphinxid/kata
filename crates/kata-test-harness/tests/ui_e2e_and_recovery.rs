@@ -173,9 +173,10 @@ fn tc_ui_006_accesskit_tree_verification() {
     let mut app = TestApp::new_blank();
     app.type_text("Accessible Kata Text");
     let update = app.ctrl.build_accesskit_tree();
-    assert!(update.nodes.len() >= 4);
-    let doc_node = &update.nodes[3].1;
-    assert_eq!(doc_node.value(), Some("Accessible Kata Text"));
+    let line =
+        |(_, n): &&(accesskit::NodeId, accesskit::Node)| n.role() == accesskit::Role::TextRun;
+    let line = update.nodes.iter().find(line).unwrap();
+    assert_eq!(line.1.value(), Some("Accessible Kata Text\n"));
 }
 
 /// TC-REC-001, TC-REC-002 & TC-REC-003: WAL Crash Recovery, Torn-Tail Truncation & Atomic Save

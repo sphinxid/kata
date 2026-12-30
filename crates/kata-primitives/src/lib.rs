@@ -5,6 +5,18 @@ use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Lets a program without a window of its own run without one on Windows, where it would show an
+/// empty black one for a moment.
+pub fn without_console(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Exact 1/20th of a typographic point (`1 inch = 1440 Twips`, `1 pt = 20 Twips`).
 /// All document layout geometry uses integer Twips to prevent floating-point drift.
 #[derive(

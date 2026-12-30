@@ -1,4 +1,5 @@
-//! Printing through the print system of the computer (CUPS on Linux and macOS).
+//! Printing through the print system of the computer: CUPS on Linux and macOS, which takes a PDF,
+//! and that of Windows, which takes pictures.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -44,6 +45,36 @@ pub struct PrintJobOptions {
     /// 1, 2, 4, 6, 9 or 16.
     pub pages_per_sheet: u8,
     pub paper: PrintPaper,
+    /// Windows writes what the printer would get into this file.
+    pub to_file: Option<PathBuf>,
+}
+
+/// A page as a picture, with its size in points.
+#[derive(Clone, Debug)]
+pub struct PrintedPage {
+    pub png: Vec<u8>,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Whether pages have to be pictures, for [`print_pages`], and not a PDF for [`print_pdf`].
+pub const PRINTS_PICTURES: bool = cfg!(windows);
+
+/// Columns and rows of the pages on a sheet, and whether the sheet lies when the pages stand.
+pub fn arrangement(per_sheet: u8, upright: bool) -> (usize, usize, bool) {
+    let (columns, rows, turned) = match per_sheet {
+        2 => (2, 1, true),
+        4 => (2, 2, false),
+        6 => (3, 2, true),
+        9 => (3, 3, false),
+        16 => (4, 4, false),
+        _ => (1, 1, false),
+    };
+    if upright {
+        (columns, rows, turned)
+    } else {
+        (rows, columns, turned)
+    }
 }
 
 impl Default for PrintJobOptions {
@@ -57,6 +88,7 @@ impl Default for PrintJobOptions {
             color: true,
             pages_per_sheet: 1,
             paper: PrintPaper::Printer,
+            to_file: None,
         }
     }
 }
@@ -127,20 +159,27 @@ fn find_program(name: &str) -> Option<PathBuf> {
 }
 
 fn command(name: &str) -> Result<Command, IoError> {
-    let program = if cfg!(windows) {
-        None
-    } else {
-        find_program(name)
-    };
     let missing = || IoError::Print("this computer has no print system that Kata can use".into());
-    let mut command = Command::new(program.ok_or_else(missing)?);
+    let mut command = Command::new(find_program(name).ok_or_else(missing)?);
     // The answers are read by a program.
     command.env("LC_ALL", "C").stdin(Stdio::null());
     Ok(command)
 }
 
+/// Prints pages that are made as pictures one after the other.
+pub fn print_pages(
+    count: usize,
+    page: &mut dyn FnMut(usize) -> Result<PrintedPage, IoError>,
+    options: &PrintJobOptions,
+) -> Result<(), IoError> {
+    crate::print_windows::print_pages(count, page, options)
+}
+
 /// Lists the printers, the default one marked. Asks the network, so it can take a while.
 pub fn list_printers() -> Result<Vec<Printer>, IoError> {
+    if cfg!(windows) {
+        return crate::print_windows::list_printers();
+    }
     let ask = |arguments: &[&str]| -> Result<String, IoError> {
         let output = command("lpstat")?.args(arguments).output()?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -210,6 +249,7 @@ mod tests {
                 width: 842,
                 height: 595,
             },
+            to_file: None,
         };
         assert_eq!(
             lp_arguments(&options).join(" "),

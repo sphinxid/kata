@@ -909,6 +909,9 @@ fn show(
         let Some(text) = text else {
             if replacement.is_none() {
                 items.unknown_chars += 1;
+            } else if let Some(whole) = items.chars.last_mut().filter(|c| (c.y - y).abs() < 0.01) {
+                // One of several glyphs for the same text, which is as wide as all of them.
+                whole.x1 = whole.x1.max(x + ink);
             }
             continue;
         };

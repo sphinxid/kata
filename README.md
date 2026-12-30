@@ -4,7 +4,7 @@
 edits and saves Microsoft Word `.docx` files and looks and works much like Word: the same ribbon, the
 same shortcuts, real pages.
 
-> **Status: before the first release (0.1.0).** Of 529 features of Word, Kata has 497 fully and 17 in
+> **Status: before the first release (0.1.0).** Of 529 features of Word, Kata has 498 fully and 16 in
 > part; 15 are missing. The [comparison with Word](docs/10-word-parity-check.md) lists every one.
 
 ## What it can do
@@ -18,6 +18,9 @@ same shortcuts, real pages.
 - **Review**: tracked changes, comments with replies, compare and combine, spelling and simple grammar
   checks, thesaurus, document protection and passwords.
 - **Mail merge**: letters, envelopes, labels and directories from Excel, CSV, Word or web page lists.
+- **Languages**: right-to-left text and scripts whose letters join or change shape, such as Arabic,
+  Devanagari and Thai; ligatures and kerning; fonts that are embedded in a Word file.
+- **Screen readers** get every button, dialog and menu and the text with the cursor.
 - **Safe work**: unsaved work comes back after a crash, AutoSave, copies of earlier versions.
 
 ### Files
@@ -33,12 +36,9 @@ Parts of a Word file that Kata does not know, such as macros, are kept and saved
 
 ### Not there yet
 
-- Printing from Windows. Export a PDF there and print that. Linux and macOS print through CUPS.
-- Screen readers: Kata describes its window for them, but is not connected to the system yet.
 - Other languages for the menus; they are in English.
-- The window is drawn by the processor. Drawing by the graphics card is planned.
-- Letters that join or change shape are handled for Arabic only. Scripts such as Devanagari and Thai
-  are shown letter by letter, and there is no kerning and there are no ligatures.
+- Printing on Windows and the use with screen readers are new and have not been tried with many
+  printers and screen readers yet.
 - The features marked "no" in the [comparison](docs/10-word-parity-check.md), such as sharing online,
   translation, macros and 3D models.
 

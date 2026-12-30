@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use kata_primitives::{HalfPt, Twip};
@@ -17,6 +18,10 @@ use crate::system_fonts::SystemFonts;
 
 /// Font ids from here on are positions in the list of installed fonts.
 const INSTALLED_BASE: u32 = 1 << 24;
+/// Font ids from here on belong to fonts that came with a document. They are never used again for
+/// another font, because what is drawn is remembered by them.
+const DOCUMENT_BASE: u32 = 1 << 28;
+static NEXT_DOCUMENT_FONT: AtomicU32 = AtomicU32::new(DOCUMENT_BASE);
 
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -60,6 +65,8 @@ pub struct LoadedFont {
     ascii_metrics: Arc<[(u32, f32); 128]>,
     /// Lazy cache for non-ASCII `(glyph_id, unscaled_advance_units)` so `skrifa::FontRef` is never re-parsed per char.
     non_ascii_cache: Arc<RwLock<HashMap<char, (u32, f32)>>>,
+    shaping: Arc<OnceLock<Option<harfrust::Font>>>,
+    joins_arabic: Arc<OnceLock<bool>>,
 }
 
 impl LoadedFont {
@@ -99,7 +106,26 @@ impl LoadedFont {
             },
             ascii_metrics: Arc::new(ascii),
             non_ascii_cache: Arc::new(RwLock::new(HashMap::new())),
+            shaping: Arc::default(),
+            joins_arabic: Arc::default(),
         })
+    }
+
+    /// The font as it is needed for shaping. It is only read for text that needs it.
+    pub(crate) fn for_shaping(&self) -> Option<&harfrust::Font> {
+        self.shaping
+            .get_or_init(|| {
+                let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::clone(&self.bytes) as _;
+                harfrust::Font::new(bytes, self.index)
+            })
+            .as_ref()
+    }
+
+    /// Whether the font itself knows how the letters of Arabic join.
+    pub(crate) fn joins_arabic(&self) -> bool {
+        *self
+            .joins_arabic
+            .get_or_init(|| crate::shaping::joins_arabic(&self.bytes, self.index))
     }
 }
 
@@ -109,6 +135,8 @@ pub struct FontDatabase {
     mode: FontMode,
     fonts: Vec<LoadedFont>,
     lookup: BTreeMap<FontStyleKey, FontId>,
+    /// Fonts that the shown document brings along.
+    document: Vec<LoadedFont>,
 }
 
 impl FontDatabase {
@@ -117,6 +145,7 @@ impl FontDatabase {
             mode,
             fonts: Vec::new(),
             lookup: BTreeMap::new(),
+            document: Vec::new(),
         };
         db.load_bundled_fonts();
         if mode == FontMode::SystemWithFallback {
@@ -134,6 +163,34 @@ impl FontDatabase {
     /// `~/.local/share/kata/fonts`, and OS-installed multilingual fallback fonts (Arabic/CJK/etc.).
     pub fn system_with_fallback() -> Self {
         Self::new(FontMode::SystemWithFallback)
+    }
+
+    pub fn has_document_fonts(&self) -> bool {
+        !self.document.is_empty()
+    }
+
+    /// Takes the fonts of a document instead of those of the one before: family, bold, italic and
+    /// the font itself. Damaged ones are left out.
+    pub fn set_document_fonts(
+        &mut self,
+        fonts: impl IntoIterator<Item = (String, bool, bool, Vec<u8>)>,
+    ) {
+        self.document = fonts
+            .into_iter()
+            .filter_map(|(family, bold, italic, bytes)| {
+                let id = FontId(NEXT_DOCUMENT_FONT.fetch_add(1, Ordering::Relaxed));
+                LoadedFont::new(id, &family, (bold, italic), bytes, 0)
+            })
+            .collect();
+    }
+
+    /// The font of the document for a family, in the closest style that it has.
+    fn document_font(&self, family: &str, bold: bool, italic: bool) -> Option<FontId> {
+        self.document
+            .iter()
+            .filter(|f| f.family.to_lowercase() == family)
+            .min_by_key(|f| (f.bold != bold, f.italic != italic))
+            .map(|f| f.id)
     }
 
     pub fn mode(&self) -> FontMode {
@@ -249,7 +306,7 @@ impl FontDatabase {
     pub fn loaded_families(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
-        for f in &self.fonts {
+        for f in self.fonts.iter().chain(&self.document) {
             if seen.insert(f.family.to_ascii_lowercase()) {
                 out.push(f.family.clone());
             }
@@ -541,13 +598,18 @@ impl FontDatabase {
             "courier new" | "courier" => Some("cousine"),
             _ => None,
         };
+        // An installed font is complete, while a document often has only the letters it uses.
         find(&name)
+            .or_else(|| self.document_font(&name, bold, italic))
             .or_else(|| find(alias?))
             .or_else(|| find(Self::canonical_family(&name)))
             .unwrap_or(FontId(0))
     }
 
     pub fn get(&self, id: FontId) -> Option<&LoadedFont> {
+        if id.0 >= DOCUMENT_BASE {
+            return self.document.iter().find(|f| f.id == id);
+        }
         let Some(place) = id.0.checked_sub(INSTALLED_BASE) else {
             return self.fonts.get(id.0 as usize);
         };
@@ -663,8 +725,18 @@ impl FontDatabase {
         ch: char,
     ) -> (FontId, u32, Twip) {
         let (gid, adv) = self.measure_char(primary, size, ch);
-        if gid != 0 || (ch as u32) < 128 || ch.is_whitespace() || ch.is_control() {
+        if gid != 0 || ch.is_whitespace() || ch.is_control() {
             return (primary, gid, adv);
+        }
+        if ch.is_ascii() {
+            // Only the font of a document can be without a Latin letter that others have.
+            if primary.0 < DOCUMENT_BASE {
+                return (primary, gid, adv);
+            }
+            let family = self.get(primary).map_or("", |f| f.family.as_str());
+            let other = self.resolve_font(Self::canonical_family(family), bold, italic);
+            let (gid, adv) = self.measure_char(other, size, ch);
+            return (other, gid, adv);
         }
         // 1. Check script-preferred loaded families first (fast & script-accurate for SC/TC/JP/KR/Arabic)
         let script = ScriptTag::for_char(ch);

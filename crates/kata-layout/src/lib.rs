@@ -11,6 +11,7 @@ pub mod math;
 pub mod objects;
 pub mod paginator;
 pub mod paragraph;
+mod shaping;
 pub mod soft;
 mod system_fonts;
 pub mod table;
@@ -40,5 +41,6 @@ pub use paragraph::{
     ExclusionZone, FieldEvalContext, LaidOutParagraph, LineBox, LineImage, LineSpan,
     ParagraphLayouter,
 };
+pub use shaping::ShapedGlyph;
 pub use table::{LaidOutCell, LaidOutRow, LaidOutTable, PlacedTableSlice, TableLayouter};
 pub use tint::{PictureTint, TintColors};

@@ -305,6 +305,7 @@ impl McpServer {
             .map_err(|e| (-32000, format!("invariant failure: {e}")))?;
         self.doc = doc;
         self.engine = LayoutEngine::deterministic();
+        kata_io::use_embedded_fonts(&self.doc, &mut self.engine);
         Ok(json!({
             "opened": path_str,
             "paragraphs": self.doc.paragraphs.len(),
@@ -622,6 +623,7 @@ impl McpServer {
             .check_invariants()
             .map_err(|e| (-32000, e.to_string()))?;
         self.engine = LayoutEngine::deterministic();
+        kata_io::use_embedded_fonts(&self.doc, &mut self.engine);
         Ok(json!({
             "status": "compared",
             "paragraphs": self.doc.paragraphs.len()

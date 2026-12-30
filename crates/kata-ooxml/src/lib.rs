@@ -7,6 +7,7 @@ mod control_xml;
 mod diagram_xml;
 mod doc_parts;
 mod drawing;
+mod embedded_fonts;
 mod encrypt;
 mod graphic_parts;
 mod ink_xml;
@@ -30,6 +31,7 @@ use std::path::Path;
 use kata_model::Document;
 use thiserror::Error;
 
+pub use embedded_fonts::{EmbeddedFont, embedded_fonts};
 pub use encrypt::{
     decrypt_ooxml_package, encrypt_ooxml_package, hash_editing_password, is_editing_password,
     is_encrypted_package,

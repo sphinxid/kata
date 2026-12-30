@@ -44,6 +44,7 @@ pub fn run_convert(
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
     {
         let mut engine = LayoutEngine::system_with_fallback();
+        kata_io::use_embedded_fonts(&opened.doc, &mut engine);
         let layout = engine.layout_full(&opened.doc)?;
         export_pdf_file(&opened.doc, &layout, engine.fonts(), output)?;
     } else {
@@ -56,6 +57,7 @@ pub fn run_convert(
 pub fn run_export_pdf(input: &Path, output: &Path) -> Result<(), AppError> {
     let doc = kata_io::open_document_file(input)?;
     let mut engine = LayoutEngine::deterministic();
+    kata_io::use_embedded_fonts(&doc, &mut engine);
     let layout = engine.layout_full(&doc)?;
     export_pdf_file(&doc, &layout, engine.fonts(), output)?;
     Ok(())
@@ -65,6 +67,7 @@ pub fn run_export_pdf(input: &Path, output: &Path) -> Result<(), AppError> {
 pub fn run_inspect_layout(input: &Path) -> Result<String, AppError> {
     let doc = read_docx_file(input)?;
     let mut engine = LayoutEngine::deterministic();
+    kata_io::use_embedded_fonts(&doc, &mut engine);
     let layout = engine.layout_full(&doc)?;
     Ok(serde_json::to_string_pretty(&layout)?)
 }

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use kata_model::Document;
+use kata_primitives::without_console;
 
 /// Major Unicode script groups used for automatic fallback font selection & on-demand downloads.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -527,7 +528,7 @@ pub fn download_catalog_font(
 }
 
 fn fetch_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
-    let status = Command::new("curl")
+    let status = without_console(&mut Command::new("curl"))
         .args(["-fsSL", "--connect-timeout", "10", "--max-time", "90", "-o"])
         .arg(dest)
         .arg(url)
@@ -540,7 +541,7 @@ fn fetch_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
             // Fallback for minimal Linux images with wget or Windows PowerShell
             #[cfg(target_os = "windows")]
             {
-                let ps = Command::new("powershell")
+                let ps = without_console(&mut Command::new("powershell"))
                     .args([
                         "-NoProfile",
                         "-Command",
@@ -556,7 +557,7 @@ fn fetch_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            let wget = Command::new("wget")
+            let wget = without_console(&mut Command::new("wget"))
                 .args(["-q", "-T", "15", "-O"])
                 .arg(dest)
                 .arg(url)

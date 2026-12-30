@@ -23,6 +23,8 @@ pub struct Look {
     pub no_spelling: bool,
     /// Zoom of new windows; 0 for 100.
     pub zoom: u16,
+    /// Draws with the graphics card instead of the processor.
+    pub graphics_card: bool,
     /// Where dialogs for files start.
     pub folder: Option<PathBuf>,
 }
@@ -218,6 +220,14 @@ impl AppController {
             12,
             Some(self.show_formatting_marks),
         );
+        f.title("Drawing");
+        f.check(
+            "graphics_card",
+            "Use the graphics card (GPU) to draw the windows",
+            12,
+            Some(s.look.graphics_card),
+        );
+        f.note(self.graphics.describe());
         f.tab("Proofing");
         f.title("When correcting spelling and grammar");
         f.check(
@@ -311,6 +321,7 @@ impl AppController {
             show_navigation: f.is_on("navigation"),
             no_spelling: !f.is_on("spelling"),
             zoom: zoom as u16,
+            graphics_card: f.is_on("graphics_card"),
             folder: folder.clone(),
         };
         self.use_look();

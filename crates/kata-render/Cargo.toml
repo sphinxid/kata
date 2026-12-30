@@ -8,7 +8,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-bytemuck.workspace = true
 image.workspace = true
 kata-layout.workspace = true
 kata-primitives.workspace = true

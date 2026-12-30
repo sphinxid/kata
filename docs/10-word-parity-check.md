@@ -18,7 +18,7 @@ numbers below are right.
 | File | 23 | 0 | 1 | 24 |
 | Quick Access | 5 | 0 | 0 | 5 |
 | Title Bar | 1 | 0 | 0 | 1 |
-| Home | 106 | 2 | 1 | 109 |
+| Home | 107 | 1 | 1 | 109 |
 | Insert | 43 | 5 | 5 | 53 |
 | Draw | 10 | 0 | 1 | 11 |
 | Design | 8 | 1 | 1 | 10 |
@@ -40,7 +40,7 @@ numbers below are right.
 | Header & Footer | 5 | 0 | 0 | 5 |
 | Editing | 41 | 0 | 0 | 41 |
 | Tools | 6 | 1 | 0 | 7 |
-| **All** | **497** | **17** | **15** | **529** |
+| **All** | **498** | **16** | **15** | **529** |
 
 ## Not in the list
 
@@ -57,7 +57,7 @@ numbers below are right.
 | Backstage | Open | yes | `Open Document...`; .docx, .dotx, .doc, .odt, .rtf, .md, .html, .txt, .pdf |
 | Backstage | Save | yes | `Save Document` |
 | Backstage | Save As | yes | `Save As...` |
-| Backstage | Print | yes | `Print...`: preview, page range, copies, both sides, pages per sheet; Linux and macOS only so far |
+| Backstage | Print | yes | `Print...`: preview, page range, copies, both sides, pages per sheet |
 | Backstage | Print Markup | yes | A check box on the Print page; comments are listed on a page of their own |
 | Backstage | Close | yes | `Close Document` |
 | Backstage | Info | yes | `Info` |
@@ -125,7 +125,7 @@ numbers below are right.
 | Font | Superscript | yes | `Superscript` |
 | Font | Text Effects Outline | yes | `Text Outline` |
 | Font | Text Effects Shadow | yes | `Text Shadow` |
-| Font | Text Effects and Typography | partly | `Font Dialog...`: outline, shadow, emboss, and the effects of WordArt; ligatures and number forms are kept but not shown |
+| Font | Text Effects and Typography | yes | The menu on the Home tab and `Font Dialog...`: outline, shadow, emboss, the effects of WordArt, number styles, ligatures and stylistic sets |
 | Font | Text Highlight Color | yes | `Text Highlight Color` |
 | Font | Font Color | yes | `Font Color` |
 | Font | Character Shading | yes | `Character Shading` |

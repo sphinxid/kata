@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
 use kata_model::shape::PictureFormat;
+use kata_model::typography::{STYLISTIC_SETS, setting, setting_value};
 use kata_model::{
     Alignment, AnchorRelH, AnchorRelV, Block, BookmarkSpan, BorderPages, BorderStyle, CellBorders,
     CellVerticalAlign, ColorValue, Comment, ControlLevel, DocGrid, Document, DropCap, Editing,
@@ -2771,6 +2772,17 @@ pub(crate) fn apply_rpr_element(e: &BytesStart<'_>, rpr: &mut RunProps) {
         "imprint" => rpr.engrave = parse_toggle_attr(e),
         "outline" => rpr.outline = parse_toggle_attr(e),
         "shadow" => rpr.shadow = parse_toggle_attr(e),
+        "stylisticSets" => {
+            let none = setting(STYLISTIC_SETS, "");
+            rpr.extras.insert(STYLISTIC_SETS.into(), none);
+        }
+        "styleSet" => {
+            let own = rpr.extras.entry(STYLISTIC_SETS.into()).or_default();
+            if let Some(id) = attr_val(e, "id").filter(|_| parse_bool_attr(e)) {
+                let sets = format!("{} {id}", setting_value(own).unwrap_or(""));
+                *own = setting(STYLISTIC_SETS, sets.trim());
+            }
+        }
         other if crate::writer::KEPT_RUN_SETTINGS.contains(&other) => {
             let (name, attributes) = kept_setting(e);
             rpr.extras.insert(name, attributes);

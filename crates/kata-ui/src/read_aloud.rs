@@ -113,7 +113,7 @@ impl Speech {
             })
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = command.spawn()?;
+        let mut child = kata_primitives::without_console(&mut command).spawn()?;
         if let Some(mut input) = child.stdin.take() {
             // A program that ended early has its own reason; it is noticed when it is waited for.
             let _ = input.write_all(text.as_bytes());

@@ -156,23 +156,6 @@ pub fn parse_pages(text: &str, count: usize) -> Result<Vec<usize>, String> {
     Ok(pages)
 }
 
-/// Columns and rows of the pages on a sheet, and whether the sheet is turned.
-fn arrangement(per_sheet: u8, upright: bool) -> (usize, usize, bool) {
-    let (columns, rows, turned) = match per_sheet {
-        2 => (2, 1, true),
-        4 => (2, 2, false),
-        6 => (3, 2, true),
-        9 => (3, 3, false),
-        16 => (4, 4, false),
-        _ => (1, 1, false),
-    };
-    if upright {
-        (columns, rows, turned)
-    } else {
-        (rows, columns, turned)
-    }
-}
-
 /// A sheet of paper on the screen and the pages on it: number, left, top and dots per inch.
 pub(crate) struct SheetPreview {
     pub sheet: UiRect,
@@ -302,7 +285,7 @@ impl PrintPanel {
         let inches = |t: Twip| t.to_px_f32(1.0);
         let first = pages.first()?.1;
         let (page_w, page_h) = (inches(first.width), inches(first.height));
-        let (columns, rows, turned) = arrangement(self.per_sheet, page_h >= page_w);
+        let (columns, rows, turned) = kata_io::arrangement(self.per_sheet, page_h >= page_w);
         let (sheet_w, sheet_h) = if turned {
             (page_h, page_w)
         } else {
@@ -393,9 +376,38 @@ impl PrintPanel {
             color: self.color,
             pages_per_sheet: self.per_sheet,
             paper,
+            to_file: None,
         };
         Ok((options, layout))
     }
+}
+
+/// Prints the pages as pictures, sharp enough for the small letters of a normal page.
+fn print_pictures(
+    doc: &Document,
+    layout: &LayoutSnapshot,
+    fonts: &kata_layout::FontDatabase,
+    options: &PrintJobOptions,
+) -> Result<(), kata_io::IoError> {
+    let mut renderer = kata_render::CpuPageRenderer::new();
+    let mut page = |n: usize| picture_of(&mut renderer, &layout.pages[n], fonts, &doc.media);
+    kata_io::print_pages(layout.pages.len(), &mut page, options)
+}
+
+fn picture_of(
+    renderer: &mut kata_render::CpuPageRenderer,
+    page: &LayoutPage,
+    fonts: &kata_layout::FontDatabase,
+    media: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<kata_io::PrintedPage, kata_io::IoError> {
+    /// Larger paper gets fewer dots, as it needs a lot of memory otherwise.
+    const MOST_DOTS: f32 = 36_000_000.0;
+    let (width, height) = (page.width.to_pt_f32(), page.height.to_pt_f32());
+    let square_inches = (width * height / (72.0 * 72.0)).max(1.0);
+    let dpi = (MOST_DOTS / square_inches).sqrt().clamp(150.0, 600.0);
+    let image = renderer.render_page_with_media_to_rgba(&page.display_list, fonts, media, dpi);
+    let png = kata_render::png_bytes(&image).map_err(|e| kata_io::IoError::Print(e.to_string()))?;
+    Ok(kata_io::PrintedPage { png, width, height })
 }
 
 fn has_markup(doc: &Document) -> bool {
@@ -694,9 +706,13 @@ impl AppController {
         let doc = panel.doc.clone();
         let news = self.print_tx.clone();
         std::thread::spawn(move || {
-            let result = kata_io::export_pdf_bytes(&doc, &layout, &fonts)
-                .and_then(|pdf| kata_io::print_pdf(&pdf, &options))
-                .map_err(|e| e.to_string());
+            let result = if kata_io::PRINTS_PICTURES {
+                print_pictures(&doc, &layout, &fonts, &options)
+            } else {
+                kata_io::export_pdf_bytes(&doc, &layout, &fonts)
+                    .and_then(|pdf| kata_io::print_pdf(&pdf, &options))
+            };
+            let result = result.map_err(|e| e.to_string());
             let _ = news.send(PrintNews::Done { printer, result });
         });
     }
@@ -1107,5 +1123,28 @@ pub(crate) fn draw_sheet(cmds: &mut Vec<UiDrawCmd>, sheet: UiRect, shadow: Color
             h: r.h,
             color,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_become_sharp_pictures() {
+        let mut doc = Document::new_empty();
+        // A small card
+        doc.sections[0].props.page_width = Twip(2880);
+        doc.sections[0].props.page_height = Twip(1440);
+        doc.sections[0].props.margin_top = Twip(200);
+        doc.sections[0].props.margin_bottom = Twip(200);
+        let mut engine = kata_layout::LayoutEngine::deterministic();
+        let layout = engine.layout_full(&doc).unwrap();
+        let mut renderer = kata_render::CpuPageRenderer::new();
+        let made = picture_of(&mut renderer, &layout.pages[0], engine.fonts(), &doc.media).unwrap();
+        assert_eq!((made.width, made.height), (144.0, 72.0));
+        // The size is at bytes 16 to 23 of a PNG.
+        let side = |at: usize| u32::from_be_bytes(made.png[at..at + 4].try_into().unwrap());
+        assert_eq!((side(16), side(20)), (1200, 600));
     }
 }

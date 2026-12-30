@@ -23,6 +23,7 @@ pub mod table_design;
 pub mod table_grid;
 pub mod table_style;
 mod track;
+pub mod typography;
 pub use track::{Change, ChangePart};
 
 pub use contents::ContentsLine;

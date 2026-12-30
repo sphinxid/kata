@@ -201,6 +201,7 @@ impl<'a> Sketch<'a> {
                 color: ink.color,
                 text,
                 glyphs,
+                shaped: Vec::new(),
             });
         }
     }

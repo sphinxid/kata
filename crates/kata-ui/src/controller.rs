@@ -2,9 +2,6 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use accesskit::{
-    Node as A11yNode, NodeId as A11yNodeId, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
-};
 use kata_io::{ClipboardBundle, PasteMode};
 use kata_layout::{FontDatabase, LayoutEngine, LayoutSnapshot};
 use kata_model::{
@@ -13,7 +10,7 @@ use kata_model::{
     Table, ToggleProp, Transaction, UnderlineStyle,
 };
 use kata_primitives::{Line240, NodeId, PointTwip, Twip};
-use kata_render::{CpuPageRenderer, PagePlace, RgbaImage};
+use kata_render::{CpuPageRenderer, Frame, PagePlace, RgbaImage};
 use kata_review::{DocumentStats, SearchMatch, SpellChecker, SpellIssue, compute_stats};
 use taffy::prelude::*;
 
@@ -489,6 +486,8 @@ pub struct AppController {
     /// How many edits there were when the user last changed something, and when that was noticed.
     pub(crate) resting: Option<(u64, std::time::Instant)>,
     pub locale: crate::i18n::Locale,
+    /// What became of the wish to draw with the graphics card
+    pub graphics: crate::graphics::CardState,
     pub current_file: Option<PathBuf>,
     /// Where a document that was converted from another format would be saved.
     pub suggested_file: Option<PathBuf>,
@@ -578,6 +577,7 @@ impl AppController {
         doc.journal.drain();
         doc.refresh_cell_text();
         let mut engine = layout_engine;
+        kata_io::use_embedded_fonts(&doc, &mut engine);
         let layout = engine
             .layout_incremental(&doc)
             .expect("initial layout must succeed");
@@ -690,6 +690,7 @@ impl AppController {
             mark_base: Vec::new(),
             style_target: None,
             locale: crate::i18n::Locale::EnUs,
+            graphics: crate::graphics::CardState::Off,
             current_file: None,
             suggested_file: None,
             locked_file: None,
@@ -1012,6 +1013,7 @@ impl AppController {
     /// Switches to another document.
     pub fn replace_document(&mut self, doc: Document) {
         self.doc = doc;
+        kata_io::use_embedded_fonts(&self.doc, &mut self.layout_engine);
         self.mail = crate::mailing::Mail::default();
         self.control_side = None;
         self.chosen_control = None;
@@ -3716,77 +3718,6 @@ impl AppController {
         });
     }
 
-    /// Exports a localized `accesskit::TreeUpdate` describing Ribbon controls and active paragraph (`TC-UI-006`).
-    pub fn build_accesskit_tree(&self) -> TreeUpdate {
-        use crate::i18n::Translator;
-
-        let root_id = A11yNodeId(1);
-        let ribbon_id = A11yNodeId(2);
-        let bold_btn_id = A11yNodeId(3);
-        let doc_id = A11yNodeId(4);
-        let italic_btn_id = A11yNodeId(5);
-        let underline_btn_id = A11yNodeId(6);
-
-        let rstate = self.ribbon_state();
-        let loc = self.locale;
-
-        let mut root = A11yNode::new(Role::Window);
-        root.set_label(Translator::t(loc, "app.title"));
-        root.set_children(vec![ribbon_id, doc_id]);
-
-        let mut ribbon = A11yNode::new(Role::Toolbar);
-        ribbon.set_label(Translator::t(loc, "ribbon.home"));
-        ribbon.set_children(vec![bold_btn_id, italic_btn_id, underline_btn_id]);
-
-        let mut bold_btn = A11yNode::new(Role::Button);
-        bold_btn.set_label(Translator::t(loc, "ribbon.bold"));
-        bold_btn.set_toggled(if rstate.is_bold {
-            Toggled::True
-        } else {
-            Toggled::False
-        });
-
-        let mut italic_btn = A11yNode::new(Role::Button);
-        italic_btn.set_label(Translator::t(loc, "ribbon.italic"));
-        italic_btn.set_toggled(if rstate.is_italic {
-            Toggled::True
-        } else {
-            Toggled::False
-        });
-
-        let mut underline_btn = A11yNode::new(Role::Button);
-        underline_btn.set_label(Translator::t(loc, "ribbon.underline"));
-        underline_btn.set_toggled(if rstate.is_underline {
-            Toggled::True
-        } else {
-            Toggled::False
-        });
-
-        let active_para_id = self.doc.selection.head.paragraph;
-        let active_text = self
-            .doc
-            .paragraph(active_para_id)
-            .map(kata_model::Paragraph::plain_text)
-            .unwrap_or_default();
-        let mut doc_node = A11yNode::new(Role::Document);
-        doc_node.set_label(Translator::t(loc, "canvas.label"));
-        doc_node.set_value(active_text);
-
-        TreeUpdate {
-            nodes: vec![
-                (root_id, root),
-                (ribbon_id, ribbon),
-                (bold_btn_id, bold_btn),
-                (doc_id, doc_node),
-                (italic_btn_id, italic_btn),
-                (underline_btn_id, underline_btn),
-            ],
-            tree: Some(TreeInfo::new(root_id)),
-            tree_id: TreeId::ROOT,
-            focus: doc_id,
-        }
-    }
-
     /// Renders the full Microsoft Word–grade Kata desktop window (Title/QAT Bar, Fluent Multi-Tab
     /// Ribbon, Horizontal Ruler, Navigation/Comments Panes, Paginated WYSIWYG Canvas with media,
     /// Selection Highlights, Spellcheck Squiggles, Caret, Scrollbar, Find Bar, Popovers, Backstage,
@@ -3809,30 +3740,27 @@ impl AppController {
         )
     }
 
-    /// Zero-allocation desktop render directly into `softbuffer`'s XRGB slice; returns the built
-    /// hit-target registry & canvas rect so `desktop.rs` can hit-test cursor icons without rebuilding UI.
-    pub fn render_frame_into_xrgb(
+    /// Gives all that the window shows to `draw`. Returns also what can be clicked and where the
+    /// document is.
+    pub fn draw_frame<T>(
         &self,
-        renderer: &mut CpuPageRenderer,
-        dst_xrgb: &mut [u32],
-    ) -> (Vec<crate::widgets::HitTarget>, crate::widgets::UiRect) {
-        let pal = WordPalette::for_theme(self.theme);
-        let frame = build_word_ui_frame(self);
-        let page_draws = self.visible_page_draws();
-
-        renderer.render_viewport_with_media_into_xrgb(
-            self.viewport_width,
-            self.viewport_height,
-            pal.canvas_bg,
-            &frame.behind,
-            &page_draws,
-            &frame.page_overlays,
-            &frame.front,
-            self.layout_engine.fonts(),
-            self.shown_media(),
-            dst_xrgb,
-        );
-        (frame.hits, frame.canvas_rect)
+        draw: impl FnOnce(&Frame<'_>) -> T,
+    ) -> (T, Vec<crate::widgets::HitTarget>, crate::widgets::UiRect) {
+        let ui = build_word_ui_frame(self);
+        let pages = self.visible_page_draws();
+        let drawn = draw(&Frame {
+            width: self.viewport_width,
+            height: self.viewport_height,
+            scale: 1.0,
+            bg: WordPalette::for_theme(self.theme).canvas_bg,
+            ui_behind: &ui.behind,
+            pages: &pages,
+            page_overlays: &ui.page_overlays,
+            ui_front: &ui.front,
+            fonts: self.layout_engine.fonts(),
+            media: self.shown_media(),
+        });
+        (drawn, ui.hits, ui.canvas_rect)
     }
 
     fn shown_media(&self) -> &std::collections::BTreeMap<String, Vec<u8>> {

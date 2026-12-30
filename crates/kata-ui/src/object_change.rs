@@ -40,6 +40,8 @@ pub enum Change {
     TextEffect(EffectChange),
     TextStyle(usize),
     ClearTextEffects,
+    /// A setting for the letters of a font and its value, by their names in a file.
+    LetterForm(&'static str, &'static str),
     /// Bends the text of a shape along a path.
     Warp(Option<&'static str>),
     /// One of nine places on the page, from the left and from the top.
@@ -447,6 +449,12 @@ impl AppController {
                         delta.effects = Some(Box::new(art.clone()));
                     });
                 }
+            }
+            Change::LetterForm(name, value) => {
+                self.edit_shape_text("Typography", |delta, _| {
+                    let setting = kata_model::typography::setting(name, value);
+                    delta.extras.insert(name.into(), setting);
+                });
             }
             Change::ClearTextEffects => {
                 self.edit_shape_text("Clear Text Effects", |delta, _| {

@@ -21,9 +21,13 @@
 | Parity 8 | Read mode, split and several windows, read aloud, own ribbon and shortcuts |
 | PDF import | Text, tables, lists, pictures, forms, links and passwords, as an editable document |
 | Ribbon | All buttons of Word for what Kata can do, the full color picker, the fonts of the computer |
+| Scripts and fonts | Shaping with ligatures and kerning, embedded fonts |
+| Screen readers | The whole window for the screen readers of the three systems |
+| Windows printing | All options of the Print page |
+| Graphics card | Drawing with the card, as an option |
 | Packages | `.deb`, `.rpm`, `.msi`, `.zip` and `.tar.gz`, built and tried on GitHub for each tag |
 
-The [comparison with Word](10-word-parity-check.md) counts 497 features of 529 as complete.
+The [comparison with Word](10-word-parity-check.md) counts 498 features of 529 as complete.
 
 ## Next: release 0.1.0
 
@@ -33,18 +37,13 @@ The steps are in the [release checklist](../packaging/RELEASE-CHECKLIST.md).
 
 In the order of what they would give to people:
 
-1. **Printing from Windows.**
-2. **Screen readers**: pass the description of the window to the system, and describe all controls.
-3. **Shaping of text** for Devanagari, Thai and other scripts, with ligatures and kerning.
-4. **Use fonts that are embedded** in a Word file.
-5. **Layout and files in the background**, so that the window never waits for a long document.
-6. **Quick layout for documents with tables, objects and headers**, which now put all pages together
+1. **Layout and files in the background**, so that the window never waits for a long document.
+2. **Quick layout for documents with tables, objects and headers**, which now put all pages together
    again after each edit.
-7. **Drawing with the graphics card.**
-8. **Other languages** for the interface.
-9. **Signed programs** for Windows and macOS, a `.dmg`, Flatpak and AppImage.
-10. **More tests**, see [06](06-testing-and-regression-strategy.md#not-there-yet).
-11. The 17 features that are there in part.
+3. **Other languages** for the interface.
+4. **Signed programs** for Windows and macOS, a `.dmg`, Flatpak and AppImage.
+5. **More tests**, see [06](06-testing-and-regression-strategy.md#not-there-yet).
+6. The 16 features that are there in part.
 
 ## Not decided
 

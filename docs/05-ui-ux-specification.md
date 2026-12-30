@@ -30,6 +30,9 @@ take turns with it.
 - **Views**: Print Layout, Web Layout, Draft, Outline, Read Mode, Focus and Immersive Reader; split
   window, side by side, several windows.
 - **Zoom**: the slider goes from 50 to 250 %, the zoom commands from 10 to 500 %.
+- **Scaling of the system**, for example 125 %: the whole window is drawn larger, sharp and not
+  stretched. It follows at once when the scaling changes or the window goes to another screen. New
+  windows are not larger than the screen.
 - **Language**: the interface is in English. Labels for screen readers also exist in Indonesian, French
   and Japanese.
 
@@ -115,6 +118,17 @@ In a table, `Tab` goes to the next cell and adds a row after the last one.
 
 ## Screen readers
 
-`build_accesskit_tree` describes the main buttons and the current paragraph, and tests check it. It is
-not passed on to the system yet, so screen readers cannot use Kata. **Read Aloud** reads the text with
-the speech program of the system.
+`accessibility.rs` describes the window, and `accesskit` passes that on to the system: AT-SPI on Linux,
+UI Automation on Windows, and AppKit on macOS. It is made only while a screen reader asks for it.
+
+- **Controls**: taken from what can be clicked on the screen, so none can be forgotten. Each has a name,
+  what it is, its state and its shortcut. A test opens every command, dialog and list and fails if
+  something has no name.
+- **Dialogs and menus**: with their title, their texts, and the field that has the keyboard.
+- **The document**: headings with their level, lists, tables with rows and cells, pictures with their
+  alternative text, and each line with the cursor and the selection. Only the pages on the screen and
+  around the cursor are described.
+- **Back to Kata**: a screen reader can press buttons, fill in fields, move the cursor and type.
+
+Rulers, scroll bars and handles are left out; there are commands for what they do. **Read Aloud** reads
+the text with the speech program of the system.

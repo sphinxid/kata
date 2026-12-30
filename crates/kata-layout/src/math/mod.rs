@@ -562,6 +562,7 @@ impl Setter<'_> {
             baseline_y: Twip::ZERO,
             text,
             glyphs,
+            shaped: Vec::new(),
         }
     }
 
@@ -1290,6 +1291,7 @@ pub fn translate_commands(src: &[DrawCommand], dx: Twip, dy: Twip, dst: &mut Vec
                 baseline_y,
                 text,
                 glyphs,
+                shaped,
             } => dst.push(DrawCommand::DrawGlyphRun {
                 font_id: *font_id,
                 font_size: *font_size,
@@ -1298,6 +1300,7 @@ pub fn translate_commands(src: &[DrawCommand], dx: Twip, dy: Twip, dst: &mut Vec
                 baseline_y: *baseline_y + dy,
                 text: text.clone(),
                 glyphs: glyphs.clone(),
+                shaped: shaped.clone(),
             }),
             DrawCommand::StrokeLine {
                 x0,

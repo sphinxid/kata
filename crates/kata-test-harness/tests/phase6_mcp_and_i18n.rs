@@ -239,10 +239,10 @@ fn phase6_localized_accesskit_tree_audit() {
     app.press_ctrl('b');
 
     for (locale, expected_title, expected_bold) in [
-        (Locale::EnUs, "Kata Word Processor", "Bold (Ctrl+B)"),
-        (Locale::IdId, "Pengolah Kata Kata", "Tebal (Ctrl+B)"),
-        (Locale::FrFr, "Traitement de texte Kata", "Gras (Ctrl+B)"),
-        (Locale::JaJp, "Kata ワードプロセッサ", "太字 (Ctrl+B)"),
+        (Locale::EnUs, "Kata Word Processor", "Bold"),
+        (Locale::IdId, "Pengolah Kata Kata", "Tebal"),
+        (Locale::FrFr, "Traitement de texte Kata", "Gras"),
+        (Locale::JaJp, "Kata ワードプロセッサ", "太字"),
     ] {
         app.ctrl.locale = locale;
         let tree = app.ctrl.build_accesskit_tree();
@@ -251,7 +251,7 @@ fn phase6_localized_accesskit_tree_audit() {
             .iter()
             .find(|(_, n)| n.role() == Role::Window)
             .expect("window node");
-        assert_eq!(root.1.label(), Some(expected_title));
+        assert!(root.1.label().unwrap().ends_with(expected_title));
 
         let bold_btn = tree
             .nodes
@@ -260,11 +260,11 @@ fn phase6_localized_accesskit_tree_audit() {
             .expect("localized bold button");
         assert_eq!(bold_btn.1.toggled(), Some(Toggled::True));
 
-        let doc_node = tree
+        let line = tree
             .nodes
             .iter()
-            .find(|(_, n)| n.role() == Role::Document)
-            .expect("document node");
-        assert_eq!(doc_node.1.value(), Some("Accessible text"));
+            .find(|(_, n)| n.role() == Role::TextRun)
+            .expect("a line of the document");
+        assert_eq!(line.1.value(), Some("Accessible text\n"));
     }
 }

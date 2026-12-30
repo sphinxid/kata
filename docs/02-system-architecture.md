@@ -35,11 +35,11 @@ graph BT
 | `kata-primitives` | Units, colors, rectangles, node numbers | |
 | `kata-model` | The document, styles, numbering, tables, fields, equations, tracked changes, edits, undo, the check of the rules of a valid document | `unicode-segmentation` |
 | `kata-ooxml` | Reading and saving `.docx` and `.dotx`, passwords, charts, SmartArt, ink, embedded files | `zip`, `quick-xml`, `aes`, `sha2` |
-| `kata-layout` | Fonts, lines, pages, tables, equations, shapes, hyphenation; the drawing commands of a page | `skrifa`, `unicode-bidi`, `unicode-linebreak` |
+| `kata-layout` | Fonts, lines, pages, tables, equations, shapes, hyphenation; the drawing commands of a page | `skrifa`, `harfrust`, `icu_segmenter`, `unicode-bidi`, `unicode-linebreak` |
 | `kata-review` | Spelling, grammar, thesaurus, search, compare and combine, fields, formulas, citations, mail merge | `regex` |
 | `kata-io` | PDF export and import, `.doc`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.tex`, clipboard, printing, lists of recipients | `krilla`, `lopdf`, `pulldown-cmark`, `arboard`, `image` |
-| `kata-render` | Turns the drawing commands into pixels; picture effects | `vello_cpu`, `image` |
-| `kata-ui` | The window: ribbon, dialogs, panes, mouse, keyboard, settings | `winit`, `softbuffer`, `taffy`, `accesskit` |
+| `kata-render` | Turns the drawing commands into pixels; picture effects | `vello_cpu`, `vello`, `wgpu`, `image` |
+| `kata-ui` | The window: ribbon, dialogs, panes, mouse, keyboard, settings | `winit`, `softbuffer`, `taffy`, `accesskit`, `accesskit_winit` |
 | `kata-app` | The program `kata`: command line and crash recovery | `clap` |
 | `kata-mcp` | The program `kata-mcp`: a server without a window | `serde_json` |
 | `kata-test-harness` | Tests that need several crates, and helpers for them | `proptest`, `lopdf` |
@@ -101,13 +101,19 @@ These files, the settings (`settings.json`) and downloaded fonts are in one fold
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Window | Wayland or X11 | Win32 | AppKit |
-| Drawing | `vello_cpu`, shown with `softbuffer` | same | same |
-| Printing | CUPS (`lp`, `lpstat`) | not yet | CUPS |
+| Drawing | `vello_cpu`, or `vello` on the graphics card; shown with `softbuffer` | same | same |
+| Scaling, such as 125 % | from Wayland, or `Xft.dpi` on X11 | for each screen | for each screen |
+| Printing | CUPS (`lp`, `lpstat`) gets a PDF | PowerShell with .NET gets pictures of the pages | CUPS |
+| Screen readers | AT-SPI | UI Automation | the accessibility of AppKit |
 | Files | the dialog of Kata | same | same |
 | Packages | `.deb`, `.rpm`, `.tar.gz` | `.msi`, `.zip` | `.tar.gz` |
 
-`KATA_RENDERER` and the check for a graphics card exist for later; the window is always drawn by the
-processor.
+Kata counts in units of 1/96 inch. `screen.rs` turns them into the pixels of the screen, and the places
+of mouse, pen and touch back into units; the drawing itself is made larger in `canvas.rs`.
+
+The processor draws the window unless **Use the graphics card** is on in the options, see
+[04](04-layout-and-rendering-engine.md#drawing). `KATA_RENDERER=cpu` never uses the card, and
+`KATA_RENDERER=gpu` always does, even through a driver that works without a card.
 
 ## Command line and server
 

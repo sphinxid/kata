@@ -1,29 +1,23 @@
 #![deny(unsafe_code)]
 
+mod canvas;
+mod gpu;
 pub mod picture;
 pub mod picture_effects;
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
-use std::hash::{Hash, Hasher};
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 
-use kata_layout::ImageCrop;
-use kata_layout::soft::soft_mask;
-use kata_layout::{
-    DrawCommand, FontDatabase, FontId, PageDisplayList, Paint, PathOp, PathStroke, PictureTint,
-    SoftShape,
-};
+use canvas::{Brush, Canvas, Glyph, Painter, to_alpha_color};
+use kata_layout::{DrawCommand, FontDatabase, FontId, PageDisplayList};
 use kata_primitives::Color;
-use peniko::color::{AlphaColor, DynamicColor, Srgb};
-use peniko::kurbo::{Affine, BezPath, Cap, Join, Rect, RoundedRect, RoundedRectRadii, Stroke};
-use peniko::{
-    Blob, ColorStop, FontData, Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat,
-    ImageSampler,
-};
+use peniko::kurbo::{Affine, BezPath, Rect, Stroke};
+use peniko::{FontData, ImageBrush, ImageData, ImageSampler};
 use thiserror::Error;
 use vello_cpu::{ImageSource, Level, Pixmap, RenderContext, RenderSettings, Resources};
+
+pub use canvas::Frame;
+pub use gpu::GpuPageRenderer;
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -40,25 +34,10 @@ pub enum RenderError {
     },
     #[error("picture encoding error: {0}")]
     Encode(#[from] image::ImageError),
-    #[error("GPU initialization error: {0}")]
+    #[error("{0}")]
     GpuInit(String),
-}
-
-/// Rendering backend selector supporting GPU primary (`GpuVello`) and automatic software fallback (`CpuVello`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RenderBackend {
-    GpuVello,
-    CpuVello,
-}
-
-impl RenderBackend {
-    /// Selects preferred backend honoring `KATA_RENDERER=cpu|gpu` environment override.
-    pub fn select_default() -> Self {
-        match std::env::var("KATA_RENDERER").ok().as_deref() {
-            Some("cpu" | "CPU") => Self::CpuVello,
-            _ => Self::GpuVello,
-        }
-    }
+    #[error("the card failed, {0}")]
+    Gpu(String),
 }
 
 /// Raw unpremultiplied RGBA8 image buffer.
@@ -168,48 +147,10 @@ pub enum UiDrawCmd {
 ///   reuses `RenderContext` & `Pixmap` buffers across frames for zero-allocation keystroke redraws.
 pub struct CpuPageRenderer {
     resources: Resources,
-    font_cache: BTreeMap<FontId, FontData>,
+    painter: Painter<ImageSource>,
     num_threads: u16,
     cached_ctx: Option<(u16, u16, RenderContext)>,
     cached_pixmap: Option<(u16, u16, Pixmap)>,
-    image_cache: BTreeMap<ImageKey, Option<(ImageSource, u32, u32)>>,
-    soft_cache: HashMap<u64, Option<SoftImage>>,
-}
-
-/// A mask in its colour, its place on the page in EMU and its size in pixels.
-type SoftImage = (ImageSource, [f64; 4], u32, u32);
-
-/// Identifies decoded pixels. The fingerprint guards against another document reusing a media name.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ImageKey {
-    media_id: String,
-    fingerprint: u64,
-    crop: [u16; 4],
-}
-
-impl ImageKey {
-    fn new(media_id: &str, raw: &[u8], crop: ImageCrop, tint: PictureTint) -> Self {
-        // Hashing whole photos every frame is too slow, so sample both ends and an even spread.
-        const EDGE: usize = 4096;
-        let mut h = DefaultHasher::new();
-        raw.len().hash(&mut h);
-        tint.hash(&mut h);
-        raw[..raw.len().min(EDGE)].hash(&mut h);
-        raw[raw.len().saturating_sub(EDGE)..].hash(&mut h);
-        for byte in raw.iter().step_by((raw.len() / 1024).max(1)) {
-            byte.hash(&mut h);
-        }
-        Self {
-            media_id: media_id.to_string(),
-            fingerprint: h.finish(),
-            crop: [
-                crop.left_permille,
-                crop.top_permille,
-                crop.right_permille,
-                crop.bottom_permille,
-            ],
-        }
-    }
 }
 
 impl Default for CpuPageRenderer {
@@ -223,12 +164,10 @@ impl CpuPageRenderer {
     pub fn new() -> Self {
         Self {
             resources: Resources::new(),
-            font_cache: BTreeMap::new(),
+            painter: Painter::new(),
             num_threads: 0,
             cached_ctx: None,
             cached_pixmap: None,
-            image_cache: BTreeMap::new(),
-            soft_cache: HashMap::new(),
         }
     }
 
@@ -238,12 +177,10 @@ impl CpuPageRenderer {
         let defaults = RenderSettings::default();
         Self {
             resources: Resources::new(),
-            font_cache: BTreeMap::new(),
+            painter: Painter::new(),
             num_threads: defaults.num_threads,
             cached_ctx: None,
             cached_pixmap: None,
-            image_cache: BTreeMap::new(),
-            soft_cache: HashMap::new(),
         }
     }
 
@@ -275,56 +212,6 @@ impl CpuPageRenderer {
         Pixmap::new(w, h)
     }
 
-    /// Decodes and crops a picture once, then reuses the pixels for every following frame.
-    fn get_image(
-        &mut self,
-        media_id: &str,
-        raw: &[u8],
-        crop: ImageCrop,
-        tint: PictureTint,
-    ) -> Option<(ImageSource, u32, u32)> {
-        const MAX_CACHED: usize = 64;
-        let key = ImageKey::new(media_id, raw, crop, tint);
-        if let Some(hit) = self.image_cache.get(&key) {
-            return hit.clone();
-        }
-        if self.image_cache.len() >= MAX_CACHED {
-            self.image_cache.clear();
-        }
-        let decoded = decode_cropped(raw, crop, tint);
-        self.image_cache.insert(key, decoded.clone());
-        decoded
-    }
-
-    fn get_soft(&mut self, shape: &SoftShape) -> Option<SoftImage> {
-        const MAX_CACHED: usize = 128;
-        let mut hasher = DefaultHasher::new();
-        shape.hash(&mut hasher);
-        let key = hasher.finish();
-        if let Some(hit) = self.soft_cache.get(&key) {
-            return hit.clone();
-        }
-        if self.soft_cache.len() >= MAX_CACHED {
-            self.soft_cache.clear();
-        }
-        let image = soft_mask(shape).map(|mask| {
-            let image = image_source(mask.pixels(shape), mask.width, mask.height);
-            (image, mask.frame, mask.width, mask.height)
-        });
-        self.soft_cache.insert(key, image.clone());
-        image
-    }
-
-    fn get_font_data(&mut self, fonts: &FontDatabase, font_id: FontId) -> Option<FontData> {
-        if let Some(fd) = self.font_cache.get(&font_id) {
-            return Some(fd.clone());
-        }
-        let bytes: Arc<Vec<u8>> = fonts.font_bytes(font_id)?;
-        let fd = FontData::new(Blob::new(bytes), fonts.font_index(font_id));
-        self.font_cache.insert(font_id, fd.clone());
-        Some(fd)
-    }
-
     /// Renders a `PageDisplayList` to an unpremultiplied RGBA8 image at `dpi` (e.g., `96.0` or `144.0`).
     pub fn render_page_to_rgba(
         &mut self,
@@ -347,7 +234,12 @@ impl CpuPageRenderer {
         let px_h = (page.height.to_px_f32(dpi).ceil() as u32).clamp(1, u32::from(u16::MAX)) as u16;
         let mut ctx = self.take_or_create_ctx(px_w, px_h);
 
-        self.encode_commands(&mut ctx, &page.commands, fonts, media, 0.0, 0.0, dpi);
+        let mut canvas = CpuCanvas {
+            ctx: &mut ctx,
+            resources: &mut self.resources,
+        };
+        self.painter
+            .encode_commands(&mut canvas, &page.commands, fonts, media, 0.0, 0.0, dpi);
 
         ctx.flush();
         let mut pixmap = self.take_or_create_pixmap(px_w, px_h);
@@ -399,13 +291,10 @@ impl CpuPageRenderer {
         fonts: &FontDatabase,
         media: &BTreeMap<String, Vec<u8>>,
     ) -> RgbaImage {
-        let w = width.clamp(1, u32::from(u16::MAX)) as u16;
-        let h = height.clamp(1, u32::from(u16::MAX)) as u16;
-        let mut ctx = self.take_or_create_ctx(w, h);
-        self.encode_viewport(
-            &mut ctx,
-            w,
-            h,
+        let frame = Frame {
+            width,
+            height,
+            scale: 1.0,
             bg,
             ui_behind,
             pages,
@@ -413,703 +302,115 @@ impl CpuPageRenderer {
             ui_front,
             fonts,
             media,
-        );
+        };
+        self.render(&frame, pixmap_to_rgba)
+    }
+
+    /// Draws into the `0x00RRGGBB` pixels of a window.
+    pub fn draw_into_xrgb(&mut self, frame: &Frame<'_>, dst_xrgb: &mut [u32]) {
+        self.render(frame, |pixmap| {
+            for (dst, px) in dst_xrgb.iter_mut().zip(pixmap.data().iter()) {
+                // The background is opaque, so all pixels are.
+                *dst = (u32::from(px.r) << 16) | (u32::from(px.g) << 8) | u32::from(px.b);
+            }
+        });
+    }
+
+    fn render<T>(&mut self, frame: &Frame<'_>, take: impl FnOnce(&Pixmap) -> T) -> T {
+        let w = frame.width.clamp(1, u32::from(u16::MAX)) as u16;
+        let h = frame.height.clamp(1, u32::from(u16::MAX)) as u16;
+        let mut ctx = self.take_or_create_ctx(w, h);
+        let mut canvas = CpuCanvas {
+            ctx: &mut ctx,
+            resources: &mut self.resources,
+        };
+        self.painter.encode_viewport(&mut canvas, frame);
         ctx.flush();
         let mut pixmap = self.take_or_create_pixmap(w, h);
         ctx.render(&mut pixmap, &mut self.resources);
-        let out = pixmap_to_rgba(&pixmap);
+        let out = take(&pixmap);
         self.cached_ctx = Some((w, h, ctx));
         self.cached_pixmap = Some((w, h, pixmap));
         out
     }
-
-    /// Zero-allocation desktop fast-path: rasterizes directly into `softbuffer`'s `0x00RRGGBB` pixel buffer.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_viewport_with_media_into_xrgb(
-        &mut self,
-        width: u32,
-        height: u32,
-        bg: Color,
-        ui_behind: &[UiDrawCmd],
-        pages: &[PagePlace<'_>],
-        page_overlays: &[UiDrawCmd],
-        ui_front: &[UiDrawCmd],
-        fonts: &FontDatabase,
-        media: &BTreeMap<String, Vec<u8>>,
-        dst_xrgb: &mut [u32],
-    ) {
-        let w = width.clamp(1, u32::from(u16::MAX)) as u16;
-        let h = height.clamp(1, u32::from(u16::MAX)) as u16;
-        let mut ctx = self.take_or_create_ctx(w, h);
-        self.encode_viewport(
-            &mut ctx,
-            w,
-            h,
-            bg,
-            ui_behind,
-            pages,
-            page_overlays,
-            ui_front,
-            fonts,
-            media,
-        );
-        ctx.flush();
-        let mut pixmap = self.take_or_create_pixmap(w, h);
-        ctx.render(&mut pixmap, &mut self.resources);
-        for (dst, px) in dst_xrgb.iter_mut().zip(pixmap.data().iter()) {
-            // Background is always opaque (`bg.a == 255`), so final pixels are opaque (`a == 255`)
-            *dst = (u32::from(px.r) << 16) | (u32::from(px.g) << 8) | u32::from(px.b);
-        }
-        self.cached_ctx = Some((w, h, ctx));
-        self.cached_pixmap = Some((w, h, pixmap));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_viewport(
-        &mut self,
-        ctx: &mut RenderContext,
-        w: u16,
-        h: u16,
-        bg: Color,
-        ui_behind: &[UiDrawCmd],
-        pages: &[PagePlace<'_>],
-        page_overlays: &[UiDrawCmd],
-        ui_front: &[UiDrawCmd],
-        fonts: &FontDatabase,
-        media: &BTreeMap<String, Vec<u8>>,
-    ) {
-        ctx.set_paint(to_alpha_color(bg));
-        ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
-
-        self.encode_ui_cmds(ctx, ui_behind, fonts, media);
-        for place in pages {
-            if let Some([x, y, w, h]) = place.clip.map(|c| c.map(f64::from)) {
-                ctx.push_clip_rect(&Rect::new(x, y, x + w, y + h));
-            }
-            let (x, y, dpi) = (place.x, place.y, place.dpi);
-            self.encode_commands(ctx, &place.page.commands, fonts, media, x, y, dpi);
-            if place.clip.is_some() {
-                ctx.pop_clip();
-            }
-        }
-        self.encode_ui_cmds(ctx, page_overlays, fonts, media);
-        self.encode_ui_cmds(ctx, ui_front, fonts, media);
-    }
-
-    fn encode_ui_cmds(
-        &mut self,
-        ctx: &mut RenderContext,
-        cmds: &[UiDrawCmd],
-        fonts: &FontDatabase,
-        media: &BTreeMap<String, Vec<u8>>,
-    ) {
-        let mut clip_depth = 0_usize;
-        for cmd in cmds {
-            match cmd {
-                UiDrawCmd::Drawing {
-                    x,
-                    y,
-                    dpi,
-                    commands,
-                } => self.encode_commands(ctx, commands, fonts, media, *x, *y, *dpi),
-                UiDrawCmd::FillRect { x, y, w, h, color } => {
-                    if color.a == 0 || *w <= 0.0 || *h <= 0.0 {
-                        continue;
-                    }
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_paint(to_alpha_color(*color));
-                    ctx.fill_rect(&Rect::new(
-                        f64::from(*x),
-                        f64::from(*y),
-                        f64::from(*x + *w),
-                        f64::from(*y + *h),
-                    ));
-                }
-                UiDrawCmd::StrokeRect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    width,
-                    color,
-                } => {
-                    if color.a == 0 || *w <= 0.0 || *h <= 0.0 {
-                        continue;
-                    }
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_paint(to_alpha_color(*color));
-                    ctx.set_stroke(Stroke::new(f64::from(*width).max(0.5)));
-                    ctx.stroke_rect(&Rect::new(
-                        f64::from(*x),
-                        f64::from(*y),
-                        f64::from(*x + *w),
-                        f64::from(*y + *h),
-                    ));
-                }
-                UiDrawCmd::FillRoundedRect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius,
-                    color,
-                } => {
-                    if color.a == 0 || *w <= 0.0 || *h <= 0.0 {
-                        continue;
-                    }
-                    let r = f64::from((*radius).min(*w * 0.5).min(*h * 0.5).max(0.0));
-                    let rr = RoundedRect::from_rect(
-                        Rect::new(
-                            f64::from(*x),
-                            f64::from(*y),
-                            f64::from(*x + *w),
-                            f64::from(*y + *h),
-                        ),
-                        RoundedRectRadii::from_single_radius(r),
-                    );
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_paint(to_alpha_color(*color));
-                    ctx.fill_path(&kurbo_shape_to_bez(rr));
-                }
-                UiDrawCmd::StrokeRoundedRect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius,
-                    width,
-                    color,
-                } => {
-                    if color.a == 0 || *w <= 0.0 || *h <= 0.0 {
-                        continue;
-                    }
-                    let r = f64::from((*radius).min(*w * 0.5).min(*h * 0.5).max(0.0));
-                    let rr = RoundedRect::from_rect(
-                        Rect::new(
-                            f64::from(*x),
-                            f64::from(*y),
-                            f64::from(*x + *w),
-                            f64::from(*y + *h),
-                        ),
-                        RoundedRectRadii::from_single_radius(r),
-                    );
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_paint(to_alpha_color(*color));
-                    ctx.set_stroke(Stroke::new(f64::from(*width).max(0.5)));
-                    ctx.stroke_path(&kurbo_shape_to_bez(rr));
-                }
-                UiDrawCmd::FillPolygon { points, color } => {
-                    if color.a == 0 || points.len() < 3 {
-                        continue;
-                    }
-                    let mut path = BezPath::new();
-                    path.move_to((f64::from(points[0].0), f64::from(points[0].1)));
-                    for &(px, py) in &points[1..] {
-                        path.line_to((f64::from(px), f64::from(py)));
-                    }
-                    path.close_path();
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_paint(to_alpha_color(*color));
-                    ctx.fill_path(&path);
-                }
-                UiDrawCmd::StrokeLine {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    width,
-                    color,
-                } => {
-                    if color.a == 0 {
-                        continue;
-                    }
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_paint(to_alpha_color(*color));
-                    ctx.set_stroke(Stroke::new(f64::from(*width).max(0.5)));
-                    let mut path = BezPath::new();
-                    path.move_to((f64::from(*x0), f64::from(*y0)));
-                    path.line_to((f64::from(*x1), f64::from(*y1)));
-                    ctx.stroke_path(&path);
-                }
-                UiDrawCmd::Text {
-                    font_id,
-                    font_size_px,
-                    x,
-                    baseline_y,
-                    color,
-                    text,
-                } => {
-                    if text.is_empty() || color.a == 0 {
-                        continue;
-                    }
-                    let half_pt =
-                        kata_primitives::HalfPt((*font_size_px * 1.5).round().max(2.0) as u16);
-                    let mut gx = *x;
-                    let mut run_fid = *font_id;
-                    let mut glyphs: Vec<vello_cpu::Glyph> = Vec::with_capacity(text.len());
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_paint(to_alpha_color(*color));
-                    for ch in text.chars() {
-                        let (cfid, gid, adv_twip) =
-                            fonts.measure_char_with_fallback(*font_id, false, false, half_pt, ch);
-                        if cfid != run_fid && !glyphs.is_empty() {
-                            if let Some(fd) = self.get_font_data(fonts, run_fid) {
-                                let _ = ctx
-                                    .glyph_run(&mut self.resources, &fd)
-                                    .font_size(*font_size_px)
-                                    .fill_glyphs(glyphs.iter().copied());
-                            }
-                            glyphs.clear();
-                            run_fid = cfid;
-                        } else if glyphs.is_empty() {
-                            run_fid = cfid;
-                        }
-                        glyphs.push(vello_cpu::Glyph {
-                            id: gid,
-                            x: gx,
-                            y: *baseline_y,
-                        });
-                        gx += adv_twip.to_px_f32(96.0);
-                    }
-                    if !glyphs.is_empty()
-                        && let Some(fd) = self.get_font_data(fonts, run_fid)
-                    {
-                        let _ = ctx
-                            .glyph_run(&mut self.resources, &fd)
-                            .font_size(*font_size_px)
-                            .fill_glyphs(glyphs.into_iter());
-                    }
-                }
-                UiDrawCmd::PushClip { x, y, w, h } => {
-                    ctx.push_clip_rect(&Rect::new(
-                        f64::from(*x),
-                        f64::from(*y),
-                        f64::from(*x + (*w).max(0.0)),
-                        f64::from(*y + (*h).max(0.0)),
-                    ));
-                    clip_depth += 1;
-                }
-                UiDrawCmd::PopClip => {
-                    if clip_depth > 0 {
-                        ctx.pop_clip();
-                        clip_depth -= 1;
-                    }
-                }
-            }
-        }
-        while clip_depth > 0 {
-            ctx.pop_clip();
-            clip_depth -= 1;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    fn encode_commands(
-        &mut self,
-        ctx: &mut RenderContext,
-        commands: &[DrawCommand],
-        fonts: &FontDatabase,
-        media: &BTreeMap<String, Vec<u8>>,
-        offset_x_px: f32,
-        offset_y_px: f32,
-        dpi: f32,
-    ) {
-        let mut clip_depth = 0_usize;
-        let mut transforms: Vec<Affine> = Vec::new();
-        let mut base = Affine::IDENTITY;
-        let space = EmuSpace {
-            x: f64::from(offset_x_px),
-            y: f64::from(offset_y_px),
-            scale: f64::from(dpi) / 914_400.0,
-        };
-        for cmd in commands {
-            match cmd {
-                DrawCommand::DrawPath {
-                    path,
-                    paint,
-                    stroke,
-                } => {
-                    ctx.set_transform(base);
-                    match paint {
-                        Paint::Solid(color) => ctx.set_paint(to_alpha_color(*color)),
-                        Paint::Picture {
-                            media_id,
-                            frame,
-                            tint,
-                        } => {
-                            let raw = media.get(media_id);
-                            let image = raw.and_then(|raw| {
-                                self.get_image(media_id, raw, ImageCrop::default(), *tint)
-                            });
-                            let Some((image, w, h)) = image else {
-                                continue;
-                            };
-                            let x = f64::from(offset_x_px + frame.x.to_px_f32(dpi));
-                            let y = f64::from(offset_y_px + frame.y.to_px_f32(dpi));
-                            let sx = f64::from(frame.width.to_px_f32(dpi)) / f64::from(w);
-                            let sy = f64::from(frame.height.to_px_f32(dpi)) / f64::from(h);
-                            ctx.set_paint_transform(
-                                Affine::translate((x, y)) * Affine::scale_non_uniform(sx, sy),
-                            );
-                            ctx.set_paint(ImageBrush {
-                                image,
-                                sampler: ImageSampler::default(),
-                            });
-                        }
-                        gradient => match space.gradient(gradient) {
-                            Some(gradient) => ctx.set_paint(gradient),
-                            None => continue,
-                        },
-                    }
-                    let path = space.path(path);
-                    if let Some(stroke) = stroke {
-                        ctx.set_stroke(space.stroke(stroke));
-                        ctx.stroke_path(&path);
-                    } else {
-                        ctx.fill_path(&path);
-                    }
-                    ctx.reset_paint_transform();
-                }
-                DrawCommand::DrawSoft(shape) => {
-                    let Some((image, [x, y, w, h], pw, ph)) = self.get_soft(shape) else {
-                        continue;
-                    };
-                    let (x, y) = (space.x + x * space.scale, space.y + y * space.scale);
-                    let (w, h) = (w * space.scale, h * space.scale);
-                    ctx.set_transform(base);
-                    ctx.set_paint_transform(
-                        Affine::translate((x, y))
-                            * Affine::scale_non_uniform(w / f64::from(pw), h / f64::from(ph)),
-                    );
-                    ctx.set_paint(ImageBrush {
-                        image,
-                        sampler: ImageSampler::default(),
-                    });
-                    ctx.fill_rect(&Rect::new(x, y, x + w, y + h));
-                    ctx.reset_paint_transform();
-                }
-                DrawCommand::PushClipPath(path) => {
-                    ctx.set_transform(base);
-                    ctx.push_clip_path(&space.path(path));
-                    clip_depth += 1;
-                }
-                DrawCommand::FillRect { rect, color } => {
-                    if color.a == 0 {
-                        continue;
-                    }
-                    let x0 = f64::from(offset_x_px + rect.x.to_px_f32(dpi));
-                    let y0 = f64::from(offset_y_px + rect.y.to_px_f32(dpi));
-                    let x1 = x0 + f64::from(rect.width.to_px_f32(dpi));
-                    let y1 = y0 + f64::from(rect.height.to_px_f32(dpi));
-                    ctx.set_transform(base);
-                    ctx.set_paint(to_alpha_color(*color));
-                    ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
-                }
-                DrawCommand::StrokeLine {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    width,
-                    color,
-                    ..
-                } => {
-                    if color.a == 0 {
-                        continue;
-                    }
-                    ctx.set_transform(base);
-                    ctx.set_paint(to_alpha_color(*color));
-                    ctx.set_stroke(Stroke::new(f64::from(width.to_px_f32(dpi)).max(0.75)));
-                    let mut path = BezPath::new();
-                    path.move_to((
-                        f64::from(offset_x_px + x0.to_px_f32(dpi)),
-                        f64::from(offset_y_px + y0.to_px_f32(dpi)),
-                    ));
-                    path.line_to((
-                        f64::from(offset_x_px + x1.to_px_f32(dpi)),
-                        f64::from(offset_y_px + y1.to_px_f32(dpi)),
-                    ));
-                    ctx.stroke_path(&path);
-                }
-                DrawCommand::DrawGlyphRun {
-                    font_id,
-                    font_size,
-                    origin_x,
-                    baseline_y,
-                    color,
-                    glyphs,
-                    ..
-                } => {
-                    if glyphs.is_empty() || color.a == 0 {
-                        continue;
-                    }
-                    let Some(fd) = self.get_font_data(fonts, *font_id) else {
-                        continue;
-                    };
-                    let font_size_px = font_size.to_pt_f32() * dpi / 72.0;
-                    let base_x = offset_x_px + origin_x.to_px_f32(dpi);
-                    let base_y = offset_y_px + baseline_y.to_px_f32(dpi);
-                    let vello_glyphs: Vec<vello_cpu::Glyph> = glyphs
-                        .iter()
-                        .map(|g| vello_cpu::Glyph {
-                            id: g.glyph_id,
-                            x: base_x + g.x_offset.to_px_f32(dpi),
-                            y: base_y + g.y_offset.to_px_f32(dpi),
-                        })
-                        .collect();
-                    ctx.set_transform(base);
-                    ctx.set_paint(to_alpha_color(*color));
-                    let _ = ctx
-                        .glyph_run(&mut self.resources, &fd)
-                        .font_size(font_size_px.max(1.0))
-                        .fill_glyphs(vello_glyphs.into_iter());
-                }
-                DrawCommand::DrawImage {
-                    media_id,
-                    dest,
-                    crop,
-                    transform,
-                    tint,
-                } => {
-                    let x0 = f64::from(offset_x_px + dest.x.to_px_f32(dpi));
-                    let y0 = f64::from(offset_y_px + dest.y.to_px_f32(dpi));
-                    let dw = f64::from(dest.width.to_px_f32(dpi)).max(1.0);
-                    let dh = f64::from(dest.height.to_px_f32(dpi)).max(1.0);
-                    let placed = if transform.is_identity() {
-                        base
-                    } else {
-                        // Map the frame at (x0, y0) through its own rotation about the centre.
-                        base * Affine::new(transform.matrix(x0, y0, dw, dh))
-                            * Affine::translate((-x0, -y0))
-                    };
-                    let frame = Rect::new(x0, y0, x0 + dw, y0 + dh);
-                    ctx.set_transform(placed);
-                    let decoded = media
-                        .get(media_id)
-                        .and_then(|raw| self.get_image(media_id, raw, *crop, *tint));
-                    if let Some((source, cw, ch)) = decoded {
-                        let brush = ImageBrush {
-                            image: source,
-                            sampler: ImageSampler::default(),
-                        };
-                        ctx.set_paint_transform(
-                            Affine::translate((x0, y0))
-                                * Affine::scale_non_uniform(dw / f64::from(cw), dh / f64::from(ch)),
-                        );
-                        ctx.set_paint(brush);
-                        ctx.fill_rect(&frame);
-                        ctx.reset_paint_transform();
-                    } else {
-                        // Deterministic placeholder box if media is missing or undecodable
-                        ctx.set_paint(to_alpha_color(Color::rgb(0xDD, 0xE2, 0xEA)));
-                        ctx.fill_rect(&frame);
-                    }
-                    ctx.set_transform(base);
-                }
-                DrawCommand::PushTransform { frame, transform } => {
-                    let x = f64::from(offset_x_px + frame.x.to_px_f32(dpi));
-                    let y = f64::from(offset_y_px + frame.y.to_px_f32(dpi));
-                    let w = f64::from(frame.width.to_px_f32(dpi));
-                    let h = f64::from(frame.height.to_px_f32(dpi));
-                    transforms.push(base);
-                    base = base
-                        * Affine::new(transform.matrix(x, y, w, h))
-                        * Affine::translate((-x, -y));
-                    ctx.set_transform(base);
-                }
-                DrawCommand::PopTransform => {
-                    base = transforms.pop().unwrap_or(Affine::IDENTITY);
-                    ctx.set_transform(base);
-                }
-                DrawCommand::PushClip(rect) => {
-                    let x0 = f64::from(offset_x_px + rect.x.to_px_f32(dpi));
-                    let y0 = f64::from(offset_y_px + rect.y.to_px_f32(dpi));
-                    let x1 = x0 + f64::from(rect.width.to_px_f32(dpi));
-                    let y1 = y0 + f64::from(rect.height.to_px_f32(dpi));
-                    ctx.set_transform(base);
-                    ctx.push_clip_rect(&Rect::new(x0, y0, x1, y1));
-                    clip_depth += 1;
-                }
-                DrawCommand::PopClip => {
-                    if clip_depth > 0 {
-                        ctx.pop_clip();
-                        clip_depth -= 1;
-                    }
-                }
-            }
-        }
-        while clip_depth > 0 {
-            ctx.pop_clip();
-            clip_depth -= 1;
-        }
-    }
 }
 
-/// Probes whether a `wgpu` GPU adapter suitable for `vello` compute shaders is available;
-/// returns `RenderBackend::CpuVello` automatically if unavailable (`TC-UI-008`).
-fn decode_cropped(
-    raw: &[u8],
-    crop: ImageCrop,
-    tint: PictureTint,
-) -> Option<(ImageSource, u32, u32)> {
-    let rgba = image::load_from_memory(raw).ok()?.to_rgba8();
-    let (iw, ih) = rgba.dimensions();
-    let inset = |permille: u16, side: u32| (u64::from(permille) * u64::from(side) / 1000) as u32;
-    let cx0 = inset(crop.left_permille, iw).min(iw.saturating_sub(1));
-    let cy0 = inset(crop.top_permille, ih).min(ih.saturating_sub(1));
-    let cx1 = iw
-        .saturating_sub(inset(crop.right_permille, iw))
-        .max(cx0 + 1);
-    let cy1 = ih
-        .saturating_sub(inset(crop.bottom_permille, ih))
-        .max(cy0 + 1);
-    let mut cropped = if crop == ImageCrop::default() {
-        rgba
-    } else {
-        image::imageops::crop_imm(&rgba, cx0, cy0, cx1 - cx0, cy1 - cy0).to_image()
-    };
-    let (width, height) = cropped.dimensions();
-    tint.apply(&mut cropped, width, height);
-    Some((
-        image_source(cropped.into_raw(), width, height),
-        width,
-        height,
-    ))
+struct CpuCanvas<'a> {
+    ctx: &'a mut RenderContext,
+    resources: &'a mut Resources,
 }
 
-fn image_source(pixels: Vec<u8>, width: u32, height: u32) -> ImageSource {
-    let data = ImageData {
-        data: Blob::new(Arc::new(pixels)),
-        format: ImageFormat::Rgba8,
-        alpha_type: ImageAlphaType::Alpha,
-        width,
-        height,
-    };
-    ImageSource::from_peniko_image_data(&data)
-}
+impl Canvas for CpuCanvas<'_> {
+    type Image = ImageSource;
 
-/// Places things given in EMU on a page of which only a part may be shown.
-#[derive(Copy, Clone)]
-struct EmuSpace {
-    x: f64,
-    y: f64,
-    scale: f64,
-}
-
-impl EmuSpace {
-    fn point(self, [x, y]: [i32; 2]) -> (f64, f64) {
-        (
-            self.x + f64::from(x) * self.scale,
-            self.y + f64::from(y) * self.scale,
-        )
+    fn image(data: ImageData) -> ImageSource {
+        ImageSource::from_peniko_image_data(&data)
     }
 
-    fn path(self, ops: &[PathOp]) -> BezPath {
-        let mut path = BezPath::new();
-        let mut started = false;
-        for op in ops {
-            match *op {
-                PathOp::Move(p) => path.move_to(self.point(p)),
-                _ if !started => path.move_to((self.x, self.y)),
-                PathOp::Line(p) => path.line_to(self.point(p)),
-                PathOp::Cubic([a, b, c, d, x, y]) => {
-                    path.curve_to(self.point([a, b]), self.point([c, d]), self.point([x, y]));
-                }
-                PathOp::Close => path.close_path(),
-            }
-            started = true;
-        }
-        path
+    fn set_transform(&mut self, transform: Affine) {
+        self.ctx.set_transform(transform);
     }
 
-    fn stroke(self, stroke: &PathStroke) -> Stroke {
-        let width = (f64::from(stroke.width) * self.scale).max(0.75);
-        let cap = if stroke.round { Cap::Round } else { Cap::Butt };
-        let line = Stroke::new(width).with_caps(cap).with_join(Join::Miter);
-        if stroke.dash.is_empty() {
-            return line;
+    fn set_paint(&mut self, brush: Brush<ImageSource>) {
+        match brush {
+            Brush::Color(color) => self.ctx.set_paint(to_alpha_color(color)),
+            Brush::Gradient(gradient) => self.ctx.set_paint(gradient),
+            Brush::Picture(image) => self.ctx.set_paint(ImageBrush {
+                image,
+                sampler: ImageSampler::default(),
+            }),
         }
-        // Round ends reach into the gaps.
-        let ends = if stroke.round { width } else { 0.0 };
-        let dashes = stroke.dash.iter().enumerate().map(|(n, part)| {
-            let length = f64::from(*part) * self.scale;
-            if n % 2 == 0 {
-                (length - ends).max(0.01)
-            } else {
-                length + ends
-            }
+    }
+
+    fn set_paint_transform(&mut self, transform: Affine) {
+        self.ctx.set_paint_transform(transform);
+    }
+
+    fn reset_paint_transform(&mut self) {
+        self.ctx.reset_paint_transform();
+    }
+
+    fn set_stroke(&mut self, stroke: Stroke) {
+        self.ctx.set_stroke(stroke);
+    }
+
+    fn fill_rect(&mut self, rect: &Rect) {
+        self.ctx.fill_rect(rect);
+    }
+
+    fn stroke_rect(&mut self, rect: &Rect) {
+        self.ctx.stroke_rect(rect);
+    }
+
+    fn fill_path(&mut self, path: &BezPath) {
+        self.ctx.fill_path(path);
+    }
+
+    fn stroke_path(&mut self, path: &BezPath) {
+        self.ctx.stroke_path(path);
+    }
+
+    fn push_clip_rect(&mut self, rect: &Rect) {
+        self.ctx.push_clip_rect(rect);
+    }
+
+    fn push_clip_path(&mut self, path: &BezPath) {
+        self.ctx.push_clip_path(path);
+    }
+
+    fn pop_clip(&mut self) {
+        self.ctx.pop_clip();
+    }
+
+    fn glyphs(&mut self, font: &FontData, size: f32, glyphs: &[Glyph]) {
+        let glyphs = glyphs.iter().map(|g| vello_cpu::Glyph {
+            id: g.id,
+            x: g.x,
+            y: g.y,
         });
-        line.with_dashes(0.0, dashes)
+        let run = self.ctx.glyph_run(self.resources, font);
+        let _ = run.font_size(size).fill_glyphs(glyphs);
     }
-
-    fn gradient(self, paint: &Paint) -> Option<Gradient> {
-        let (gradient, stops) = match paint {
-            Paint::Linear { from, to, stops } => (
-                Gradient::new_linear(self.point(*from), self.point(*to)),
-                stops,
-            ),
-            Paint::Radial {
-                center,
-                radius,
-                stops,
-            } => {
-                let radius = (f64::from(*radius) * self.scale) as f32;
-                (Gradient::new_radial(self.point(*center), radius), stops)
-            }
-            Paint::Solid(_) | Paint::Picture { .. } => return None,
-        };
-        let stops: Vec<ColorStop> = stops
-            .iter()
-            .map(|(at, color)| ColorStop {
-                offset: f32::from(*at) / 1000.0,
-                color: DynamicColor::from_alpha_color(to_alpha_color(*color)),
-            })
-            .collect();
-        Some(gradient.with_stops(stops.as_slice()))
-    }
-}
-
-pub fn resolve_runtime_backend(preferred: RenderBackend) -> RenderBackend {
-    if preferred == RenderBackend::CpuVello {
-        return RenderBackend::CpuVello;
-    }
-    let instance = wgpu::Instance::default();
-    let has_adapter = pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .is_ok();
-    if has_adapter {
-        RenderBackend::GpuVello
-    } else {
-        RenderBackend::CpuVello
-    }
-}
-
-fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut fut = pin!(fut);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
-
-fn kurbo_shape_to_bez(shape: impl peniko::kurbo::Shape) -> BezPath {
-    shape.to_path(0.1)
-}
-
-fn to_alpha_color(c: Color) -> AlphaColor<Srgb> {
-    AlphaColor::from_rgba8(c.r, c.g, c.b, c.a)
 }
 
 fn pixmap_to_rgba(pixmap: &Pixmap) -> RgbaImage {

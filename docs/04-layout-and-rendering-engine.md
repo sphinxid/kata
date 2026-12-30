@@ -33,6 +33,9 @@ stay the same:
 | Calibri | Carlito, if installed or downloaded |
 | Cambria | Caladea, if installed or downloaded |
 
+Fonts that are embedded in a Word file are used for that document if the computer does not have them.
+Often such a font holds only the letters that the document needs; other letters come from another font.
+
 If a font lacks a character, another font with it is used for that character, first one made for its
 script. If none has it, the window downloads a Noto font for the script in the background and lays out
 the document again.
@@ -41,15 +44,19 @@ the document again.
 
 1. The format of each run is put together (see [03](03-document-model-and-ooxml.md#styles)). Fields get
    their results, lists their numbers, and tracked changes are shown or hidden.
-2. Each character gets its glyph and width. Arabic letters get the form for their place in the word.
-3. Lines are broken as Word does it: as much as fits, at the places that Unicode allows (UAX #14).
+2. Each character gets its glyph and width. Where letters depend on each other, `shaping.rs` has whole
+   pieces of text shaped by HarfRust with the rules in the font: joined Arabic letters, Devanagari,
+   Thai and other scripts, accents, and the ligatures, kerning and number forms that are switched on
+   for the text. Letters that became one shape stay together in a line.
+3. Lines are broken as Word does it: as much as fits, at the places that Unicode allows (UAX #14),
+   and between the words of Thai, Lao, Khmer and Burmese, which have no spaces.
    Spaces at the end hang over the margin. If hyphenation is on, words are divided with patterns: the
    English ones are built in, others come from the dictionaries of the computer.
 4. Tabs, alignment, line spacing and objects that the text flows around are taken into account.
-5. Right-to-left parts are put in the order for reading (UAX #9).
+5. Right-to-left parts are put in the order for reading (UAX #9), with their brackets mirrored.
 
-**What is missing:** other scripts whose letters join or change (Devanagari, Thai and others) are shown
-letter by letter; there is no kerning and there are no ligatures.
+**What is missing:** numbers of lists, watermarks, the texts in charts and SmartArt, and the menus are
+not shaped. A double click in Thai text selects more than one word.
 
 ## From lines to pages
 
@@ -85,9 +92,14 @@ The tests compare the result of this with a complete layout: they have to be equ
 The commands of a page (`DrawCommand`) fill rectangles and paths, draw lines, glyphs, pictures and soft
 shadows, turn what follows, and limit drawing to a part of the page.
 
-- **Window and pictures** (`kata-render`): `vello_cpu` draws with the processor, sharp at each zoom.
-  Only visible pages are drawn. `softbuffer` brings the pixels to the window.
+- **Window and pictures** (`kata-render`): `canvas.rs` turns the commands into shapes for one of two
+  ways to draw, sharp at each zoom. Only visible pages are drawn. `softbuffer` brings the pixels to
+  the window.
+  - The **processor** with `vello_cpu`. This is the default, and pictures and tests always use it.
+  - The **graphics card** with `vello` and `wgpu`, if it is switched on under Options > Display. The
+    card gets ready in the background. The finished picture comes back from the card, so that Kata can
+    change between the two at any time. The processor takes over if there is no card, if it fails, and
+    for single pictures that are too much for it, such as very many full pages at once.
 - **PDF** (`kata-io/src/pdf.rs`): `krilla` writes text as text with the used parts of the fonts, links,
   and an outline from the headings.
 
-Drawing with the graphics card is planned. The program already looks for one, but does not use it.

@@ -1,5 +1,6 @@
 //! Font, Paragraph, Tabs, and Borders and Shading.
 
+use kata_model::typography as names;
 use kata_model::{
     Alignment, BorderSpec, BorderStyle, CellBorders, ColorValue, DocOp, EmphasisMark, FontRef,
     LineSpacing, PageVerticalAlign, Paragraph, ParagraphProps, ResolvedParagraphProps,
@@ -145,6 +146,34 @@ fn is_off(attributes: &str) -> bool {
         .iter()
         .any(|v| attributes.contains(v))
 }
+
+/// Forms of letters and numbers to choose from: key, label, setting and choices.
+type LetterForm = (
+    Key,
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+const LETTER_FORMS: [LetterForm; 3] = [
+    (
+        "ligatures",
+        "Ligatures:",
+        names::LIGATURES,
+        &names::LIGATURE_CHOICES,
+    ),
+    (
+        "number_form",
+        "Number forms:",
+        names::NUMBER_FORM,
+        &names::NUMBER_FORM_CHOICES,
+    ),
+    (
+        "number_spacing",
+        "Number spacing:",
+        names::NUMBER_SPACING,
+        &names::NUMBER_SPACING_CHOICES,
+    ),
+];
 
 impl AppController {
     /// The formats of the text a dialog is about, without repeats.
@@ -313,6 +342,32 @@ impl AppController {
         let mark = mark.and_then(|m| EmphasisMark::ALL.iter().position(|(own, ..)| *own == m));
         let names = EmphasisMark::ALL.map(|(_, _, name)| name);
         f.pick("emphasis", "Emphasis mark:", 4, names, mark);
+        f.title("Kerning and letter forms");
+        let kern = same(props, |p| p.typography.kerning);
+        f.check(
+            "kern",
+            "Kerning for fonts of",
+            4,
+            kern.map(|smallest| smallest.is_some()),
+        );
+        let from = kern.map(|smallest| f64::from(smallest.map_or(16, |s| s.0)) * 10.0);
+        let range = (20.0, 32_000.0);
+        f.number("kern_from", "at least:", 4, Unit::Points, from, 20.0, range);
+        for (key, label, name, choices) in LETTER_FORMS {
+            let at = same(props, |p| names::chosen(&p.typography, name, choices)).flatten();
+            f.pick(key, label, 6, choices.iter().map(|c| c.1), at);
+        }
+        let set = same(props, |p| p.typography.stylistic_sets).and_then(|sets| {
+            let one = sets.count_ones() < 2;
+            one.then(|| sets.bit_width() as usize)
+        });
+        let sets = (0..=20).map(|n| match n {
+            0 => "Default".to_string(),
+            n => format!("Set {n}"),
+        });
+        f.pick("sets", "Stylistic set:", 6, sets, set);
+        let other = same(props, |p| p.typography.contextual_alternates);
+        f.check("alternates", "Use contextual alternates", 6, other);
         f.title("Fonts for other scripts");
         for (key, label, font) in [
             (
@@ -461,6 +516,30 @@ impl AppController {
             let own = f.chosen(key) != Some(0);
             Some(named(if own { name } else { "" }))
         };
+        let mut keep = |name: &str, value: &str| {
+            d.extras.insert(name.into(), names::setting(name, value));
+        };
+        if f.any_changed(&["kern", "kern_from"]) {
+            // Typing a size is meant to turn it on.
+            let on = f.is_on("kern") || !f.was_changed("kern");
+            let from = f.number_of("kern_from").unwrap_or(160.0) / 10.0;
+            let from = if on { from.round() } else { 0.0 };
+            keep(names::KERNING, &from.to_string());
+        }
+        for (key, _, name, choices) in LETTER_FORMS {
+            if let Some(at) = f.chosen(key).filter(|_| f.was_changed(key)) {
+                keep(name, choices[at].0);
+            }
+        }
+        if let Some(set) = f.chosen("sets").filter(|_| f.was_changed("sets")) {
+            let set = Some(set).filter(|n| *n > 0);
+            let set = set.map(|n| n.to_string()).unwrap_or_default();
+            keep(names::STYLISTIC_SETS, &set);
+        }
+        if f.was_changed("alternates") {
+            let on = f.is_on("alternates");
+            keep(names::CONTEXTUAL_ALTERNATES, if on { "1" } else { "0" });
+        }
         d.asian_font = other("asian");
         d.complex_font = other("complex");
         Ok(d)
@@ -1422,6 +1501,7 @@ pub(crate) fn plain_props(p: &ResolvedRunProps) -> RunProps {
         engrave: on_off(p.engrave),
         outline: on_off(p.outline),
         shadow: on_off(p.shadow),
+        extras: p.typography.settings(),
         ..RunProps::default()
     }
 }

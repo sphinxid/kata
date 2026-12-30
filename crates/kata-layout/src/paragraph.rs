@@ -1,5 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use kata_model::{
     Alignment, ChangeLook, ChangeShown, CompatFlags, Document, FontRef, ImageCrop, InlineKind,
@@ -7,15 +8,16 @@ use kata_model::{
     ResolvedParagraphProps, ResolvedRunProps, TabAlignment, TabLeader, TabStop, UnderlineStyle,
     VerticalAlign, format_number,
 };
-use kata_primitives::{Color, NodeId, RectTwip, Twip};
+use kata_primitives::{Color, HalfPt, NodeId, RectTwip, Twip};
 use serde::{Deserialize, Serialize};
 use unicode_bidi::BidiInfo;
 use unicode_linebreak::linebreaks;
 
 use crate::display::{PathOp, PositionedGlyph};
-use crate::fonts::{FontDatabase, FontId};
+use crate::fonts::{FontDatabase, FontId, LoadedFont};
 use crate::math::{LaidOutMathBox, MathLayouter, MathPlace};
 use crate::objects::{EMU_PER_TWIP, to_op};
+use crate::shaping::{self, Cluster, Piece, ShapedGlyph, Way, is_attached, is_complex, way};
 
 /// Horizontal exclusion rectangle on a page (relative to body content origin) produced by floating objects.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -132,6 +134,10 @@ pub struct LineSpan {
     pub width: Twip,
     pub text: String,
     pub glyphs: Vec<PositionedGlyph>,
+    /// What is drawn instead of `glyphs` if letters depend on their neighbours. `glyphs` then only
+    /// tell the room of the characters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shaped: Vec<ShapedGlyph>,
     pub byte_start: usize,
     pub byte_end: usize,
     pub is_tab_leader: Option<TabLeader>,
@@ -241,6 +247,10 @@ struct Atom {
     image: Option<LineImage>,
     /// `Some` with its alignment for equations in lines of their own.
     math: Option<(LaidOutMathBox, Option<MathAlign>)>,
+    /// Glyphs for this character and the ones after it that are `joined`.
+    cluster: Option<Arc<Cluster>>,
+    /// Shown together with the character before.
+    joined: bool,
 }
 
 pub struct ParagraphLayouter;
@@ -626,6 +636,11 @@ impl ParagraphLayouter {
                         divided = true;
                     } else if let Some(brk) = last_break_end {
                         idx = brk;
+                    } else {
+                        // Letters that are shown together stay together.
+                        while idx > line_start_idx && atoms[idx].joined {
+                            idx -= 1;
+                        }
                     }
                     break;
                 }
@@ -642,6 +657,9 @@ impl ParagraphLayouter {
 
             if idx == line_start_idx {
                 idx += 1;
+                while atoms.get(idx).is_some_and(|a| a.joined) {
+                    idx += 1;
+                }
             }
 
             let is_last_line = idx >= atoms.len() && !ended_soft_break && !ended_page_break;
@@ -836,7 +854,9 @@ fn division_point(
             .iter()
             .fold(hyphen, |sum, a| sum + a.advance);
         // Emoji and the like are more than one letter.
-        let joined = atoms.get(point).is_some_and(|a| a.byte_start == a.byte_end);
+        let joined = atoms
+            .get(point)
+            .is_some_and(|a| a.joined || a.byte_start == a.byte_end);
         (wide <= room && !joined).then_some(point)
     })
 }
@@ -852,6 +872,8 @@ fn hyphen_atom(before: &Atom, fonts: &FontDatabase) -> Atom {
         advance,
         is_soft_hyphen: true,
         can_break_after: true,
+        cluster: None,
+        joined: false,
         ..before.clone()
     }
 }
@@ -868,6 +890,7 @@ fn build_atoms(
     for (pos, _) in linebreaks(&full_text) {
         break_offsets.insert(pos);
     }
+    break_offsets.extend(shaping::unspaced_word_breaks(&full_text));
 
     let mut atoms = Vec::new();
     let mut byte_cursor = 0_usize;
@@ -944,35 +967,25 @@ fn build_atoms(
                         doc.numerals.show(ch, after_arabic)
                     };
                     let font_id = script_font(fonts, &resolved, ch).unwrap_or(font_id);
+                    let measure = |ch: char| {
+                        let (bold, italic) = (resolved.bold, resolved.italic);
+                        fonts.measure_char_with_fallback(font_id, bold, italic, size, ch)
+                    };
+                    let before = atoms.last().filter(|_| pos_i > 0 && is_attached(ch));
                     let (chosen_font_id, glyph_id, advance) = if resolved.vanish || is_shy {
                         (font_id, 0, Twip::ZERO)
-                    } else if let Some(shaped_ar) = shape_arabic_at(&chars_vec, pos_i) {
-                        let (fid_s, gid_s, adv_s) = fonts.measure_char_with_fallback(
-                            font_id,
-                            resolved.bold,
-                            resolved.italic,
-                            size,
-                            shaped_ar,
-                        );
-                        if gid_s != 0 {
-                            (fid_s, gid_s, adv_s)
-                        } else {
-                            fonts.measure_char_with_fallback(
-                                font_id,
-                                resolved.bold,
-                                resolved.italic,
-                                size,
-                                display_ch,
-                            )
-                        }
+                    } else if let Some((id, glyph)) = before.and_then(|b| accent(b, ch, fonts)) {
+                        // Accents come from the font of the letter that they are on.
+                        (id, glyph, Twip::ZERO)
                     } else {
-                        fonts.measure_char_with_fallback(
-                            font_id,
-                            resolved.bold,
-                            resolved.italic,
-                            size,
-                            display_ch,
-                        )
+                        let own = measure(display_ch);
+                        let joins = fonts.get(own.0).is_some_and(LoadedFont::joins_arabic);
+                        // Fonts without rules for joining may have the joined letters.
+                        shape_arabic_at(&chars_vec, pos_i)
+                            .filter(|_| own.1 == 0 || !joins)
+                            .map(measure)
+                            .filter(|joined| joined.1 != 0)
+                            .unwrap_or(own)
                     };
                     let advance = if resolved.vanish || is_shy {
                         advance
@@ -994,6 +1007,8 @@ fn build_atoms(
                         is_page_break: false,
                         is_space: ch == ' ',
                         is_soft_hyphen: is_shy,
+                        cluster: None,
+                        joined: false,
                         can_break_after: break_offsets.contains(&b_end) || is_shy,
                         has_revision: has_rev,
                         footnote_ref: None,
@@ -1018,6 +1033,8 @@ fn build_atoms(
                     is_page_break: false,
                     is_space: false,
                     is_soft_hyphen: false,
+                    cluster: None,
+                    joined: false,
                     can_break_after: true,
                     has_revision: has_rev,
                     footnote_ref: None,
@@ -1041,6 +1058,8 @@ fn build_atoms(
                     is_page_break: false,
                     is_space: false,
                     is_soft_hyphen: false,
+                    cluster: None,
+                    joined: false,
                     can_break_after: true,
                     has_revision: has_rev,
                     footnote_ref: None,
@@ -1068,6 +1087,8 @@ fn build_atoms(
                     is_page_break: true,
                     is_space: false,
                     is_soft_hyphen: false,
+                    cluster: None,
+                    joined: false,
                     can_break_after: true,
                     has_revision: has_rev,
                     footnote_ref: None,
@@ -1100,6 +1121,8 @@ fn build_atoms(
                         is_page_break: false,
                         is_space: false,
                         is_soft_hyphen: false,
+                        cluster: None,
+                        joined: false,
                         can_break_after: false,
                         has_revision: has_rev,
                         footnote_ref: None,
@@ -1157,6 +1180,8 @@ fn build_atoms(
                         is_page_break: false,
                         is_space: ch == ' ',
                         is_soft_hyphen: false,
+                        cluster: None,
+                        joined: false,
                         can_break_after: ch == ' ' || is_break || is_tab,
                         has_revision: has_rev,
                         footnote_ref: None,
@@ -1192,6 +1217,8 @@ fn build_atoms(
                     is_page_break: false,
                     is_space: false,
                     is_soft_hyphen: false,
+                    cluster: None,
+                    joined: false,
                     can_break_after: true,
                     has_revision: has_rev,
                     footnote_ref: None,
@@ -1233,6 +1260,8 @@ fn build_atoms(
                         is_page_break: false,
                         is_space: false,
                         is_soft_hyphen: false,
+                        cluster: None,
+                        joined: false,
                         can_break_after: false,
                         has_revision: has_rev,
                         footnote_ref: if is_fn && i == 0 { Some(*fn_id) } else { None },
@@ -1268,6 +1297,8 @@ fn build_atoms(
                     is_page_break: false,
                     is_space: false,
                     is_soft_hyphen: false,
+                    cluster: None,
+                    joined: false,
                     can_break_after: true,
                     has_revision: has_rev,
                     footnote_ref: None,
@@ -1279,7 +1310,120 @@ fn build_atoms(
         }
     }
 
+    shape_letters(&mut atoms, fonts);
     atoms
+}
+
+/// Replaces the glyphs of letters that depend on their neighbours.
+fn shape_letters(atoms: &mut [Atom], fonts: &FontDatabase) {
+    let is_text = |a: &Atom| {
+        let special = a.is_tab
+            || a.is_soft_break
+            || a.is_page_break
+            || a.is_soft_hyphen
+            || a.image.is_some()
+            || a.math.is_some()
+            || a.footnote_ref.is_some();
+        !special && !a.props.vanish && !a.ch.is_whitespace() && !a.ch.is_control()
+    };
+    let mut start = 0;
+    while start < atoms.len() {
+        let first = &atoms[start];
+        if !is_text(first) {
+            start += 1;
+            continue;
+        }
+        let mut direction = way(first.ch);
+        let mut script = shaping::script(first.ch);
+        let mut complex = is_complex(first.ch);
+        let mut end = start + 1;
+        while let Some(next) = atoms.get(end).filter(|a| is_text(a)) {
+            let attached = is_attached(next.ch);
+            if next.font_id != first.font_id
+                || (next.props != first.props && !attached)
+                || next.props.size != first.props.size
+                || next.has_revision != first.has_revision
+            {
+                break;
+            }
+            match way(next.ch) {
+                Way::Same => {}
+                way if direction == Way::Same || direction == way => direction = way,
+                _ => break,
+            }
+            match (script, shaping::script(next.ch)) {
+                (Some(own), Some(other)) if own != other => break,
+                (own, other) => script = own.or(other),
+            }
+            complex |= is_complex(next.ch);
+            end += 1;
+        }
+        let piece = &mut atoms[start..end];
+        start = end;
+        let size = script_size(&piece[0].props);
+        if !complex && !piece[0].props.typography.is_active(size) {
+            continue;
+        }
+        let arabic = piece.iter().any(|a| arabic_forms(a.ch).is_some());
+        let knows = |id| fonts.get(id).is_some_and(LoadedFont::joins_arabic);
+        if arabic && !knows(piece[0].font_id) {
+            // The letters were already chosen by their place in the word.
+            continue;
+        }
+        shape_piece(piece, size, direction == Way::Right, fonts);
+    }
+}
+
+fn shape_piece(atoms: &mut [Atom], size: HalfPt, right_to_left: bool, fonts: &FontDatabase) {
+    let text: Vec<char> = atoms.iter().map(|a| a.ch).collect();
+    let props = &atoms[0].props;
+    let (scale, spacing) = (props.scale, props.spacing);
+    let clusters = shaping::shape(
+        fonts,
+        &Piece {
+            font: atoms[0].font_id,
+            size,
+            scale,
+            text: &text,
+            right_to_left,
+            typography: &props.typography,
+            spaced: spacing != Twip::ZERO,
+            language: &props.lang,
+        },
+    );
+    for cluster in clusters.unwrap_or_default() {
+        let own = &mut atoms[cluster.start..cluster.start + cluster.len];
+        // The caret can stand between the letters of a ligature.
+        let letters = shaping::letter_starts(&text[cluster.start..cluster.start + cluster.len]);
+        let count = letters.len().max(1) as i32;
+        let can_break = own.last().is_some_and(|a| a.can_break_after);
+        for (n, atom) in own.iter_mut().enumerate() {
+            atom.joined = n > 0;
+            atom.can_break_after = can_break && n + 1 == cluster.len;
+            atom.advance = Twip::ZERO;
+        }
+        let mut given = 0;
+        for (n, at) in (1..).zip(&letters) {
+            let until = cluster.width.0 * n / count;
+            own[*at].advance = Twip(until - given);
+            given = until;
+        }
+        let last = letters.last().copied().unwrap_or(0);
+        own[last].advance = (own[last].advance + spacing).max_zero();
+        own[0].cluster = Some(Arc::new(cluster));
+    }
+}
+
+/// The glyph of an accent or a joiner in the font of the character before it. The glyph is 0 if the
+/// font only has the letter together with the accent.
+fn accent(before: &Atom, ch: char, fonts: &FontDatabase) -> Option<(FontId, u32)> {
+    let id = before.font_id;
+    let (glyph, _) = fonts.measure_char(id, before.props.size, ch);
+    let together = || {
+        let whole = shaping::composes(before.ch, ch)?;
+        Some(fonts.measure_char(id, before.props.size, whole).0).filter(|g| *g != 0)
+    };
+    (glyph != 0 || shaping::is_joiner(ch) || together().is_some()).then_some((id, glyph))
 }
 
 /// The font for characters that have one of their own beside the font of Latin text.
@@ -1289,7 +1433,9 @@ fn is_arabic(c: char) -> bool {
 
 fn script_font(fonts: &FontDatabase, props: &ResolvedRunProps, ch: char) -> Option<FontId> {
     let name = match u32::from(ch) {
-        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF => &props.complex_font,
+        0x0590..=0x0FFF | 0x1780..=0x17FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF => {
+            &props.complex_font
+        }
         0x1100..=0x11FF
         | 0x2E80..=0x9FFF
         | 0xAC00..=0xD7FF
@@ -1405,10 +1551,16 @@ pub(crate) fn glyph_outlines(fonts: &FontDatabase, span: &LineSpan) -> Vec<PathO
     let size = f64::from(script_size(&span.props).to_twip().0) * EMU_PER_TWIP;
     let wide = f64::from(span.props.scale) / 100.0;
     let mut out = Vec::new();
-    for glyph in &span.glyphs {
-        let x = f64::from(glyph.x_offset.0) * EMU_PER_TWIP;
-        let y = f64::from(glyph.y_offset.0) * EMU_PER_TWIP;
-        let steps = fonts.glyph_outline(span.font_id, glyph.glyph_id, size);
+    let plain = span.glyphs.iter().filter(|_| span.shaped.is_empty());
+    let glyphs = plain.map(|g| (g.glyph_id, g.x_offset, g.y_offset)).chain(
+        span.shaped
+            .iter()
+            .map(|g| (g.glyph_id, g.x_offset, g.y_offset)),
+    );
+    for (glyph_id, x, y) in glyphs {
+        let x = f64::from(x.0) * EMU_PER_TWIP;
+        let y = f64::from(y.0) * EMU_PER_TWIP;
+        let steps = fonts.glyph_outline(span.font_id, glyph_id, size);
         out.extend(
             steps
                 .iter()
@@ -1416,6 +1568,27 @@ pub(crate) fn glyph_outlines(fonts: &FontDatabase, span: &LineSpan) -> Vec<PathO
         );
     }
     out
+}
+
+/// The glyphs of characters that do not depend on their neighbours, for a span where others do.
+fn plain_shaped(glyphs: &[PositionedGlyph], text: &str) -> Vec<ShapedGlyph> {
+    let pairs = glyphs.iter().zip(text.chars());
+    pairs
+        .map(|(g, c)| ShapedGlyph {
+            glyph_id: g.glyph_id,
+            x_offset: g.x_offset,
+            y_offset: g.y_offset,
+            text: c.to_string(),
+        })
+        .collect()
+}
+
+fn push_shaped(out: &mut Vec<ShapedGlyph>, glyphs: &[ShapedGlyph], (x, y): (Twip, Twip)) {
+    out.extend(glyphs.iter().map(|g| ShapedGlyph {
+        x_offset: g.x_offset + x,
+        y_offset: g.y_offset + y,
+        ..g.clone()
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1654,6 +1827,8 @@ fn finalize_line(
     let mut spans: Vec<LineSpan> = Vec::new();
     let mut images: Vec<LineImage> = Vec::new();
     let mut math_boxes: Vec<LineMathBox> = Vec::new();
+    // Whether the letters of the last span depend on their neighbours
+    let mut depends = false;
     let total_positions = positions.len();
     for (p_idx, (atom_idx, rel_x, adv, is_rtl, leader)) in positions.into_iter().enumerate() {
         let atom = &slice[atom_idx];
@@ -1712,6 +1887,7 @@ fn finalize_line(
                     width: l_end - l_start,
                     text: ltext,
                     glyphs: lglyphs,
+                    shaped: Vec::new(),
                     byte_start: atom.byte_start,
                     byte_end: atom.byte_end,
                     is_tab_leader: Some(l_kind),
@@ -1723,7 +1899,10 @@ fn finalize_line(
 
         let y_shift = script_shift(&atom.props);
 
-        let gid = if atom.is_soft_hyphen {
+        let turned = mirrored(atom.ch).filter(|_| is_rtl);
+        let gid = if let Some(turned) = turned {
+            fonts.measure_char(atom.font_id, atom.props.size, turned).0
+        } else if atom.is_soft_hyphen {
             fonts.measure_char(atom.font_id, atom.props.size, '-').0
         } else if atom.glyph_id == 0 && (atom.ch.is_control() || atom.props.vanish) {
             // Tabs and line breaks take up room but must not show as a missing character.
@@ -1750,8 +1929,30 @@ fn finalize_line(
                 && last.x + last.width == x
         });
 
+        // Glyphs of right-to-left text begin at the last character of their cluster.
+        let cluster = atom.cluster.as_ref().filter(|_| turned.is_none());
+        let shift = cluster.filter(|_| is_rtl);
+        let shift = shift.map_or(Twip::ZERO, |c| adv - c.width);
+        let shaped = cluster.map(|c| (c.glyphs.as_slice(), shift));
+        let is_shaped = shaped.is_some() || atom.joined;
+
         if can_merge {
             let last = spans.last_mut().unwrap();
+            if is_shaped && !depends {
+                last.shaped = plain_shaped(&last.glyphs, &last.text);
+                depends = true;
+            }
+            if is_shaped {
+                let (glyphs, shift) = shaped.unwrap_or_default();
+                push_shaped(&mut last.shaped, glyphs, (last.width + shift, y_shift));
+            } else if depends {
+                last.shaped.push(ShapedGlyph {
+                    glyph_id: gid,
+                    x_offset: last.width,
+                    y_offset: y_shift,
+                    text: atom.ch.to_string(),
+                });
+            }
             let mut g = glyph;
             g.x_offset = last.width;
             last.width += adv;
@@ -1760,6 +1961,11 @@ fn finalize_line(
             last.byte_start = last.byte_start.min(atom.byte_start);
             last.byte_end = last.byte_end.max(atom.byte_end);
         } else {
+            depends = is_shaped;
+            let mut own = Vec::new();
+            if let Some((glyphs, shift)) = shaped {
+                push_shaped(&mut own, glyphs, (shift, y_shift));
+            }
             spans.push(LineSpan {
                 font_id: atom.font_id,
                 props: atom.props.clone(),
@@ -1767,6 +1973,7 @@ fn finalize_line(
                 width: adv,
                 text: atom.ch.to_string(),
                 glyphs: vec![glyph],
+                shaped: own,
                 byte_start: atom.byte_start,
                 byte_end: atom.byte_end,
                 is_tab_leader: None,
@@ -1839,6 +2046,24 @@ pub fn compute_line_height(
             (Twip(height), Twip(baseline), true)
         }
     }
+}
+
+/// Brackets open towards the text that they are around.
+fn mirrored(c: char) -> Option<char> {
+    const PAIRS: [(char, char); 7] = [
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('<', '>'),
+        ('«', '»'),
+        ('‹', '›'),
+        ('≤', '≥'),
+    ];
+    PAIRS.iter().find_map(|(a, b)| match c {
+        c if c == *a => Some(*b),
+        c if c == *b => Some(*a),
+        _ => None,
+    })
 }
 
 pub fn underline_enabled(style: UnderlineStyle) -> bool {

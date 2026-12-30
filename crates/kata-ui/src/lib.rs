@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod accessibility;
 pub mod actions;
 pub mod auto_correct;
 mod button_icons;
@@ -21,6 +22,7 @@ pub mod form;
 pub mod forms;
 pub mod freehand;
 pub mod gallery;
+pub mod graphics;
 pub mod grid;
 pub mod i18n;
 mod icons;
@@ -44,6 +46,7 @@ pub mod read_aloud;
 pub mod reading;
 mod review_panes;
 mod ribbon;
+pub mod screen;
 pub mod settings;
 pub mod shape_edit;
 pub mod side_panes;

@@ -23,13 +23,13 @@ Kata is a free word processor for the desktop that people can use in place of Mi
 
 ## What it has
 
-The [comparison with Word](10-word-parity-check.md) lists 529 features: 497 are there, 17 partly, 15
+The [comparison with Word](10-word-parity-check.md) lists 529 features: 498 are there, 16 partly, 15
 not. In short:
 
 | Area | In Kata | Not, or not fully |
 |---|---|---|
-| Text and paragraphs | All 17 underlines of Word, text and paragraph colors and borders, WordArt effects, tabs with leaders, lists with levels, drop caps, hyphenation, styles, themes | Kerning, ligatures and number forms are kept in the file but not shown |
-| Languages | Right-to-left text, joined Arabic letters, Chinese, Japanese, Korean, input methods | Scripts whose letters change shape (Devanagari, Thai and others) are shown letter by letter; vertical lines only in table cells |
+| Text and paragraphs | All 17 underlines of Word, text and paragraph colors and borders, WordArt effects, tabs with leaders, lists with levels, drop caps, hyphenation, styles, themes, kerning, ligatures, number forms | |
+| Languages | Right-to-left text, scripts whose letters join or change (Arabic, Devanagari, Thai and others), Chinese, Japanese, Korean, input methods | Vertical lines only in table cells |
 | Pages | Sections, columns with balancing, headers and footers, notes, borders, watermarks, line numbers | |
 | Tables | Merged, split and nested cells, styles, repeated header rows, rows across pages, AutoFit, formulas, sorting, floating tables | |
 | Objects | Pictures, shapes, text boxes, charts, SmartArt, ink, equations, embedded files | 3D models, online pictures and videos; some chart kinds are kept but not shown |

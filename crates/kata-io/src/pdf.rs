@@ -6,7 +6,7 @@ use kata_layout::{
     DrawCommand, FontDatabase, FontId, LayoutSnapshot, Paint, PathOp, PathStroke, PictureTint,
 };
 use kata_model::{Document, ImageCrop, ObjectTransform};
-use kata_primitives::{Color, RectTwip};
+use kata_primitives::{Color, RectTwip, Twip};
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::color::rgb;
@@ -378,6 +378,7 @@ pub fn export_pdf_bytes(
                     color,
                     text,
                     glyphs,
+                    shaped,
                 } => {
                     // Text that cannot be seen is there to be found and copied.
                     if text.is_empty() {
@@ -403,7 +404,10 @@ pub fn export_pdf_bytes(
                     }));
                     let start = Point::from_xy(origin_x.to_pt_f32(), baseline_y.to_pt_f32());
                     let size = font_size.to_pt_f32().max(1.0);
-                    if let Some(placed) = placed_glyphs(text, glyphs, size) {
+                    if !shaped.is_empty() {
+                        let (text, placed) = shaped_glyphs(shaped, size);
+                        surface.draw_glyphs(start, &placed, krilla_font, &text, size, false);
+                    } else if let Some(placed) = placed_glyphs(text, glyphs, size) {
                         surface.draw_glyphs(start, &placed, krilla_font, text, size, false);
                     } else {
                         let direction = TextDirection::Auto;
@@ -513,6 +517,33 @@ pub fn export_pdf_file(
     let bytes = export_pdf_bytes(doc, layout, fonts)?;
     std::fs::write(path, bytes)?;
     Ok(())
+}
+
+/// Glyphs of letters that depend on their neighbours, and the text that they stand for.
+fn shaped_glyphs(shaped: &[kata_layout::ShapedGlyph], size: f32) -> (String, Vec<KrillaGlyph>) {
+    let mut text = String::new();
+    let mut range = 0..0;
+    let next = shaped.iter().skip(1).map(|g| g.x_offset);
+    let placed = shaped
+        .iter()
+        .zip(next.chain([Twip::ZERO]))
+        .map(|(glyph, next)| {
+            if !glyph.text.is_empty() {
+                range = text.len()..text.len() + glyph.text.len();
+                text.push_str(&glyph.text);
+            }
+            KrillaGlyph {
+                glyph_id: GlyphId::new(glyph.glyph_id),
+                text_range: range.clone(),
+                x_advance: (next - glyph.x_offset).to_pt_f32() / size,
+                x_offset: 0.0,
+                y_offset: -glyph.y_offset.to_pt_f32() / size,
+                y_advance: 0.0,
+                location: None,
+            }
+        })
+        .collect();
+    (text, placed)
 }
 
 /// The glyphs where the screen shows them, so that lines are exactly as long in the PDF. `None` for

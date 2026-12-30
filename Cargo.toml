@@ -56,27 +56,27 @@ kata-mcp = { path = "crates/kata-mcp" }
 kata-test-harness = { path = "crates/kata-test-harness" }
 
 accesskit = "0.25"
+accesskit_consumer = "0.39"
 accesskit_winit = "0.34"
 aes = "0.8"
 arboard = "3.7"
 base64 = "0.22"
-bytemuck = "1.25"
 cbc = "0.1"
 cargo_metadata = "0.19"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 crc32fast = "1.5"
 criterion = "0.8"
-fontique = { version = "0.14", default-features = false, features = ["std"] }
 getrandom = "0.4"
+harfrust = "0.16"
 hmac = "0.12"
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 indexmap = { version = "2.15", features = ["serde"] }
 insta = { version = "1.49", features = ["yaml", "json"] }
 fax = "0.2"
 krilla = "0.8"
 lopdf = "0.48"
-parley = { version = "0.14", default-features = false, features = ["std"] }
 peniko = "0.6"
 png = "0.18"
 proptest = "1.12"

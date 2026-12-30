@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::typography::Typography;
 use kata_primitives::{Color, EighthPt, HalfPt, Line240, Twip};
 use serde::{Deserialize, Serialize};
 
@@ -486,6 +487,8 @@ pub struct ResolvedRunProps {
     pub asian_font: String,
     #[serde(default)]
     pub complex_font: String,
+    #[serde(default)]
+    pub typography: Typography,
 }
 
 fn whole() -> u16 {
@@ -550,6 +553,7 @@ impl ResolvedRunProps {
             shadow: false,
             asian_font: String::new(),
             complex_font: String::new(),
+            typography: Typography::default(),
         }
     }
 
@@ -650,6 +654,7 @@ impl ResolvedRunProps {
         if let Some(font) = &layer.complex_font {
             self.complex_font = font.resolve(theme).to_string();
         }
+        self.typography.apply(&layer.extras);
     }
 
     /// Whether the letters are drawn as outlines and not simply as text.

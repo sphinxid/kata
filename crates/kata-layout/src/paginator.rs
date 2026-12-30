@@ -2103,6 +2103,7 @@ fn draw_watermark(
         color: run_color,
         text: mark.text.clone(),
         glyphs,
+        shaped: Vec::new(),
     });
     if turned {
         commands.push(DrawCommand::PopTransform);
@@ -2213,6 +2214,7 @@ fn draw_line_numbers(doc: &Document, fonts: &FontDatabase, pages: &mut [LayoutPa
                 color: Color::rgb(0x59, 0x59, 0x59),
                 text,
                 glyphs,
+                shaped: Vec::new(),
             });
         }
     }
@@ -2882,6 +2884,7 @@ pub(crate) fn emit_placed_line_commands(
             color: marker.props.color,
             text: marker.text.clone(),
             glyphs: marker.glyphs.clone(),
+            shaped: Vec::new(),
         });
     }
 
@@ -2948,6 +2951,7 @@ pub(crate) fn emit_placed_line_commands(
                 color,
                 text: sp.text.clone(),
                 glyphs: sp.glyphs.clone(),
+                shaped: sp.shaped.clone(),
             });
         }
 

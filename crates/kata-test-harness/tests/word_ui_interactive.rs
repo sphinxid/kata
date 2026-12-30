@@ -602,7 +602,7 @@ fn typing_performance_with_60k_dictionary_is_fast() {
     // Also test desktop zero-allocation XRGB render path
     let mut renderer = CpuPageRenderer::new_desktop();
     let mut xrgb = vec![0_u32; (ctrl.viewport_width * ctrl.viewport_height) as usize];
-    let _ = ctrl.render_frame_into_xrgb(&mut renderer, &mut xrgb);
+    let _ = ctrl.draw_frame(|frame| renderer.draw_into_xrgb(frame, &mut xrgb));
     assert!(xrgb.iter().any(|&px| px != 0));
 }
 

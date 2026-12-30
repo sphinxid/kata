@@ -6,7 +6,7 @@ use kata_model::{
     Transaction, UnderlineStyle,
 };
 use kata_primitives::{Color, HalfPt, Line240};
-use kata_render::{CpuPageRenderer, RenderBackend, diff_rgba_images, resolve_runtime_backend};
+use kata_render::{CpuPageRenderer, diff_rgba_images};
 use kata_test_harness::{
     DocBuilder, TestApp, assert_golden_png, render_first_page_cpu, sha256_hex,
 };
@@ -101,13 +101,6 @@ fn tc_ui_007_and_008_visual_golden_and_cpu_determinism() {
         diff.changed_pixels > 10_000,
         "Dark theme must visibly update chrome pixels"
     );
-
-    // Verify fallback resolution never panics and honors explicit CpuVello
-    assert_eq!(
-        resolve_runtime_backend(RenderBackend::CpuVello),
-        RenderBackend::CpuVello
-    );
-    let _ = resolve_runtime_backend(RenderBackend::GpuVello);
 }
 
 /// TC-PERF-001: Incremental Keystroke Layout Latency on a 100-Page Styled Document

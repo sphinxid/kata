@@ -1,3 +1,4 @@
+use crate::shaping::ShapedGlyph;
 use kata_model::{ImageCrop, ObjectTransform};
 use kata_primitives::{Color, HalfPt, RectTwip, Twip};
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,10 @@ pub enum DrawCommand {
         color: Color,
         text: String,
         glyphs: Vec<PositionedGlyph>,
+        /// What is drawn instead of `glyphs` if letters depend on their neighbours. `glyphs` then
+        /// only tell the room of the characters.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shaped: Vec<ShapedGlyph>,
     },
     DrawImage {
         media_id: String,

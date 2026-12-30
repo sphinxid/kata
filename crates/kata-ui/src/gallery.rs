@@ -10,6 +10,7 @@ use kata_model::shape::{
     ArrowHead, ArtisticEffect, Dash, Effects, Fill, Geometry, Glow, Gradient, GradientKind,
     GradientStop, Line, PictureFormat, Recolor, Reflection, Shadow, Shape, Tone,
 };
+use kata_model::typography as names;
 use kata_model::{ColorValue, ImageCrop, TextEffects, ThemeColorSlot};
 use kata_primitives::{Color, Emu, RectTwip, Twip};
 use kata_render::UiDrawCmd;
@@ -176,6 +177,16 @@ struct Content {
     title: &'static str,
     width: f32,
     sections: Vec<Section>,
+}
+
+/// What the entries of the open menu are called: many of them only show a picture.
+pub(crate) fn entry_names(ctrl: &AppController) -> Vec<(WidgetAction, String)> {
+    let Some(crate::widgets::ActivePopover::Gallery(gallery)) = ctrl.active_popover else {
+        return Vec::new();
+    };
+    let items = content(ctrl, gallery).sections.into_iter();
+    let items = items.flat_map(|section| section.items);
+    items.map(|item| (item.action, item.label)).collect()
 }
 
 /// What a row of the list on the screen holds.
@@ -1638,6 +1649,24 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
                     ),
                 ],
             ));
+            for (title, name, choices) in [
+                ("Ligatures", names::LIGATURES, &names::LIGATURE_CHOICES[..]),
+                (
+                    "Number Forms",
+                    names::NUMBER_FORM,
+                    &names::NUMBER_FORM_CHOICES[..],
+                ),
+                (
+                    "Number Spacing",
+                    names::NUMBER_SPACING,
+                    &names::NUMBER_SPACING_CHOICES[..],
+                ),
+            ] {
+                let choice = |c: &(&'static str, &'static str)| {
+                    item(c.1, Look::Text, Change::LetterForm(name, c.0))
+                };
+                sections.push(list(title, choices.iter().map(choice).collect()));
+            }
             sections.push(list(
                 "Clear",
                 vec![item(

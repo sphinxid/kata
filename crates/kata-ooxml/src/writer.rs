@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as FmtWrite;
 use std::io::{Cursor, Write};
 
+use kata_model::typography::{STYLISTIC_SETS, setting_value};
 use kata_model::{
     Alignment, Block, BookmarkSpan, ColorValue, ContentsLine, ControlLevel, Document, EVERYONE,
     Editing, EmphasisMark, FieldCode, FloatingObject, FontRef, InlineKind, LineNumberRestart,
@@ -1479,9 +1480,15 @@ pub(crate) fn write_rpr_inner(rpr: &RunProps, theme: &Theme, out: &mut String) {
     if let Some(effects) = rpr.effects.as_ref().filter(|e| !e.is_none()) {
         write_text_effects(effects, theme, out);
     }
-    for name in ["ligatures", "numForm", "numSpacing", "cntxtAlts"] {
-        kept(&[name], out);
+    kept(&["ligatures", "numForm", "numSpacing"], out);
+    if let Some(sets) = rpr.extras.get(STYLISTIC_SETS) {
+        out.push_str("<w14:stylisticSets>");
+        for set in setting_value(sets).unwrap_or("").split_whitespace() {
+            let _ = write!(out, r#"<w14:styleSet w14:id="{}"/>"#, xml_escape(set));
+        }
+        out.push_str("</w14:stylisticSets>");
     }
+    kept(&["cntxtAlts"], out);
 }
 
 /// Whether a field only marks something, such as an entry for the index.
@@ -1985,7 +1992,7 @@ fn write_kept(extras: &std::collections::BTreeMap<String, String>, name: &str, o
     }
 }
 
-/// Settings of a run that Kata keeps but does not use itself.
+/// Settings of a run that are kept as they are in the file.
 pub(crate) const KEPT_RUN_SETTINGS: [&str; 15] = [
     "noProof",
     "snapToGrid",

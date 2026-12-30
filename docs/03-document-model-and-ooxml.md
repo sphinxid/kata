@@ -110,7 +110,6 @@ XML entities are not expanded. The other formats have limits of their own.
 
 ### Known differences from Word
 
-- Fonts embedded in a file are kept, but not used to show it.
 - Saving compresses the package anew, so the file is not the same byte for byte, even without changes.
 - Kinds of charts and layouts of SmartArt that Kata does not know are kept; see
   [10](10-word-parity-check.md).
