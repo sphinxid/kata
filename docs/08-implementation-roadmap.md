@@ -32,7 +32,7 @@ The [comparison with Word](10-word-parity-check.md) counts 498 features of 529 a
 
 ## Releases
 
-0.1.0 was the first one. The steps for a release are in the [release checklist](../packaging/RELEASE-CHECKLIST.md).
+0.1.1 is the first one. The steps for a release are in the [release checklist](../packaging/RELEASE-CHECKLIST.md).
 
 ## Open
 

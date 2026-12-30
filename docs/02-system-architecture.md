@@ -114,7 +114,8 @@ choose another scaling than that of the system in the options.
 
 The processor draws the window unless **Use the graphics card** is on in the options, see
 [04](04-layout-and-rendering-engine.md#drawing). `KATA_RENDERER=cpu` never uses the card, and
-`KATA_RENDERER=gpu` always does, even through a driver that works without a card.
+`KATA_RENDERER=gpu` always does, on Linux and macOS even through a driver that works without a card. The
+one of Windows crashes, so there the tests do not try the drawing with a card.
 
 ## Command line and server
 

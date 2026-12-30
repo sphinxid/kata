@@ -1,6 +1,6 @@
 //! The graphics card draws the same as the processor, and the processor steps in when it cannot.
-//! Without a card, a driver that works without one is used. If there is none either, the test says
-//! so and only checks that Kata goes on with the processor.
+//! Without a card, a driver that works without one is used. If there is none either, as always on
+//! Windows, the test says so and only checks that Kata goes on with the processor.
 use std::time::{Duration, Instant};
 
 use kata_render::{CpuPageRenderer, GpuPageRenderer};

@@ -44,7 +44,7 @@ pub struct GpuPageRenderer {
 
 impl GpuPageRenderer {
     /// Looks for a graphics card and gets it ready, which takes a moment. Drivers that only pretend
-    /// to be a card are slower than Kata itself; they are taken only if `also_software` is set.
+    /// to be a card are slower than Kata itself; they are taken only if `also_software` is set, and never on Windows.
     pub fn new(also_software: bool) -> Result<Self, RenderError> {
         let failed = |e: &dyn std::fmt::Display| RenderError::GpuInit(e.to_string());
         let instance = wgpu::Instance::default();
@@ -54,6 +54,8 @@ impl GpuPageRenderer {
         };
         let adapter = block_on(instance.request_adapter(&wanted)).map_err(|e| failed(&e))?;
         let info = adapter.get_info();
+        // The one of Windows, d3d10warp.dll, crashes when it draws a page, and the program with it.
+        let also_software = also_software && !cfg!(windows);
         if info.device_type == wgpu::DeviceType::Cpu && !also_software {
             return Err(RenderError::GpuInit("no graphics card was found".into()));
         }

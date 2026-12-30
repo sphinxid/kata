@@ -39,8 +39,8 @@ Parts of a Word file that Kata does not know, such as macros, are kept and saved
 ### Not there yet
 
 - Other languages for the menus; they are in English.
-- Printing on Windows and the use with screen readers are new and have not been tried with many
-  printers and screen readers yet.
+- Printing on Windows, the use with screen readers and the option to draw with the graphics card are
+  new and have not been tried with many printers, screen readers and cards yet.
 - The features marked "no" in the [comparison](docs/10-word-parity-check.md), such as sharing online,
   translation, macros and 3D models.
 
