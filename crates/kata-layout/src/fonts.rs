@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use skrifa::MetadataProvider;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::raw::TableProvider;
 
 use crate::font_catalog::{
     CatalogFont, FONT_CATALOG, ScriptTag, download_catalog_font, kata_font_cache_dir,
@@ -244,7 +245,7 @@ impl FontDatabase {
         self.lookup.keys().any(|k| k.family == key)
     }
 
-    /// Lists all distinct loaded font family names (bundled + downloaded + system fallback).
+    /// Names of all fonts that can be used: Kata's own, downloaded and installed ones.
     pub fn loaded_families(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -283,6 +284,46 @@ impl FontDatabase {
         self.fonts
             .iter()
             .any(|f| Self::glyph_id_in_font(f, probe) != 0)
+            || self.installed_with(probe, false, false).is_some()
+    }
+
+    /// An installed font that has `ch`.
+    fn installed_with(&self, ch: char, bold: bool, italic: bool) -> Option<FontId> {
+        let place = self.system_fonts()?.stand_in(ch, bold, italic)?;
+        let id = FontId(INSTALLED_BASE + place as u32);
+        self.get(id).map(|_| id)
+    }
+
+    /// Whether the font has symbols in the place of letters.
+    fn is_symbol_font(font: &LoadedFont) -> bool {
+        const SYMBOLS: u8 = 5;
+        let name = font.family.to_lowercase();
+        let known = ["symbol", "dingbat", "wingding", "webding", "d050000l"];
+        known.iter().any(|n| name.contains(n))
+            || skrifa::FontRef::from_index(font.bytes.as_slice(), font.index)
+                .and_then(|f| f.os2())
+                .is_ok_and(|os2| {
+                    os2.panose_10().first() == Some(&SYMBOLS)
+                        || os2.ul_code_page_range_1().unwrap_or(0) >> 31 == 1
+                })
+    }
+
+    /// The font to show the name of `family` in: its own, if that has the letters of the name.
+    /// Large fonts, mostly Chinese or Japanese ones, are not loaded only for that.
+    pub fn font_for_name(&self, family: &str) -> Option<FontId> {
+        const LARGE: u64 = 4 << 20;
+        let name = family.to_lowercase();
+        if !self.has_family(&name) {
+            let system = self.system_fonts()?;
+            let place = system.find(&name, false, false)?;
+            if system.faces[place].size > LARGE {
+                return None;
+            }
+        }
+        let id = self.resolve_font(family, false, false);
+        let font = self.get(id)?;
+        let letters = |c: char| c == ' ' || Self::glyph_id_in_font(font, c) != 0;
+        (!Self::is_symbol_font(font) && family.chars().all(letters)).then_some(id)
     }
 
     fn load_bundled_fonts(&mut self) {
@@ -661,6 +702,13 @@ impl FontDatabase {
             if Self::glyph_id_in_font(loaded, ch) != 0 {
                 let (fgid, fadv) = self.measure_char(loaded.id, size, ch);
                 return (loaded.id, fgid, fadv);
+            }
+        }
+        // 3. Any font installed on this computer
+        if let Some(id) = self.installed_with(ch, bold, italic) {
+            let (fgid, fadv) = self.measure_char(id, size, ch);
+            if fgid != 0 {
+                return (id, fgid, fadv);
             }
         }
         (primary, gid, adv)

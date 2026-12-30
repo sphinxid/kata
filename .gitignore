@@ -1,8 +1,63 @@
+# Build results
 /target
+/dist/
 **/*.rs.bk
 *.pdb
-.DS_Store
+*.profraw
+
+# Release packages (GitHub makes these)
+/kata-v*/
+/kata-mcp-v*/
+*.deb
+*.rpm
+*.msi
+*.wixobj
+*.wixpdb
+*.AppImage
+*.dmg
+/install.log
+
+# Pictures of failed drawing tests
 tests/golden_images/*.actual.png
 tests/golden_images/*.diff.png
+
+# Files of Kata while it runs
 *.kata-wal
 *.kata.tmp
+~$*.docx
+.~lock.*#
+
+# Own documents never belong here, only the small samples made for the tests
+*.pdf
+!/tests/corpus/pdf/*.pdf
+*.docx
+!/tests/corpus/docx/*.docx
+
+# Passwords, keys and certificates
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+id_rsa*
+id_ed25519*
+credentials*.json
+secrets*
+
+# Editors, tools and systems
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.claude/
+CLAUDE.local.md
+graphify-out/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+desktop.ini

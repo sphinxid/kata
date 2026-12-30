@@ -433,6 +433,9 @@ pub struct AppController {
     pub(crate) spike: Vec<ClipboardBundle>,
     /// First entry shown in the open menu, command list or dialog, see [`Self::popup_list`].
     pub menu_scroll: usize,
+    /// What was typed in the open font menu, and the entry that Enter chooses.
+    pub(crate) font_typed: String,
+    pub(crate) font_choice: Option<usize>,
     pub show_navigation_pane: bool,
     pub nav_tab: crate::nav_pane::NavTab,
     pub(crate) nav_scroll: f32,
@@ -648,6 +651,8 @@ impl AppController {
             edit_places: Vec::new(),
             spike: Vec::new(),
             menu_scroll: 0,
+            font_typed: String::new(),
+            font_choice: None,
             show_navigation_pane: false,
             nav_tab: crate::nav_pane::NavTab::default(),
             nav_scroll: 0.0,
@@ -1364,6 +1369,11 @@ impl AppController {
             }
             return;
         }
+        if self.active_popover == Some(ActivePopover::FontFamily) {
+            self.font_typed.push_str(text);
+            self.find_typed_font();
+            return;
+        }
         if self.command_palette_open {
             self.command_palette_query.push_str(text);
             self.command_palette_idx = 0;
@@ -1500,6 +1510,14 @@ impl AppController {
         if key == UiKey::Escape && (self.active_popover.is_some() || self.context_menu.is_some()) {
             self.active_popover = None;
             self.context_menu = None;
+            return;
+        }
+
+        if self.active_popover == Some(ActivePopover::FontFamily)
+            && !mods.primary()
+            && !mods.alt
+            && self.press_in_font_menu(key)
+        {
             return;
         }
 
@@ -2765,7 +2783,6 @@ impl AppController {
 
     fn handle_pointer_down(&mut self, x: f32, y: f32, clicks: u8, mods: Modifiers) {
         self.preferred_caret_x = None;
-        self.pending_run_props = None;
         if !self.popup_open() && !self.backstage_open {
             self.enter_part_at(x, y);
         }
@@ -2777,6 +2794,7 @@ impl AppController {
                 || self.begin_table_stroke(x, y)
                 || self.begin_ink(x, y))
         {
+            self.pending_run_props = None;
             return;
         }
         // Check topmost hit target first (Popovers > Backstage > Modals > Find Bar > Ribbon > Ruler > Panes > Status Bar)
@@ -2791,7 +2809,12 @@ impl AppController {
         if let Some(hit) = hit {
             let action = hit.action.clone();
             self.clicks = clicks;
+            // A format chosen for the next letters stays while other buttons are clicked.
+            let before = self.doc.selection;
             self.dispatch_widget_action(action, x, y);
+            if self.doc.selection != before {
+                self.pending_run_props = None;
+            }
             self.clicks = 0;
             return;
         }
@@ -2815,6 +2838,7 @@ impl AppController {
         if self.backstage_open || !frame.canvas_rect.contains(x, y) {
             return;
         }
+        self.pending_run_props = None;
         if clicks > 0
             && !mods.primary()
             && !mods.alt

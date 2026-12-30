@@ -3631,20 +3631,24 @@ fn draw_popover(
                 shown: FONT_MENU_ROWS,
             };
             let start = ctrl.popup_start();
-            let look = |name: &str| match name {
-                "Liberation Serif" | "Times New Roman" | "Georgia" => f_serif,
-                "Liberation Mono" | "Courier New" => f_mono,
-                _ => f_reg,
+            // Each name in its own font, as far as that has the letters.
+            let look = |name: &str| {
+                let own = ctrl.fonts().font_for_name(name);
+                own.unwrap_or(match name {
+                    "Times New Roman" | "Georgia" => f_serif,
+                    "Courier New" => f_mono,
+                    _ => f_reg,
+                })
             };
             let shown = names.into_iter().skip(start).take(FONT_MENU_ROWS);
             let items: Vec<(String, FontId)> = shown.map(|n| (n.clone(), look(&n))).collect();
-            let r = UiRect::new(left, top_y, 200.0, (items.len() as f32) * 24.0 + 40.0);
+            let r = UiRect::new(left, top_y, 250.0, (items.len() as f32) * 24.0 + 40.0);
             draw_shell(cmds, r);
             let track = UiRect::new(r.x, r.y + 5.0, r.w - 2.0, r.h - 44.0);
             draw_scroll_mark(cmds, track, list, start, pal);
             for (idx, (name, fid)) in items.iter().enumerate() {
                 let ir = UiRect::new(r.x + 5.0, r.y + 5.0 + (idx as f32) * 24.0, r.w - 10.0, 22.0);
-                if ir.contains(hx, hy) {
+                if ir.contains(hx, hy) || ctrl.font_choice == Some(start + idx) {
                     cmds.push(UiDrawCmd::FillRoundedRect {
                         x: ir.x,
                         y: ir.y,
@@ -3656,11 +3660,11 @@ fn draw_popover(
                 }
                 cmds.push(UiDrawCmd::Text {
                     font_id: *fid,
-                    font_size_px: 11.5,
+                    font_size_px: 13.0,
                     x: ir.x + 8.0,
                     baseline_y: ir.y + 15.5,
                     color: pal.text,
-                    text: name.clone(),
+                    text: fit_text_px(ctrl.fonts(), *fid, 13.0, name, ir.w - 20.0),
                 });
                 hits.push(HitTarget {
                     rect: ir,

@@ -100,6 +100,9 @@ impl AppController {
                 } else {
                     self.menu_scroll = 0;
                     self.active_popover = Some(pop);
+                    if pop == crate::widgets::ActivePopover::FontFamily {
+                        self.start_font_menu();
+                    }
                 }
             }
             WidgetAction::Ribbon(cmd) => self.handle_ribbon_command(cmd),

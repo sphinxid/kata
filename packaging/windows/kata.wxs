@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The installer for Windows, made with WiX 3: see the job "Windows" in .github/workflows/release.yml -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Kata" Version="$(var.Version)" Language="1033" Manufacturer="Kata contributors"
+           UpgradeCode="83AB6BC6-8F9C-4E1C-92A2-00E13554DD3D">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64"
+             Description="Word processor for Microsoft Word documents" />
+    <!-- A newer Kata takes the place of an older one. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Kata is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- The name has to end like that of the program. -->
+    <Icon Id="KataIcon.exe" SourceFile="$(var.Source)\packaging\windows\kata.ico" />
+    <Property Id="ARPPRODUCTICON" Value="KataIcon.exe" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/kata-editor/kata" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Kata" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <Feature Id="Main" Title="Kata" Level="1">
+      <ComponentGroupRef Id="Programs" />
+    </Feature>
+
+    <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
+      <Component Id="Kata" Guid="*" Win64="yes">
+        <File Id="kata.exe" Source="$(var.Files)\kata.exe" KeyPath="yes">
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Kata" Advertise="yes"
+                    Description="Word processor" Icon="KataIcon.exe" WorkingDirectory="INSTALLFOLDER" />
+        </File>
+      </Component>
+      <Component Id="KataMcp" Guid="*" Win64="yes">
+        <File Id="kata_mcp.exe" Source="$(var.Files)\kata-mcp.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="Licenses" Guid="*" Win64="yes">
+        <File Id="LICENSE_MIT" Source="$(var.Files)\LICENSE-MIT" KeyPath="yes" />
+        <File Id="LICENSE_APACHE" Source="$(var.Files)\LICENSE-APACHE" />
+        <File Id="LICENSE_ICONS" Source="$(var.Files)\LICENSE-ICONS" />
+        <File Id="LIBERATION_OFL.txt" Source="$(var.Files)\LIBERATION-OFL.txt" />
+      </Component>
+      <!-- Kata is offered under "Open with" and in the Windows settings for default programs. It does
+           not take the files away from another program. -->
+      <Component Id="FileTypes" Guid="4FE507F0-A7D6-4C14-A99A-B8521919363B" Win64="yes">
+        <RegistryKey Root="HKLM" Key="Software\Classes\Kata.Document">
+          <RegistryValue Type="string" Value="Document" KeyPath="yes" />
+          <RegistryValue Key="DefaultIcon" Type="string" Value="[INSTALLFOLDER]kata.ico" />
+          <RegistryValue Key="shell\open" Name="FriendlyAppName" Type="string" Value="Kata" />
+          <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLFOLDER]kata.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="Kata" Type="string" Value="Software\Kata\Capabilities" />
+        <RegistryKey Root="HKLM" Key="Software\Kata\Capabilities">
+          <RegistryValue Name="ApplicationName" Type="string" Value="Kata" />
+          <RegistryValue Name="ApplicationDescription" Type="string" Value="Word processor for Microsoft Word documents" />
+        </RegistryKey>
+        <File Id="document.ico" Name="kata.ico" Source="$(var.Source)\packaging\windows\kata.ico" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\.docx\OpenWithProgids" Name="Kata.Document" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="Software\Kata\Capabilities\FileAssociations" Name=".docx" Type="string" Value="Kata.Document" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\.dotx\OpenWithProgids" Name="Kata.Document" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="Software\Kata\Capabilities\FileAssociations" Name=".dotx" Type="string" Value="Kata.Document" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\.doc\OpenWithProgids" Name="Kata.Document" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="Software\Kata\Capabilities\FileAssociations" Name=".doc" Type="string" Value="Kata.Document" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\.odt\OpenWithProgids" Name="Kata.Document" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="Software\Kata\Capabilities\FileAssociations" Name=".odt" Type="string" Value="Kata.Document" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\.rtf\OpenWithProgids" Name="Kata.Document" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="Software\Kata\Capabilities\FileAssociations" Name=".rtf" Type="string" Value="Kata.Document" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Pages: welcome, licence, folder, ready, done -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <UIRef Id="WixUI_InstallDir" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Source)\packaging\windows\license.rtf" />
+  </Product>
+</Wix>

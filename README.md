@@ -14,6 +14,20 @@
 - **Regression-Proof Engineering**: An 8-layer automated testing strategy (unit, property-based invariants, deterministic headless layout snapshots, visual golden image diffs, OOXML round-trip corpus, E2E UI simulation, fuzzing, and performance benchmarks) built *before* feature code.
 - **Open-Source**: Dual-licensed under **MIT** and **Apache-2.0**.
 
+## Installing
+
+Each release on GitHub has these files:
+
+| System | File |
+| --- | --- |
+| Ubuntu 26.04, 24.04 and 22.04 | `.deb` for that version: `sudo apt install ./kata-….deb` |
+| Fedora, Red Hat, AlmaLinux and Rocky Linux from 8 on | `.rpm`: `sudo dnf install ./kata-….rpm` |
+| Other Linux systems | `.tar.gz`; the one of `ubuntu22` also runs on older systems |
+| Windows | `.msi` installer, or `.zip` to run without installing |
+| macOS | `universal.tar.gz`, for Apple silicon and Intel |
+
+A tag such as `v0.1.0` starts the release: `.github/workflows/release.yml` builds, tries and publishes the files.
+
 ## Documentation Index
 
 Start with the [Documentation Index & Review Checklist](docs/README.md), or jump directly to any specification:

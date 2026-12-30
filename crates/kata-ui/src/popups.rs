@@ -202,26 +202,90 @@ impl AppController {
         self.menu_scroll = self.popup_start().clamp(first, at);
     }
 
-    /// Names in the font menu.
+    /// Names in the font menu, from A to Z: usual ones, Kata's own and all installed ones.
     pub(crate) fn font_menu(&self) -> Vec<String> {
-        let mut names: Vec<String> = [
-            "Liberation Sans",
-            "Liberation Serif",
-            "Liberation Mono",
+        let mut names = self.fonts().loaded_families();
+        let usual = [
             "Calibri",
             "Times New Roman",
             "Arial",
             "Georgia",
             "Courier New",
-        ]
-        .map(String::from)
-        .into();
-        for loaded in self.fonts().loaded_families() {
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(&loaded)) {
-                names.push(loaded);
-            }
-        }
+        ];
+        names.extend(usual.map(String::from));
+        names.sort_by_cached_key(|n| n.to_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         names
+    }
+
+    /// The font menu opens at the font of the text.
+    pub(crate) fn start_font_menu(&mut self) {
+        let props = self.active_resolved_run_props();
+        let names = self.font_menu();
+        self.font_typed.clear();
+        self.font_choice = names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&props.font_family));
+        self.show_font_choice();
+    }
+
+    fn show_font_choice(&mut self) {
+        if let Some(at) = self.font_choice {
+            let first = (at + 1).saturating_sub(FONT_MENU_ROWS);
+            self.menu_scroll = self.popup_start().clamp(first, at);
+        }
+    }
+
+    /// Goes to the first font whose name starts with the typed letters.
+    pub(crate) fn find_typed_font(&mut self) {
+        let typed = self.font_typed.trim_start().to_lowercase();
+        let names = self.font_menu();
+        self.font_choice =
+            (names.iter()).position(|n| !typed.is_empty() && n.to_lowercase().starts_with(&typed));
+        if let Some(at) = self.font_choice {
+            // At the top, so that the fonts with similar names show below it.
+            self.menu_scroll = at;
+        }
+    }
+
+    pub(crate) fn press_in_font_menu(&mut self, key: UiKey) -> bool {
+        let last = self.font_menu().len().saturating_sub(1);
+        match key {
+            UiKey::Down => {
+                let next = self.font_choice.map_or(0, |n| n + 1);
+                self.font_choice = Some(next.min(last));
+            }
+            UiKey::Up => {
+                let next = self.font_choice.map_or(0, |n| n.saturating_sub(1));
+                self.font_choice = Some(next);
+            }
+            UiKey::Backspace => {
+                self.font_typed.pop();
+                self.find_typed_font();
+                return true;
+            }
+            UiKey::Space | UiKey::Char(_) => {
+                self.font_typed
+                    .push(if let UiKey::Char(c) = key { c } else { ' ' });
+                self.find_typed_font();
+                return true;
+            }
+            UiKey::Enter => {
+                let name = self
+                    .font_choice
+                    .and_then(|n| self.font_menu().into_iter().nth(n));
+                match name {
+                    Some(name) => {
+                        self.dispatch_widget_action(WidgetAction::SetFontFamily(name), 0.0, 0.0);
+                    }
+                    None => self.active_popover = None,
+                }
+                return true;
+            }
+            _ => return false,
+        }
+        self.show_font_choice();
+        true
     }
 
     /// Fonts of the chosen group in the font manager.

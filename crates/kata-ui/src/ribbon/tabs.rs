@@ -82,7 +82,13 @@ pub(super) fn home(ctrl: &AppController, slanted: FontId) -> Vec<Group<'_>> {
     );
 
     let family = Cell::Choice(Choice {
-        text: rpr.font_family.clone(),
+        text: if ctrl.active_popover == Some(ActivePopover::FontFamily)
+            && !ctrl.font_typed.is_empty()
+        {
+            ctrl.font_typed.clone()
+        } else {
+            rpr.font_family.clone()
+        },
         wide: 128.0,
         action: WidgetAction::TogglePopover(ActivePopover::FontFamily),
         tip: "Font",

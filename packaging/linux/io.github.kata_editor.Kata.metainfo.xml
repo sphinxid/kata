@@ -12,6 +12,7 @@
       Track Changes, threaded comments, and a headless MCP server (kata-mcp).
     </p>
   </description>
+  <url type="homepage">https://github.com/kata-editor/kata</url>
   <launchable type="desktop-id">kata.desktop</launchable>
   <provides>
     <binary>kata</binary>

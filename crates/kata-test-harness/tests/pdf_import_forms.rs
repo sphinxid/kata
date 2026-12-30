@@ -28,7 +28,14 @@ fn pdf(content: &str) -> Vec<u8> {
         dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => name, "Encoding" => "WinAnsiEncoding" }
     };
     let (regular, bold) = (font("Helvetica"), font("Helvetica-Bold"));
-    let resources = dictionary! { "Font" => dictionary! { "R" => regular, "B" => bold } };
+    // Paint of which 4 or 50 of 100 parts show, and none at all
+    let looks = dictionary! {
+        "Faint" => dictionary! { "ca" => 0.04 }, "Half" => dictionary! { "ca" => 0.5, "CA" => 0.5 },
+        "None" => dictionary! { "ca" => 0 }, "Solid" => dictionary! { "ca" => 1, "CA" => 1 },
+    };
+    let resources = dictionary! {
+        "Font" => dictionary! { "R" => regular, "B" => bold }, "ExtGState" => looks,
+    };
     let stream = pdf.add_object(Stream::new(dictionary! {}, content.into_bytes()));
     let page = pdf.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages, "Contents" => stream, "Resources" => resources,
@@ -418,4 +425,82 @@ fn text_keeps_away_from_the_line_below_it() {
     assert_eq!(far.0, near.0 + Twip(400));
     // The cursor is as high as the text.
     assert_eq!(far.1, near.1);
+}
+
+/// Browsers paint the grey behind code as black that is almost clear.
+#[test]
+fn paint_that_lets_the_page_show_through_is_light() {
+    let page = [
+        "/Faint gs",
+        &fill(BLACK, 60.0, 90.0, 400.0, 16.0),
+        "/Solid gs",
+        &say("R", 12.0, 72.0, 102.0, "Code on light grey"),
+        "/None gs",
+        &fill(BLACK, 60.0, 190.0, 400.0, 16.0),
+        "/Solid gs",
+        &say("R", 12.0, 72.0, 202.0, "Nothing behind this"),
+        &fill(BLACK, 60.0, 290.0, 400.0, 16.0),
+        "/Half gs 1 1 1 rg",
+        &say("R", 12.0, 72.0, 302.0, "Grey letters on black"),
+        "/Solid gs 0 0 0 rg",
+        &say("R", 12.0, 72.0, 402.0, "Plain end"),
+    ];
+    let doc = open(&page.join("\n"));
+    let behind = |text: &str| {
+        let para = paragraph(&doc, text);
+        let run = para.runs.iter().find_map(|r| r.props.shading.clone());
+        para.props.shading.clone().or(run)
+    };
+    let gray = |n| Some(ColorValue::Rgb(Color::rgb(n, n, n)));
+    assert_eq!(behind("Code on"), gray(245));
+    assert_eq!(behind("Nothing behind"), None);
+    assert_eq!(behind("Grey letters"), gray(0));
+    let letters = &paragraph(&doc, "Grey letters").runs[0].props;
+    assert_eq!(letters.color, gray(128));
+}
+
+/// Browsers draw the bullets of lists as shapes instead of letters.
+#[test]
+fn drawn_bullets_make_a_list() {
+    let circle = |x: f64, y: f64, r: f64| {
+        let k = r * 0.5523;
+        let (l, t, right, b) = (x - r, y - r, x + r, y + r);
+        format!(
+            "{l} {y} m {l} {} {} {t} {x} {t} c {} {t} {right} {} {right} {y} c \
+             {right} {} {} {b} {x} {b} c {} {b} {l} {} {l} {y} c h",
+            y - k,
+            x - k,
+            x + k,
+            y - k,
+            y + k,
+            x + k,
+            x - k,
+            y + k,
+        )
+    };
+    let mut page = say("R", 12.0, 72.0, 80.0, "Before the list");
+    for (n, text) in ["Apples", "Pears", "Plums"].iter().enumerate() {
+        let y = 110.0 + 18.0 * n as f64;
+        let _ = writeln!(page, "{} f", circle(82.0, y - 4.0, 2.2));
+        page += &say("R", 12.0, 96.0, y, text);
+    }
+    let _ = writeln!(page, "0.7 w {} S", circle(106.0, 160.0, 2.2));
+    page += &say("R", 12.0, 120.0, 164.0, "Small ones");
+    page += &fill(BLACK, 128.0, 176.0, 4.2, 4.2);
+    page += &say("R", 12.0, 144.0, 182.0, "Red ones");
+    page += &say("R", 12.0, 72.0, 220.0, "After the list");
+    let import = import_pdf_bytes(&pdf(&page), None).unwrap();
+    assert!(import.notices.is_empty(), "{:?}", import.notices);
+    let level = |text: &str| {
+        let list = &paragraph(&import.doc, text).props.list_ref;
+        list.as_ref().map(|l| l.ilvl)
+    };
+    for text in ["Apples", "Pears", "Plums"] {
+        assert_eq!(level(text), Some(0), "{text}");
+        assert_at(&import.doc, text, 96.0, place(&import.doc, text).1);
+    }
+    assert_eq!(level("Small ones"), Some(1));
+    assert_eq!(level("Red ones"), Some(2));
+    assert_eq!(level("Before the list"), None);
+    assert_eq!(level("After the list"), None);
 }

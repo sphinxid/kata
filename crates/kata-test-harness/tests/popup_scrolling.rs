@@ -212,9 +212,138 @@ fn the_font_menu_scrolls_when_it_is_long() {
         let fonts = ctrl.layout_engine.fonts_mut();
         fonts.register_font_bytes(&name, false, false, bytes.clone());
     }
+    // The menu opens at the font of the text; this one is at the top.
+    ctrl.dispatch_widget_action(WidgetAction::SetFontFamily("Arial".into()), 0.0, 0.0);
     ctrl.dispatch_widget_action(font, 0.0, 0.0);
     check_list("font menu", &mut ctrl);
     assert_eq!(ctrl.active_popover, Some(ActivePopover::FontFamily));
+}
+
+/// The names that show in the open font menu, with the font each is written in.
+fn font_names(ctrl: &AppController) -> Vec<(String, kata_layout::FontId)> {
+    let frame = build_word_ui_frame(ctrl);
+    let names = frame.hits.iter().filter_map(|h| match &h.action {
+        WidgetAction::SetFontFamily(name) => Some(name),
+        _ => None,
+    });
+    let drawn = |name: &String| {
+        frame.front.iter().rev().find_map(|c| match c {
+            kata_render::UiDrawCmd::Text { text, font_id, .. } if text == name => Some(*font_id),
+            _ => None,
+        })
+    };
+    names.map(|n| (n.clone(), drawn(n).unwrap())).collect()
+}
+
+#[test]
+fn the_font_menu_is_sorted_and_finds_what_is_typed() {
+    let mut ctrl = long_document();
+    let bytes = {
+        let id = ctrl.fonts().resolve_font("Liberation Mono", false, false);
+        ctrl.fonts().font_bytes(id).unwrap().to_vec()
+    };
+    let mut own = None;
+    for name in [
+        "Zilla Symbols",
+        "aardvark",
+        "Noto One",
+        "Noto Two",
+        "Ubuntu",
+        "Ubuntu Mono",
+    ]
+    .into_iter()
+    .chain(["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"])
+    {
+        let fonts = ctrl.layout_engine.fonts_mut();
+        let id = fonts.register_font_bytes(name, false, false, bytes.clone());
+        if name == "Ubuntu Mono" {
+            own = id;
+        }
+    }
+    ctrl.dispatch_widget_action(WidgetAction::SetFontFamily("Arial".into()), 0.0, 0.0);
+    let before = ctrl.doc.clone();
+    let open = WidgetAction::TogglePopover(ActivePopover::FontFamily);
+    ctrl.dispatch_widget_action(open.clone(), 0.0, 0.0);
+    let names = font_names(&ctrl);
+    assert_eq!(names[0].0, "aardvark");
+    assert_eq!(names[1].0, "Arial");
+    let press = |ctrl: &mut AppController, key: UiKey| {
+        ctrl.handle_event(UiEvent::KeyDown {
+            key,
+            mods: Modifiers::default(),
+            timestamp_ms: 0,
+        });
+    };
+    // A symbol font would write its name in symbols.
+    let symbols = ctrl.fonts().resolve_font("Zilla Symbols", false, false);
+    assert_eq!(ctrl.fonts().get(symbols).unwrap().family, "Zilla Symbols");
+    assert_eq!(ctrl.fonts().font_for_name("Zilla Symbols"), None);
+    // Letters go to the menu, not into the document.
+    for letter in ["u", "b", "x"] {
+        ctrl.handle_event(UiEvent::TextInput {
+            text: letter.into(),
+            timestamp_ms: 0,
+        });
+    }
+    assert!(texts(&ctrl).iter().any(|t| t == "ubx"));
+    press(&mut ctrl, UiKey::Backspace);
+    assert_eq!(ctrl.doc, before);
+    let shown = font_names(&ctrl);
+    let mono = shown.iter().find(|(n, _)| n == "Ubuntu Mono").unwrap();
+    assert_eq!(Some(mono.1), own, "a name shows in its own font");
+    press(&mut ctrl, UiKey::Down);
+    press(&mut ctrl, UiKey::Enter);
+    assert_eq!(ctrl.active_popover, None);
+    assert_eq!(ctrl.active_resolved_run_props().font_family, "Ubuntu Mono");
+    // The menu opens again where that font is.
+    ctrl.dispatch_widget_action(open, 0.0, 0.0);
+    assert!(font_names(&ctrl).iter().any(|(n, _)| n == "Ubuntu Mono"));
+}
+
+/// With nothing selected, what is chosen on the ribbon is for the letters typed next.
+#[test]
+fn formats_chosen_one_after_another_are_all_kept() {
+    let mut ctrl = AppController::new_blank_deterministic();
+    ctrl.handle_event(UiEvent::Resize {
+        width: 1920,
+        height: 1000,
+    });
+    let click = |ctrl: &mut AppController, wanted: &dyn Fn(&WidgetAction) -> bool| {
+        let frame = build_word_ui_frame(ctrl);
+        let hit = frame.hits.iter().rev().find(|h| wanted(&h.action)).unwrap();
+        let (x, y) = (hit.rect.x + 4.0, hit.rect.y + 4.0);
+        ctrl.handle_event(UiEvent::PointerDown {
+            x,
+            y,
+            clicks: 1,
+            mods: Modifiers::default(),
+        });
+        ctrl.handle_event(UiEvent::PointerUp { x, y });
+    };
+    click(&mut ctrl, &|a| {
+        *a == WidgetAction::TogglePopover(ActivePopover::FontFamily)
+    });
+    click(
+        &mut ctrl,
+        &|a| matches!(a, WidgetAction::SetFontFamily(name) if name == "Georgia"),
+    );
+    click(&mut ctrl, &|a| {
+        *a == WidgetAction::Ribbon(RibbonCommand::ToggleBold)
+    });
+    click(&mut ctrl, &|a| {
+        *a == WidgetAction::TogglePopover(ActivePopover::FontSize)
+    });
+    click(
+        &mut ctrl,
+        &|a| matches!(a, WidgetAction::SetFontSize(size) if size.0 == 48),
+    );
+    ctrl.handle_event(UiEvent::TextInput {
+        text: "Big".into(),
+        timestamp_ms: 0,
+    });
+    let look = ctrl.active_resolved_run_props();
+    assert_eq!((look.font_family.as_str(), look.size.0), ("Georgia", 48));
+    assert!(look.bold);
 }
 
 #[test]

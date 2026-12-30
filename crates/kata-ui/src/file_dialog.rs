@@ -44,6 +44,7 @@ pub fn pick_open_file(title: &str, filter_exts: &[&str]) -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
+        let _ = filter_exts;
         let script = format!(
             "POSIX path of (choose file with prompt \"{}\")",
             title.replace('"', "'")

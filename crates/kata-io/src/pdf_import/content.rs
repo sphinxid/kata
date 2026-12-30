@@ -152,6 +152,8 @@ pub(super) struct PageItems {
     pub links: Vec<(Rect, Rc<str>)>,
     pub unknown_chars: usize,
     pub drawings: usize,
+    /// Small round shapes, which may be the bullets of a list.
+    dots: Vec<(Rect, Color, &'static str)>,
     pub lost_images: usize,
     /// Invisible text, usually from text recognition on a scan.
     pub hidden_text: bool,
@@ -164,6 +166,9 @@ struct State<'a> {
     stroke: Color,
     fill_space: Option<Space>,
     stroke_space: Option<Space>,
+    /// From 0 for invisible to 1 for solid
+    fill_opacity: f64,
+    stroke_opacity: f64,
     line_width: f64,
     font: Option<Rc<PdfFont<'a>>>,
     size: f64,
@@ -178,6 +183,10 @@ struct State<'a> {
 }
 
 impl State<'_> {
+    fn fill_paint(&self, area: Option<Rect>, items: &PageItems) -> Option<Color> {
+        seen_through(self.fill, self.fill_opacity, area, items)
+    }
+
     fn cut(&mut self, clipping: &mut bool, path: Option<Rect>) {
         if !std::mem::take(clipping) {
             return;
@@ -295,6 +304,8 @@ impl<'a> Interpreter<'a> {
             stroke: Color::BLACK,
             fill_space: None,
             stroke_space: None,
+            fill_opacity: 1.0,
+            stroke_opacity: 1.0,
             line_width: 1.0,
             font: None,
             size: 0.0,
@@ -400,6 +411,17 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 "w" => s.line_width = n(0),
+                "gs" => {
+                    let name = args.first().and_then(|o| o.as_name().ok());
+                    if let Some(look) = name.and_then(|name| self.graphics_look(resources?, name)) {
+                        let opacity = |key: &[u8]| {
+                            let value = look.get_deref(key, self.pdf).ok().and_then(number);
+                            value.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+                        };
+                        s.fill_opacity = opacity(b"ca").unwrap_or(s.fill_opacity);
+                        s.stroke_opacity = opacity(b"CA").unwrap_or(s.stroke_opacity);
+                    }
+                }
                 "g" | "rg" | "k" | "G" | "RG" | "K" => {
                     let space = match op.operator.as_str() {
                         "g" | "G" => Space::Gray,
@@ -523,7 +545,7 @@ impl<'a> Interpreter<'a> {
                 "f" | "F" | "f*" => {
                     let bounds = path.bounds();
                     let paint = Paint {
-                        fill: Some(s.fill),
+                        fill: s.fill_paint(bounds, items),
                         even_odd: op.operator.ends_with('*'),
                         stroke: None,
                         clip: s.clip,
@@ -538,9 +560,12 @@ impl<'a> Interpreter<'a> {
                     let bounds = path.bounds();
                     let [a, b, ..] = s.ctm.0;
                     let paint = Paint {
-                        fill: op.operator.starts_with(['b', 'B']).then_some(s.fill),
+                        fill: s
+                            .fill_paint(bounds, items)
+                            .filter(|_| op.operator.starts_with(['b', 'B'])),
                         even_odd: op.operator.ends_with('*'),
-                        stroke: Some((s.stroke, s.line_width * a.hypot(b))),
+                        stroke: seen_through(s.stroke, s.stroke_opacity, bounds, items)
+                            .map(|color| (color, s.line_width * a.hypot(b))),
                         clip: s.clip,
                     };
                     path.paint(&paint, items);
@@ -600,6 +625,12 @@ impl<'a> Interpreter<'a> {
             _ => return None,
         };
         lopdf::decode_text_string(dict.get_deref(b"ActualText", self.pdf).ok()?).ok()
+    }
+
+    fn graphics_look(&self, resources: &'a Dictionary, name: &[u8]) -> Option<&'a Dictionary> {
+        let looks = resources.get_deref(b"ExtGState", self.pdf).ok()?;
+        let look = looks.as_dict().ok()?.get_deref(name, self.pdf).ok()?;
+        look.as_dict().ok()
     }
 
     fn font(&mut self, resources: &'a Dictionary, name: &[u8]) -> Option<Rc<PdfFont<'a>>> {
@@ -684,6 +715,7 @@ impl<'a> Interpreter<'a> {
     /// Connects text with the links, underlines and coloured boxes drawn around it.
     fn finish(items: &mut PageItems) {
         let (width, height) = (items.width, items.height);
+        read_bullets(items);
         items
             .chars
             .retain(|c| c.x1 > 0.0 && c.x0 < width && c.y > 0.0 && c.y - c.size < height);
@@ -703,6 +735,57 @@ impl<'a> Interpreter<'a> {
                 .filter(|color| *color != Color::WHITE);
         }
     }
+}
+
+/// Browsers draw the bullets of lists as small shapes. Those before a line become characters.
+fn read_bullets(items: &mut PageItems) {
+    const MOST: usize = 1000;
+    let mut dots = std::mem::take(&mut items.dots);
+    let squares = items.fills.iter().filter(|(r, _)| is_small(r));
+    dots.extend(squares.map(|(r, color)| (*r, *color, "▪")));
+    if dots.len() > MOST {
+        items.drawings += 1;
+        return;
+    }
+    let mut found = Vec::new();
+    for (r, color, text) in dots {
+        let middle = f64::midpoint(r.y0, r.y1);
+        let beside = |c: &&Char| {
+            (0.1..0.6).contains(&((c.y - middle) / c.size)) && !c.text.trim().is_empty()
+        };
+        let after = |c: &&Char| {
+            (0.0..3.0 * c.size).contains(&(c.x0 - r.x1))
+                && (0.15..0.75).contains(&(r.width() / c.size))
+        };
+        let line = || items.chars.iter().filter(beside);
+        let next = line().filter(after).min_by(|a, b| a.x0.total_cmp(&b.x0));
+        let first = next.filter(|next| {
+            let before = |c: &Char| c.x0 < r.x0 && c.x1 > r.x0 - 1.5 * next.size;
+            !line().any(before)
+        });
+        if let Some(first) = first {
+            found.push(Char {
+                text: Rc::from(text),
+                x0: r.x0,
+                x1: r.x1,
+                color,
+                underline: false,
+                strike: false,
+                background: None,
+                link: None,
+                ..first.clone()
+            });
+            items.fills.retain(|(fill, _)| *fill != r);
+        } else if text != "▪" {
+            items.drawings += 1;
+        }
+    }
+    items.chars.extend(found);
+}
+
+/// About as large as a bullet, and as wide as high
+fn is_small(r: &Rect) -> bool {
+    (1.5..9.0).contains(&r.width()) && (r.width() - r.height()).abs() < 0.15 * r.width()
 }
 
 /// Marks text with a rule at its foot or through its middle, and drops those rules.
@@ -743,6 +826,35 @@ pub(super) fn apply_text_rules(chars: &mut [Char], rules: &mut Vec<Rule>) {
         }
         !(under_it || through_it)
     });
+}
+
+/// How a colour looks that lets what is below it show through. Nothing if it cannot be seen.
+fn seen_through(
+    color: Color,
+    opacity: f64,
+    area: Option<Rect>,
+    items: &PageItems,
+) -> Option<Color> {
+    if opacity >= 1.0 {
+        return Some(color);
+    }
+    if opacity <= 0.0 {
+        return None;
+    }
+    let below = area.and_then(|r| {
+        let (x, y) = (f64::midpoint(r.x0, r.x1), f64::midpoint(r.y0, r.y1));
+        let mut fills = items.fills.iter().rev();
+        fills.find(|(fill, _)| fill.contains(x, y)).map(|(_, c)| *c)
+    });
+    let below = below.unwrap_or(Color::WHITE);
+    let mix = |top: u8, below: u8| {
+        (f64::from(top) * opacity + f64::from(below) * (1.0 - opacity)).round() as u8
+    };
+    Some(Color::rgb(
+        mix(color.r, below.r),
+        mix(color.g, below.g),
+        mix(color.b, below.b),
+    ))
 }
 
 fn to_color(space: &Space, args: &[Object]) -> Color {
@@ -800,7 +912,7 @@ fn show(
             }
             continue;
         };
-        if s.mode == 3 || s.mode == 7 {
+        if s.mode == 3 || s.mode == 7 || s.fill_opacity <= 0.0 {
             items.hidden_text = true;
         }
         if text.is_empty() || !(0.5..2000.0).contains(&size) || !x.is_finite() || !y.is_finite() {
@@ -818,6 +930,13 @@ fn show(
             let (sin, cos) = f64::from(angle).to_radians().sin_cos();
             (x * cos + y * sin, y * cos - x * sin)
         };
+        let middle = y - size * 0.3;
+        let spot = Rect {
+            x0,
+            y0: middle,
+            x1: x0 + ink,
+            y1: middle,
+        };
         let c = Char {
             text,
             x0,
@@ -825,7 +944,7 @@ fn show(
             y,
             size,
             face,
-            color: s.fill,
+            color: s.fill_paint(Some(spot), items).unwrap_or(s.fill),
             underline: false,
             strike: false,
             background: None,
@@ -891,6 +1010,12 @@ impl Part {
         let level =
             |w: &[(f64, f64)]| (w[0].0 - w[1].0).abs() < 0.3 || (w[0].1 - w[1].1).abs() < 0.3;
         !self.curved && self.points.windows(2).all(level)
+    }
+
+    /// Whether it is a small circle.
+    fn is_dot(&self, r: &Rect) -> bool {
+        let share = self.area().abs() / 2.0 / (r.width() * r.height());
+        self.curved && is_small(r) && (0.45..0.85).contains(&share)
     }
 
     /// Whether it is a box, which may have rounded corners.
@@ -987,6 +1112,9 @@ impl Path {
 
     fn paint(&mut self, paint: &Paint, items: &mut PageItems) {
         let path = std::mem::take(self);
+        if paint.fill.is_none() && paint.stroke.is_none() {
+            return;
+        }
         if let Some(color) = paint.fill
             && let Some(sides) = path.frame(paint.even_odd)
         {
@@ -1005,8 +1133,17 @@ impl Path {
                         add_fill(r, color, paint.clip, items);
                     }
                 } else if !part.is_straight() {
-                    let seen = paint.clip.is_none_or(|clip| clip.common(&r).is_some());
-                    items.drawings += usize::from(seen);
+                    if paint.clip.is_some_and(|clip| clip.common(&r).is_none()) {
+                        continue;
+                    }
+                    let line = paint.stroke.map(|(color, _)| (color, "◦"));
+                    match paint.fill.map(|color| (color, "•")).or(line) {
+                        Some((color, text)) if part.is_dot(&r) => {
+                            items.dots.push((r, color, text));
+                        }
+                        Some(_) => items.drawings += 1,
+                        None => {}
+                    }
                 }
             }
         }
