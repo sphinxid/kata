@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.kata_editor.Kata</id>
+  <id>io.github.sphinxid.Kata</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT OR Apache-2.0</project_license>
   <name>Kata</name>
@@ -12,7 +12,7 @@
       Track Changes, threaded comments, and a headless MCP server (kata-mcp).
     </p>
   </description>
-  <url type="homepage">https://github.com/kata-editor/kata</url>
+  <url type="homepage">https://github.com/sphinxid/kata</url>
   <launchable type="desktop-id">kata.desktop</launchable>
   <provides>
     <binary>kata</binary>

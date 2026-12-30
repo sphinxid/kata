@@ -13,7 +13,7 @@
     <!-- The name has to end like that of the program. -->
     <Icon Id="KataIcon.exe" SourceFile="$(var.Source)\packaging\windows\kata.ico" />
     <Property Id="ARPPRODUCTICON" Value="KataIcon.exe" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/kata-editor/kata" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/sphinxid/kata" />
     <Property Id="ARPNOMODIFY" Value="1" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">

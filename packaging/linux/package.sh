@@ -9,7 +9,7 @@ set -euo pipefail
 
 KIND=$1 TAG=$2 KATA=$3 MCP=$4 RESULT=$(realpath -m "$5")
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-ID=io.github.kata_editor.Kata
+ID=io.github.sphinxid.Kata
 SUMMARY="Word processor for Microsoft Word documents"
 ABOUT="Kata opens, edits and saves Word documents (.docx) and shows the pages as they print.
 It also reads and writes OpenDocument, RTF, HTML and Markdown files, and opens and exports PDF."
@@ -42,11 +42,11 @@ deb)
 Package: kata
 Version: $VERSION
 Architecture: $(dpkg --print-architecture)
-Maintainer: Kata contributors <kata-editor@users.noreply.github.com>
+Maintainer: Kata contributors <sphinxid@users.noreply.github.com>
 Installed-Size: $(du -sk "$ROOT/usr" | cut -f1)
 Section: editors
 Priority: optional
-Homepage: https://github.com/kata-editor/kata
+Homepage: https://github.com/sphinxid/kata
 Depends: $LINKED, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
 Recommends: libegl1, libwayland-egl1, libvulkan1, cups-client, xdg-utils
 Suggests: hunspell-en-us, espeak-ng
@@ -72,7 +72,7 @@ Version: $VERSION
 Release: 1
 Summary: $SUMMARY
 License: (MIT OR Apache-2.0) AND MIT AND OFL-1.1
-URL: https://github.com/kata-editor/kata
+URL: https://github.com/sphinxid/kata
 Requires: libX11, libX11-xcb, libXcursor, libXi, libxkbcommon, libxkbcommon-x11, libwayland-client
 Recommends: libglvnd-egl, libwayland-egl, vulkan-loader, cups-client, xdg-utils
 Suggests: hunspell-en-US, espeak-ng

@@ -8,7 +8,7 @@
 - [ ] `cargo build --release --bin kata --bin kata-mcp` builds stripped release binaries
 
 ## 2. Platform Packages
-- **Linux**: `.deb`, `.rpm`, Flatpak (`packaging/linux/io.github.kata_editor.Kata.metainfo.xml`, `packaging/linux/kata.desktop`), AppImage
+- **Linux**: `.deb`, `.rpm`, Flatpak (`packaging/linux/io.github.sphinxid.Kata.metainfo.xml`, `packaging/linux/kata.desktop`), AppImage
 - **Windows**: `.msi` (WiX) / `.exe` installer with `.docx`/`.dotx`/`.rtf`/`.odt` file associations
 - **macOS**: Universal (`aarch64-apple-darwin` + `x86_64-apple-darwin`) signed & notarized `.dmg`
 
