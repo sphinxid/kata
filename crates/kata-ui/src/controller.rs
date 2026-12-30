@@ -111,6 +111,10 @@ pub enum DragMode {
     Equation,
     #[default]
     None,
+    /// In the "Colors" dialog
+    Spectrum {
+        light: bool,
+    },
     SelectText,
     /// Selecting a block with Alt held.
     SelectBlock(crate::marked::BlockStart),
@@ -369,7 +373,8 @@ pub struct AppController {
     /// First object that shows in the selection pane.
     pub(crate) pane_scroll: usize,
     /// Where a gallery opens.
-    pub(crate) gallery_x: f32,
+    /// Left and upper edge of the open menu.
+    pub(crate) menu_place: (f32, f32),
     /// The control that the cursor at an edge is in, as long as it stays there.
     pub(crate) control_side: Option<(Option<u32>, Selection)>,
     /// A control that is selected with everything in it.
@@ -608,7 +613,7 @@ impl AppController {
             inside_group: false,
             drag_members: Vec::new(),
             pane_scroll: 0,
-            gallery_x: 240.0,
+            menu_place: (240.0, crate::popups::USUAL_MENU_TOP),
             control_side: None,
             chosen_control: None,
             control_menu: None,
@@ -3071,6 +3076,7 @@ impl AppController {
         match self.drag_mode {
             DragMode::None | DragMode::Margin(_) => {}
             DragMode::Field(id) => self.drag_in_field(id, x),
+            DragMode::Spectrum { light } => self.drag_spectrum(light, x, y),
             DragMode::Equation => self.drag_in_equation(x, y),
             DragMode::FileList { top, height } => self.drag_file_list(y, top, height),
             DragMode::SelectBlock(start) => {

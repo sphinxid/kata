@@ -12,7 +12,7 @@ mod table;
 mod text;
 
 use kata_model::graphic::PenTip;
-use kata_model::{CellDirection, CellSide, TableAlign, TableAutoFit};
+use kata_model::{Alignment, CellDirection, CellSide, CellVerticalAlign, TableAlign, TableAutoFit};
 use kata_model::{FracKind, LinearFormat, MathAlign, MathChange};
 use kata_model::{
     LineNumberRestart, MergeKind, NumFmt, PageTextDirection, SectionBreakType, UnderlineStyle,
@@ -22,6 +22,7 @@ use kata_primitives::{Color, Twip};
 use kata_model::shape::{Fill, TextAnchor, TextTurn};
 
 use crate::chart_edit::ChartCommand;
+use crate::colors::ColorFor;
 use crate::control_edit::{ControlCommand, NewControl};
 use crate::controller::{AppController, Modifiers, RibbonTab, UiKey, ViewMode};
 use crate::design::TextEffect;
@@ -196,6 +197,8 @@ pub enum WordCommand {
     SectionBreak(SectionBreakType),
     RemoveSectionBreak,
     LineBetweenColumns,
+    /// Where text is in the selected cells.
+    CellPlace(CellVerticalAlign, Alignment),
     LineNumbers(Option<LineNumberRestart>),
     PageColor(Option<Color>),
     // References
@@ -451,6 +454,10 @@ pub const COMMANDS: &[CommandInfo] = commands![
     HOME, "Font": [
         "Font Dialog...", "" => C::Form(FormKind::Font(Target::Selection));
         "Underline Styles...", "" => C::Gallery(Gallery::Underlines);
+        "Font Color...", "" => C::Gallery(Gallery::FontColor);
+        "Text Highlight Color...", "" => C::Gallery(Gallery::HighlightColor);
+        "Text Background Color (Shading)...", "" => C::Gallery(Gallery::Shading);
+        "Underline Color...", "" => C::Gallery(Gallery::UnderlineColor);
         "Double Underline", "Ctrl+Shift+D" => C::Underline(UnderlineStyle::Double);
         "Thick Underline", "" => C::Underline(UnderlineStyle::Thick);
         "Dotted Underline", "" => C::Underline(UnderlineStyle::Dotted);
@@ -672,7 +679,8 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "Page Colour: Light Blue", "" => C::PageColor(Some(Color::rgb(0xE3, 0xF2, 0xFD)));
         "Page Colour: Light Green", "" => C::PageColor(Some(Color::rgb(0xE8, 0xF5, 0xE9)));
         "Page Colour: Light Grey", "" => C::PageColor(Some(Color::rgb(0xF2, 0xF2, 0xF2)));
-        "More Page Colours...", "" => C::Ask(Prompt::PageColor);
+        "More Page Colours...", "" => C::Form(FormKind::Colors(ColorFor::Page));
+        "Page Color...", "" => C::Gallery(Gallery::PageColor);
     ]
     LAYOUT, "Page Setup": [
         "Page Setup...", "" => C::Form(FormKind::PageSetup);
@@ -1358,6 +1366,7 @@ impl AppController {
             C::NextHeaderSection { back } => self.go_to_next_header(back),
             C::SectionBreak(kind) => self.insert_section_break(kind),
             C::RemoveSectionBreak => self.remove_section_break(),
+            C::CellPlace(down, across) => self.place_in_cells(down, across),
             C::LineBetweenColumns => self.edit_section("Line Between Columns", |p| {
                 p.column_separator = !p.column_separator;
             }),

@@ -2,8 +2,11 @@
 
 Which features of Word does Kata have? The list of 529 features follows the ribbon of Word. It was
 taken from the feature catalogue of [WordCraft](https://github.com/storytold/wordcraft) (MIT or
-Apache-2.0, commit 4967264), an open-source word processor written in Rust; only the names of the
-features were used, not its code.
+Apache-2.0, commit 4967264), an open-source word processor written in Rust. The names of the features
+and the icons (`crates/kata-ui/assets/icons`) are from there, its code is not used.
+
+The test `ribbon_buttons` has the names of the buttons Word shows on each tab and checks that Kata
+shows them too, each with an icon. Buttons for features with "no" below are left out.
 
 "Partly" means that the feature exists but does less than in Word; the last column says what.
 Names in `code` are the names of commands or buttons: find them with Alt+Q, on the ribbon, or in the
@@ -105,7 +108,7 @@ numbers below are right.
 | Clipboard | Copy Formatting | yes | `Copy Formatting` |
 | Clipboard | Paste Formatting | yes | `Paste Formatting` |
 | Clipboard | Clipboard Pane | yes | `Clipboard Pane`: the last 24 pieces |
-| Font | Font | yes | `Font Family` |
+| Font | Font | yes | `Font` |
 | Font | Font Size | yes | `Font Size` |
 | Font | Increase Font Size | yes | `Increase Font Size` |
 | Font | Decrease Font Size | yes | `Decrease Font Size` |
@@ -142,7 +145,7 @@ numbers below are right.
 | Font | Enclose Characters | yes | `Enclose Characters...` |
 | Paragraph | Bullets | yes | `Bulleted List` |
 | Paragraph | Numbering | yes | `Numbered List` |
-| Paragraph | Multilevel List | yes | `Multilevel Outline List` |
+| Paragraph | Multilevel List | yes | `Multilevel List` |
 | Paragraph | Define New Multilevel List | yes | `Define New Multilevel List...` |
 | Paragraph | Multilevel List Library | yes | `Multilevel List...` |
 | Paragraph | Change List Level | yes | `Promote`, `Demote` |
@@ -159,10 +162,10 @@ numbers below are right.
 | Paragraph | Align Right | yes | `Align Right` |
 | Paragraph | Justify | yes | `Justify` |
 | Paragraph | Distributed | yes | `Distributed` |
-| Paragraph | Line Spacing | yes | `Line & Paragraph Spacing` |
+| Paragraph | Line Spacing | yes | `Line and Paragraph Spacing` |
 | Paragraph | Add Space Before | yes | `Add or Remove Space Before` |
-| Paragraph | Remove Space After | yes | `Decrease Spacing After` |
-| Paragraph | Shading | yes | `Paragraph Shading` |
+| Paragraph | Remove Space After | yes | `Less Space After Paragraph` |
+| Paragraph | Shading | yes | `Text Background Color (Shading)` |
 | Paragraph | Borders | yes | `Borders and Shading Dialog...` |
 | Paragraph | Horizontal Line | yes | `Horizontal Line` |
 | Paragraph | Paragraph Dialog | yes | `Paragraph Dialog...` |
@@ -235,17 +238,17 @@ numbers below are right.
 | Comments | Comment | yes | `Add New Comment...` |
 | Header & Footer | Header | yes | `Edit Header`, or double-click the margin |
 | Header & Footer | Footer | yes | `Edit Footer`, or double-click the margin |
-| Header & Footer | Page Number | yes | `Insert Live Page Number Field` |
+| Header & Footer | Page Number | yes | `Page Number` |
 | Header & Footer | Edit Header | yes | `Edit Header` |
 | Header & Footer | Edit Footer | yes | `Edit Footer` |
 | Header & Footer | Remove Header | yes | `Remove Header` |
 | Header & Footer | Remove Footer | yes | `Remove Footer` |
 | Header & Footer | Format Page Numbers | yes | `Format i, ii, iii`, `Start Page Numbers at...` |
-| Header & Footer | Close Header and Footer | yes | `Close Header & Footer Tools`, or Esc |
-| Header & Footer | Different First Page | yes | `Toggle Different First Page Header/Footer` |
-| Header & Footer | Different Odd & Even | yes | `Toggle Different Odd & Even Pages` |
+| Header & Footer | Close Header and Footer | yes | `Close Header & Footer`, or Esc |
+| Header & Footer | Different First Page | yes | `Different First Page` |
+| Header & Footer | Different Odd & Even | yes | `Different Odd & Even Pages` |
 | Header & Footer | Link to Previous | yes | `Link to Previous` |
-| Text | Text Box | yes | `Insert Floating Text Box` |
+| Text | Text Box | yes | `Simple Text Box` |
 | Text | Quick Parts | yes | `Quick Parts...`, F3 inserts one by its name |
 | Text | AutoText | yes | `AutoText...` |
 | Text | Document Property | yes | `Document Property...` |
@@ -283,7 +286,7 @@ numbers below are right.
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Document Formatting | Themes | partly | `Office`, `Classic`, `Slate`, `Warm` |
+| Document Formatting | Themes | partly | `Office Blue`, `Classic Serif`, `Modern Slate`, `Warm Editorial` |
 | Document Formatting | Style Set | yes | `Style Sets...`: ten |
 | Document Formatting | Colors | yes | `Theme Colors...` |
 | Document Formatting | Fonts | yes | `Theme Fonts...` |
@@ -298,8 +301,8 @@ numbers below are right.
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Page Setup | Margins | yes | `Page Margins` |
-| Page Setup | Orientation | yes | `Toggle Portrait / Landscape` |
+| Page Setup | Margins | yes | `Margins` |
+| Page Setup | Orientation | yes | `Orientation` |
 | Page Setup | Size | yes | `Paper Size...`: 22 sizes; any other in `Page Setup...` |
 | Page Setup | Columns | yes | `Number of Columns...`, `Line Between Columns`; equal widths |
 | Page Setup | Breaks | yes | `Section Break: Next Page`, `Column Break` |
@@ -313,15 +316,15 @@ numbers below are right.
 | Page Setup | Section Direction | yes | `Page Setup...`, tab Layout |
 | Page Setup | Text Direction | partly | `Text Direction: Vertical`: kept in the file for Word; Kata shows the lines horizontally |
 | Paragraph | Indent | yes | In the paragraph dialog and on the ruler |
-| Paragraph | Spacing | yes | `Increase Spacing Before`, `Increase Spacing After` |
+| Paragraph | Spacing | yes | `Space before:`, `Space after:` |
 | Arrange | Position | yes | `Position on Page...` |
-| Arrange | Wrap Text | yes | `Choose how text flows around the object` |
-| Arrange | Bring Forward | yes | `Bring Forward`, `Bring to Front`, `In Front` |
-| Arrange | Send Backward | yes | `Send Backward`, `Send to Back`, `Behind` |
+| Arrange | Wrap Text | yes | `Wrap Text` |
+| Arrange | Bring Forward | yes | `Bring Forward`, `Bring to Front`, `Bring in Front of Text` |
+| Arrange | Send Backward | yes | `Send Backward`, `Send to Back`, `Send Behind Text` |
 | Arrange | Selection Pane | yes | `Selection Pane` (Alt+F10) |
 | Arrange | Align | yes | `Align Objects Left` and the others of that menu |
 | Arrange | Group | yes | `Group Objects`, `Ungroup Objects` |
-| Arrange | Rotate | yes | Drag the round handle, `Type an exact angle`, `Flip H`, `Flip V` |
+| Arrange | Rotate | yes | Drag the round handle, `Rotation...`, `Flip Horizontal`, `Flip Vertical` |
 
 ## References
 
@@ -399,7 +402,7 @@ numbers below are right.
 | Comments | Delete All Resolved Comments | yes | `Delete All Resolved Comments` |
 | Comments | Previous | yes | `Previous Comment` |
 | Comments | Next | yes | `Next Comment` |
-| Comments | Show Comments | yes | `Show Pane` |
+| Comments | Show Comments | yes | `Show Comments` |
 | Comments | Resolve | yes | `Resolve or Reopen Comment` |
 | Comments | Reply | yes | `Reply to Comment...` |
 | Tracking | Track Changes | yes | `Toggle Track Changes`: text, formats, paragraphs, tables, pictures |
@@ -442,7 +445,7 @@ numbers below are right.
 | Zoom | Page Width | yes | `Page Width` |
 | Zoom | Zoom In | yes | `Zoom In` |
 | Zoom | Zoom Out | yes | `Zoom Out` |
-| Dark Mode | Switch Modes | yes | `Dark`, `Dark Page`, `Contrast` |
+| Dark Mode | Switch Modes | yes | `Dark`, `Dark Page`, `High Contrast` |
 | Window | New Window | yes | `New Window` |
 | Window | Arrange All | yes | `Arrange All Windows` |
 | Window | Split | yes | `Split Window (on/off)` |
@@ -510,8 +513,8 @@ numbers below are right.
 | Rows & Columns | Delete Table | yes | `Delete Table` |
 | Rows & Columns | Insert Above | yes | `Insert Row Above` |
 | Rows & Columns | Insert Below | yes | `Insert Row Below` |
-| Rows & Columns | Insert Left | yes | `Insert Column Left` |
-| Rows & Columns | Insert Right | yes | `Insert Column Right` |
+| Rows & Columns | Insert Left | yes | `Insert Left` |
+| Rows & Columns | Insert Right | yes | `Insert Right` |
 | Merge | Merge Cells | yes | `Merge Cells` |
 | Merge | Split Cells | yes | `Split Cells...` |
 | Merge | Split Table | yes | `Split Table` |
@@ -520,7 +523,7 @@ numbers below are right.
 | Cell Size | Column Width | yes | `Column Width...` |
 | Cell Size | Distribute Rows | yes | `Distribute Rows` |
 | Cell Size | Distribute Columns | yes | `Distribute Columns` |
-| Alignment | Alignment | yes | `Text at the top of the cell` and so on, and the paragraph alignment |
+| Alignment | Alignment | yes | `Align Top Left` and so on, and the paragraph alignment |
 | Alignment | Text Direction | yes | `Turn Text in Cells` |
 | Alignment | Cell Margins | yes | In `Table Properties...` |
 | Data | Sort | yes | `Sort...`, `Sort Table A to Z` |
@@ -589,8 +592,8 @@ numbers below are right.
 | Picture Styles | Picture Border | yes | `Picture Border...` |
 | Accessibility | Alt Text | yes | `Alt Text...` |
 | Size | Crop | yes | `Crop by Dragging`, `Crop to Shape...`, `Crop...` with numbers |
-| Size | Size | yes | Drag the handles, `Type an exact width`, `Type an exact height` |
-| Size | Rotation | yes | Drag the round handle, `Type an exact angle` |
+| Size | Size | yes | Drag the handles, `Width:`, `Height:` |
+| Size | Rotation | yes | Drag the round handle, `Rotation...` |
 
 ## Shape Format
 

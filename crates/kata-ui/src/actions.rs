@@ -94,7 +94,7 @@ impl AppController {
             }
             WidgetAction::PaneToggle(id) => self.toggle_hidden(id),
             WidgetAction::TogglePopover(pop) => {
-                self.gallery_x = click_x - 24.0;
+                self.menu_place = self.place_for_menu(click_x, click_y);
                 if self.active_popover == Some(pop) {
                     self.active_popover = None;
                 } else {
@@ -134,11 +134,7 @@ impl AppController {
                     delta.color = Some(col.map_or(ColorValue::Auto, ColorValue::Rgb));
                 });
             }
-            WidgetAction::SetHighlightColor(col) => {
-                self.toggle_run_format(|_, delta| {
-                    delta.highlight = col;
-                });
-            }
+            WidgetAction::SetHighlightColor(col) => self.highlight_text(col),
             WidgetAction::ToggleStrikethrough => {
                 self.toggle_run_format(|cur, delta| {
                     delta.strike = if cur.strike {

@@ -452,6 +452,9 @@ pub struct ResolvedRunProps {
     pub small_caps: bool,
     pub vanish: bool,
     pub color: Color,
+    /// Nobody chose the colour: black, or white on something dark.
+    #[serde(default)]
+    pub auto_color: bool,
     pub highlight: Option<Color>,
     pub vertical_align: VerticalAlign,
     pub lang: String,
@@ -498,6 +501,24 @@ pub struct ResolvedBorder {
 }
 
 impl ResolvedRunProps {
+    /// Keeps text without a colour of its own readable on this background, as Word does. What is
+    /// decided once stays: the nearest background counts.
+    pub fn stand_out(&mut self, background: Color) {
+        if !self.auto_color || background.a == 0 {
+            return;
+        }
+        self.auto_color = false;
+        let [r, g, b] = [background.r, background.g, background.b].map(u32::from);
+        // How bright it looks, of 255. Only really dark colours count.
+        let bright = (r * 76 + g * 151 + b * 29) / 256;
+        if bright <= 62 && self.color == Color::BLACK {
+            self.color = Color::WHITE;
+            if self.underline_color == Color::BLACK {
+                self.underline_color = Color::WHITE;
+            }
+        }
+    }
+
     fn base_default(theme: &Theme) -> Self {
         Self {
             font_family: theme.fonts.minor_latin.clone(),
@@ -512,6 +533,7 @@ impl ResolvedRunProps {
             small_caps: false,
             vanish: false,
             color: Color::BLACK,
+            auto_color: true,
             highlight: None,
             vertical_align: VerticalAlign::Baseline,
             lang: "en-US".to_string(),
@@ -561,6 +583,7 @@ impl ResolvedRunProps {
         }
         if let Some(c) = &layer.color {
             self.color = c.resolve(theme, Color::BLACK);
+            self.auto_color = matches!(c, ColorValue::Auto);
             // A plain colour takes the place of a gradient.
             if let Some(effects) = &mut self.effects {
                 effects.fill = None;

@@ -110,19 +110,20 @@ fn dialogs() -> Vec<ModalDialogKind> {
 
 fn popovers() -> [ActivePopover; 14] {
     use ActivePopover as P;
+    use kata_ui::gallery::{Gallery, menus::Menu};
     [
         P::FontFamily,
         P::FontSize,
-        P::FontColor,
-        P::HighlightColor,
-        P::LineSpacing,
+        P::Gallery(Gallery::FontColor),
+        P::Gallery(Gallery::HighlightColor),
+        P::Gallery(Gallery::Shading),
+        P::Gallery(Gallery::Menu(Menu::LineSpacing)),
         P::TableGrid,
-        P::MarkupMode,
-        P::Margins,
-        P::Watermark,
-        P::PasteMode,
-        P::ChangeCase,
-        P::ParagraphBorders,
+        P::Gallery(Gallery::Menu(Menu::Markup)),
+        P::Gallery(Gallery::Menu(Menu::Margins)),
+        P::Gallery(Gallery::Menu(Menu::Paste)),
+        P::Gallery(Gallery::Menu(Menu::Case)),
+        P::Gallery(Gallery::Menu(Menu::Borders)),
         P::More(RibbonTab::Home),
         P::More(RibbonTab::Insert),
     ]

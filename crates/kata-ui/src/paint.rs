@@ -56,6 +56,33 @@ impl Paint<'_> {
         });
     }
 
+    /// From left to right or from top to bottom; stops are at thousandths.
+    pub fn gradient(&mut self, r: UiRect, down: bool, stops: Vec<(u16, Color)>) {
+        use kata_layout::{DrawCommand, PathOp};
+        let at = |x: f32, y: f32| [(x * 9_525.0) as i32, (y * 9_525.0) as i32];
+        let to = if down { at(0.0, r.h) } else { at(r.w, 0.0) };
+        self.cmds.push(UiDrawCmd::Drawing {
+            x: r.x,
+            y: r.y,
+            dpi: 96.0,
+            commands: vec![DrawCommand::DrawPath {
+                path: vec![
+                    PathOp::Move([0, 0]),
+                    PathOp::Line(at(r.w, 0.0)),
+                    PathOp::Line(at(r.w, r.h)),
+                    PathOp::Line(at(0.0, r.h)),
+                    PathOp::Close,
+                ],
+                paint: kata_layout::Paint::Linear {
+                    from: [0, 0],
+                    to,
+                    stops,
+                },
+                stroke: None,
+            }],
+        });
+    }
+
     pub fn outline(&mut self, r: UiRect, radius: f32, width: f32, color: Color) {
         self.cmds.push(UiDrawCmd::StrokeRoundedRect {
             x: r.x,

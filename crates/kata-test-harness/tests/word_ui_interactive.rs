@@ -11,6 +11,7 @@ use kata_ui::{
 };
 use tempfile::tempdir;
 
+#[track_caller]
 fn click_action(ctrl: &mut AppController, predicate: impl Fn(&WidgetAction) -> bool) {
     let frame = build_word_ui_frame(ctrl);
     let hit = frame
@@ -732,8 +733,10 @@ fn groups_1_2_3_home_tools_extra_dialogs_and_contextual_tabs() {
     }
 
     // Group 1: Sort Paragraphs A -> Z
+    // The button opens the dialog, as in Word.
+    click_action(&mut ctrl, |a| *a == WidgetAction::OpenForm(FormKind::Sort));
     click_action(&mut ctrl, |a| {
-        matches!(a, WidgetAction::SortParagraphs { ascending: true })
+        *a == WidgetAction::Form(Box::new(FormAction::Ok))
     });
     let pids = ctrl.doc.ordered_paragraph_ids();
     assert_eq!(

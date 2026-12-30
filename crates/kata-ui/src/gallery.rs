@@ -1,5 +1,7 @@
 //! Galleries: menus whose entries show what they do, such as shapes, styles, colours and effects.
 
+pub mod menus;
+
 use kata_layout::objects::{picture_commands, shape_commands};
 use kata_layout::word_art::WARPS;
 use kata_layout::{DrawCommand, Paint as PagePaint, PathOp, PathStroke};
@@ -12,9 +14,11 @@ use kata_model::{ColorValue, ImageCrop, TextEffects, ThemeColorSlot};
 use kata_primitives::{Color, Emu, RectTwip, Twip};
 use kata_render::UiDrawCmd;
 
-use crate::commands::{Prompt, WordCommand};
+use crate::colors::ColorFor;
+use crate::commands::WordCommand;
 use crate::controller::AppController;
 use crate::equation::{EQUATIONS, Structures, picture};
+use crate::forms::FormKind;
 use crate::ink_edit::{Eraser, InkCommand};
 use crate::object_change::{Change, EffectChange, LineChange};
 use crate::overlays::ModalDialogKind;
@@ -26,6 +30,8 @@ use crate::workspace::WindowCommand;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Gallery {
+    /// A plain list of names
+    Menu(menus::Menu),
     ShowMarkup,
     Accept,
     Reject,
@@ -118,6 +124,12 @@ pub enum Gallery {
     Eraser,
     Windows,
     MoreTabs,
+    FontColor,
+    HighlightColor,
+    /// Behind words or paragraphs
+    Shading,
+    UnderlineColor,
+    PageColor,
     /// The window to put this one next to
     Beside,
     DiagramLayouts,
@@ -140,6 +152,8 @@ enum Look {
     /// Drawn in a cell of the size of the gallery.
     Drawing(Vec<DrawCommand>),
     Color(Color),
+    /// An icon and the name
+    Icon(&'static str),
     /// Only its name.
     Text,
 }
@@ -969,7 +983,6 @@ fn command(label: &str, command: WordCommand) -> Item {
     }
 }
 
-/// The colours of the theme, lighter and darker, and ten that never change.
 /// Widths and colours for the chosen pen.
 fn pen_gallery(ctrl: &AppController) -> Content {
     let run = |command| WidgetAction::Word(WordCommand::Ink(command));
@@ -1053,75 +1066,50 @@ fn pen_gallery(ctrl: &AppController) -> Content {
     }
 }
 
-fn color_sections(ctrl: &AppController, change: &dyn Fn(Tone) -> Change) -> Vec<Section> {
-    use ThemeColorSlot as S;
-    let slots = [
-        S::Light1,
-        S::Dark1,
-        S::Light2,
-        S::Dark2,
-        S::Accent1,
-        S::Accent2,
-        S::Accent3,
-        S::Accent4,
-        S::Accent5,
-        S::Accent6,
-    ];
-    let mut theme = Vec::new();
-    for (tint, shade, how) in [
-        (None, None, ""),
-        (Some(0x33), None, ", Lighter 80%"),
-        (Some(0x66), None, ", Lighter 60%"),
-        (Some(0x99), None, ", Lighter 40%"),
-        (None, Some(0xBF), ", Darker 25%"),
-        (None, Some(0x80), ", Darker 50%"),
-    ] {
-        for slot in slots {
-            // White cannot get lighter, nor black darker.
-            let (tint, shade) = match slot {
-                S::Light1 | S::Light2 => (None, shade.or(tint.map(|t| 0xFF - t / 4))),
-                S::Dark1 => (tint.or(shade.map(|s: u8| s.saturating_add(0x20))), None),
-                _ => (tint, shade),
-            };
-            let tone = Tone::solid(theme_color(slot, tint, shade));
-            let look = Look::Color(tone.resolve(&ctrl.doc.theme));
-            theme.push(item(
-                format!("{}{how}", slot_name(slot)),
-                look,
-                change(tone),
-            ));
-        }
-    }
-    let standard = [
-        ("Dark Red", 0xC0, 0, 0),
-        ("Red", 0xFF, 0, 0),
-        ("Orange", 0xFF, 0xC0, 0),
-        ("Yellow", 0xFF, 0xFF, 0),
-        ("Light Green", 0x92, 0xD0, 0x50),
-        ("Green", 0, 0xB0, 0x50),
-        ("Light Blue", 0, 0xB0, 0xF0),
-        ("Blue", 0, 0x70, 0xC0),
-        ("Dark Blue", 0, 0x20, 0x60),
-        ("Purple", 0x70, 0x30, 0xA0),
-    ];
-    let standard = standard.into_iter().map(|(name, r, g, b)| {
-        let color = Color::rgb(r, g, b);
-        item(
-            name,
-            Look::Color(color),
-            change(Tone::solid(ColorValue::Rgb(color))),
-        )
-    });
+/// The menu of a colour: none, the theme, ten that never change, the last ones and more.
+fn color_sections(ctrl: &AppController, what: ColorFor, none: &'static str) -> Vec<Section> {
+    let cell = |name: String, color: ColorValue| {
+        let look = Look::Color(color.resolve(&ctrl.doc.theme, Color::BLACK));
+        item(name, look, Change::Color(what, Some(Tone::solid(color))))
+    };
     let cells = |title, items| Section {
         title,
         cell: (24.0, 22.0),
         per_row: 10,
         items,
     };
-    vec![
-        cells("Theme Colors", theme),
-        cells("Standard Colors", standard.collect()),
-    ]
+    let theme = crate::colors::theme_colors().into_iter();
+    let standard = crate::colors::STANDARD.into_iter();
+    let mut out = vec![
+        list("", vec![item(none, Look::Text, Change::Color(what, None))]),
+        cells("Theme Colors", theme.map(|(n, c)| cell(n, c)).collect()),
+        cells(
+            "Standard Colors",
+            standard
+                .map(|(n, c)| cell(n.to_string(), ColorValue::Rgb(c)))
+                .collect(),
+        ),
+    ];
+    let recent = &ctrl.settings.colors.recent;
+    if !recent.is_empty() {
+        let own = recent.iter();
+        out.push(cells(
+            "Recent Colors",
+            own.map(|c| cell(crate::colors::hex(*c), ColorValue::Rgb(*c)))
+                .collect(),
+        ));
+    }
+    let more = WordCommand::Form(FormKind::Colors(what));
+    out.push(list("", vec![command("More Colors...", more)]));
+    out
+}
+
+fn color_menu(title: &'static str, sections: Vec<Section>) -> Content {
+    Content {
+        title,
+        width: 262.0,
+        sections,
+    }
 }
 
 fn list(title: &'static str, items: Vec<Item>) -> Section {
@@ -1424,6 +1412,7 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
     };
     let change = |c| WidgetAction::Change(Box::new(c));
     match gallery {
+        Gallery::Menu(menu) => menus::content(ctrl, menu),
         Gallery::Shapes => {
             let mut sections = shapes(&|name| change(Change::Draw(Drawing::Shape(name))), true);
             // Lines of one's own come after the ready-made ones.
@@ -1544,7 +1533,7 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
             }
         }
         Gallery::Fill => {
-            let mut sections = color_sections(ctrl, &|tone| Change::Fill(Fill::Solid(tone)));
+            let mut sections = color_sections(ctrl, ColorFor::Fill, "No Fill");
             let base = ctrl
                 .selected_shape()
                 .and_then(|s| s.fill.main_tone().cloned());
@@ -1553,8 +1542,6 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
             sections.push(list(
                 "More",
                 vec![
-                    item("No Fill", Look::Text, Change::Fill(Fill::None)),
-                    command("More Fill Colors...", WordCommand::Ask(Prompt::FillColor)),
                     command("Picture...", WordCommand::FillWithPicture),
                     dialog("Format Shape..."),
                 ],
@@ -1566,22 +1553,7 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
             }
         }
         Gallery::Outline => {
-            let mut sections =
-                color_sections(ctrl, &|tone| Change::Line(LineChange::Color(Some(tone))));
-            sections.push(list(
-                "Outline",
-                vec![
-                    item(
-                        "No Outline",
-                        Look::Text,
-                        Change::Line(LineChange::Color(None)),
-                    ),
-                    command(
-                        "More Outline Colors...",
-                        WordCommand::Ask(Prompt::OutlineColor),
-                    ),
-                ],
-            ));
+            let mut sections = color_sections(ctrl, ColorFor::Outline, "No Outline");
             sections.extend(line_sections(&Change::Line, true));
             Content {
                 title: "Outline",
@@ -1599,19 +1571,9 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
             }
         }
         Gallery::TextFill => {
-            let mut sections = color_sections(ctrl, &|tone| Change::TextFill(Fill::Solid(tone)));
+            let mut sections = color_sections(ctrl, ColorFor::TextFill, "No Fill");
             let base = Tone::theme(ThemeColorSlot::Accent1);
             sections.push(gradient_section(ctrl, &base, &Change::TextFill));
-            sections.push(list(
-                "More",
-                vec![
-                    item("No Fill", Look::Text, Change::TextFill(Fill::None)),
-                    command(
-                        "More Text Colors...",
-                        WordCommand::Ask(Prompt::TextFillColor),
-                    ),
-                ],
-            ));
             Content {
                 title: "Text Fill",
                 width: 262.0,
@@ -1619,17 +1581,7 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
             }
         }
         Gallery::TextOutline => {
-            let mut sections = color_sections(ctrl, &|tone| {
-                Change::TextLine(LineChange::Color(Some(tone)))
-            });
-            sections.push(list(
-                "Outline",
-                vec![item(
-                    "No Outline",
-                    Look::Text,
-                    Change::TextLine(LineChange::Color(None)),
-                )],
-            ));
+            let mut sections = color_sections(ctrl, ColorFor::TextOutline, "No Outline");
             sections.extend(line_sections(&Change::TextLine, false));
             Content {
                 title: "Text Outline",
@@ -1638,6 +1590,8 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
             }
         }
         Gallery::TextEffects => {
+            use crate::commands::WordCommand as C;
+            use crate::design::TextEffect;
             let cell = (56.0, 50.0);
             let styles =
                 word_art_styles()
@@ -1657,6 +1611,33 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
                 items: styles.collect(),
             }];
             sections.extend(effect_sections(ctrl, &Change::TextEffect, true));
+            sections.push(list(
+                "Letters",
+                vec![
+                    menus::run("textOutline", "Outline", C::Effect(TextEffect::Outline)),
+                    menus::run("effects", "Shadow", C::Effect(TextEffect::Shadow)),
+                    menus::run(
+                        "charborder",
+                        "Character Border",
+                        C::Effect(TextEffect::Border),
+                    ),
+                    menus::run(
+                        "phonetic",
+                        "Phonetic Guide...",
+                        C::Form(FormKind::PhoneticGuide),
+                    ),
+                    menus::run(
+                        "enclose",
+                        "Enclose Characters...",
+                        C::Form(FormKind::EncloseCharacters),
+                    ),
+                    menus::run(
+                        "fontdialog",
+                        "More Text Settings...",
+                        C::Form(FormKind::Font(crate::forms::Target::Selection)),
+                    ),
+                ],
+            ));
             sections.push(list(
                 "Clear",
                 vec![item(
@@ -1768,6 +1749,46 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
                     action: WidgetAction::SelectTab(tab),
                 })
                 .collect(),
+        ),
+        Gallery::FontColor => {
+            let mut sections = color_sections(ctrl, ColorFor::Text, "Automatic");
+            let base = Tone::theme(ThemeColorSlot::Accent1);
+            sections.push(gradient_section(ctrl, &base, &Change::TextFill));
+            color_menu("Font Color", sections)
+        }
+        Gallery::HighlightColor => {
+            let colors = crate::colors::HIGHLIGHTS.map(|(name, color)| {
+                item(name, Look::Color(color), Change::Highlight(Some(color)))
+            });
+            let sections = vec![
+                Section {
+                    title: "",
+                    cell: (32.0, 28.0),
+                    per_row: 5,
+                    items: colors.into(),
+                },
+                list(
+                    "",
+                    vec![item("No Color", Look::Text, Change::Highlight(None))],
+                ),
+            ];
+            Content {
+                title: "Text Highlight Color",
+                width: 182.0,
+                sections,
+            }
+        }
+        Gallery::Shading => color_menu(
+            "Text Background (Shading)",
+            color_sections(ctrl, ColorFor::Shading, "No Color"),
+        ),
+        Gallery::UnderlineColor => color_menu(
+            "Underline Color",
+            color_sections(ctrl, ColorFor::Underline, "Automatic"),
+        ),
+        Gallery::PageColor => color_menu(
+            "Page Color",
+            color_sections(ctrl, ColorFor::Page, "No Color"),
         ),
         Gallery::Windows => menu_of(
             "Switch Windows",
@@ -2341,6 +2362,8 @@ pub(crate) fn draw(
     let height = total.min(list_height(ctrl));
     let vw = ctrl.viewport_width as f32;
     let left = left.min(vw - content.width - 10.0).max(4.0);
+    let bottom = ctrl.viewport_height as f32 - height - 46.0;
+    let top = top.min(bottom).max(4.0);
     let shell = UiRect::new(left, top, content.width, height + 40.0);
     let shadow = UiRect::new(shell.x + 2.0, shell.y + 4.0, shell.w, shell.h);
     paint.fill(shadow, 6.0, paint.pal.ribbon_card_shadow);
@@ -2452,6 +2475,17 @@ fn draw_item(paint: &mut Paint<'_>, item: &Item, r: UiRect) {
                 });
             }
             paint.cmds.push(UiDrawCmd::PopClip);
+        }
+        Look::Icon(icon) => {
+            let colors = crate::button_icons::IconColors {
+                text: paint.pal.text,
+                accent: paint.pal.accent,
+                own: None,
+            };
+            let y = r.y + r.h * 0.5;
+            crate::button_icons::draw_svg_icon(paint.cmds, icon, (r.x + 15.0, y), 16.0, colors);
+            let label = paint.fitted(&item.label, r.w - 38.0, 11.5, false);
+            paint.write((r.x + 30.0, y + 4.0), 11.5, false, colors.text, &label);
         }
         Look::Text => {
             let color = paint.pal.text;
@@ -3281,35 +3315,12 @@ fn table_gallery(ctrl: &AppController, gallery: Gallery) -> Content {
             }
         }
         Gallery::CellShading => {
-            let mut sections = color_sections(ctrl, &Change::CellColor);
-            sections.push(list(
-                "",
-                vec![
-                    word("No Color", C::NoCellColor),
-                    word("More Colors...", C::Form(FormKind::TableBorders)),
-                ],
-            ));
-            Content {
-                title: "Shading",
-                width: 262.0,
-                sections,
-            }
+            color_menu("Shading", color_sections(ctrl, ColorFor::Cells, "No Color"))
         }
-        Gallery::PenColor => {
-            let mut sections = color_sections(ctrl, &|tone| Change::PenColor(Some(tone)));
-            sections.insert(
-                0,
-                list(
-                    "",
-                    vec![item("Automatic", Look::Text, Change::PenColor(None))],
-                ),
-            );
-            Content {
-                title: "Pen Color",
-                width: 262.0,
-                sections,
-            }
-        }
+        Gallery::PenColor => color_menu(
+            "Pen Color",
+            color_sections(ctrl, ColorFor::TablePen, "Automatic"),
+        ),
         Gallery::PenStyle => {
             let names = BORDER_STYLES.iter().enumerate();
             let items = names.map(|(n, (_, name))| word(*name, C::PenStyle(n as u8)));
@@ -3434,7 +3445,8 @@ fn text_gallery(ctrl: &AppController, gallery: Gallery) -> Content {
                 "More Underlines...",
                 C::Form(FormKind::Font(Target::Selection)),
             );
-            menu_of("Underline", items.chain([more]).collect())
+            let color = word("Underline Color...", C::Gallery(Gallery::UnderlineColor));
+            menu_of("Underline", items.chain([more, color]).collect())
         }
         Gallery::Bullets => {
             let items = BULLETS.iter().enumerate().map(|(n, bullet)| {

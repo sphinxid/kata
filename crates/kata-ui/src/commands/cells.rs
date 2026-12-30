@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use kata_model::table_design::{design, design_groups, is_design};
 use kata_model::table_grid::no_border;
 use kata_model::{
-    Block, BorderSpec, CellBlock, CellDirection, CellSide, CellVerticalAlign, ColorValue, DocOp,
-    DocPos, Paragraph, ParagraphProps, Selection, Table, TableAlign, TableAutoFit, TableCell,
-    TableRow, TableStyleDef, Transaction, VMerge,
+    Alignment, Block, BorderSpec, CellBlock, CellDirection, CellSide, CellVerticalAlign,
+    ColorValue, DocOp, DocPos, Paragraph, ParagraphProps, Selection, Table, TableAlign,
+    TableAutoFit, TableCell, TableRow, TableStyleDef, Transaction, VMerge,
 };
 use kata_primitives::{NodeId, Pct50, RectTwip, Twip};
 
@@ -510,6 +510,35 @@ impl AppController {
 
     pub(crate) fn align_cells(&mut self, align: CellVerticalAlign) {
         self.edit_cells("Cell Alignment", |c| c.v_align = align);
+    }
+
+    /// Text at the top, in the middle or at the bottom, and to the left or right.
+    pub(super) fn place_in_cells(&mut self, down: CellVerticalAlign, across: Alignment) {
+        let Some((id, block)) = self.cells_here() else {
+            return;
+        };
+        let mut table = self.doc.tables[&id].clone();
+        let mut ops = Vec::new();
+        for (row, cell) in table.cells_in(&block) {
+            let cell = &mut table.rows[row].cells[cell];
+            cell.v_align = down;
+            for block in &cell.blocks {
+                if let Block::Paragraph(para) = block
+                    && let Some(there) = self.doc.paragraph(*para)
+                {
+                    let mut props = there.props.clone();
+                    props.alignment = Some(across);
+                    ops.push(DocOp::SetParagraphProps { para: *para, props });
+                }
+            }
+        }
+        ops.push(DocOp::ReplaceTable {
+            table_id: id,
+            table,
+            upsert_paragraphs: Vec::new(),
+            remove_paragraphs: Vec::new(),
+        });
+        self.commit_tx(Transaction::new("Cell Alignment", ops));
     }
 
     /// Across, then down, then up.

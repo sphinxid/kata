@@ -11,7 +11,9 @@ use crate::overlays::{ModalDialogKind, filtered_palette_commands};
 use crate::paint::{TEXT, width};
 use crate::text_field::{FieldId, TextField};
 use crate::theme::WordPalette;
-use crate::widgets::{ActivePopover, UiRect, WidgetAction, build_word_ui_frame};
+use crate::widgets::{
+    ActivePopover, TAB_BAR_H, TITLE_BAR_H, UiRect, WidgetAction, build_word_ui_frame,
+};
 
 /// Entries that show at once.
 pub(crate) const PALETTE_ROWS: usize = 10;
@@ -58,6 +60,9 @@ pub(crate) fn draw_scroll_mark(
         });
     }
 }
+
+/// Where menus start that no button on the ribbon opened.
+pub(crate) const USUAL_MENU_TOP: f32 = TITLE_BAR_H + TAB_BAR_H + 38.0;
 
 impl AppController {
     /// Whether something is on top of the document that takes the mouse wheel.
@@ -112,6 +117,23 @@ impl AppController {
     pub fn popup_start(&self) -> usize {
         let list = self.popup_list();
         list.map_or(0, |list| self.menu_scroll.min(list.last_start()))
+    }
+
+    /// Below the button that was clicked, or where a menu usually is.
+    pub(crate) fn place_for_menu(&self, x: f32, y: f32) -> (f32, f32) {
+        let hits = build_word_ui_frame(self).hits;
+        let button = hits.iter().rev().find(|h| h.rect.contains(x, y));
+        let Some(r) = button.map(|h| h.rect).filter(|r| r.h < 80.0) else {
+            return ((x - 24.0).max(4.0), USUAL_MENU_TOP);
+        };
+        let wide = self.viewport_width as f32;
+        // An arrow on the right of a button: the menu starts below the button.
+        let x = if r.w < 16.0 && r.h < 40.0 {
+            r.x - 24.0
+        } else {
+            r.x
+        };
+        (x.min(wide - 230.0).max(4.0), r.y + r.h + 3.0)
     }
 
     /// Whole steps the mouse wheel moved. What is left over counts for the next time, because

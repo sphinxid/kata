@@ -177,7 +177,7 @@ impl AppController {
         ));
     }
 
-    pub(super) fn set_page_color(&mut self, color: Option<Color>) {
+    pub(crate) fn set_page_color(&mut self, color: Option<Color>) {
         if self.doc.settings.page_color != color {
             let op = DocOp::SetPageColor { color };
             self.commit_tx(Transaction::new("Page Colour", vec![op]));

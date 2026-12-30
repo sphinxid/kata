@@ -40,6 +40,14 @@ pub enum FormAction {
     Open(Key),
     Choose(Key, usize),
     Color(Key, Option<ColorValue>),
+    /// Opens the "Colors" dialog for a field.
+    MoreColors(Key),
+    /// A colour of the "Colors" dialog.
+    Paint(Color),
+    /// The mouse went down on all colours, or on the bar for how light they are.
+    Spectrum {
+        light: bool,
+    },
     Step(Key, i32),
     Press(Key),
     /// Chooses a cell of a table.
@@ -90,6 +98,8 @@ pub enum Input {
         none: &'static str,
     },
     Button,
+    /// A part of the "Colors" dialog.
+    Well(crate::colors::Well),
     /// Drawn by the dialog itself, this high.
     Preview(f32),
 }
@@ -182,7 +192,11 @@ impl Unit {
 
 impl Part {
     fn is_focusable(&self) -> bool {
-        self.enabled && !matches!(self.input, Input::Title | Input::Note | Input::Preview(_))
+        self.enabled
+            && !matches!(
+                self.input,
+                Input::Title | Input::Note | Input::Preview(_) | Input::Well(_)
+            )
     }
 
     fn has_label_above(&self) -> bool {
@@ -218,6 +232,7 @@ impl Part {
             Input::Title | Input::Check(_) => 20.0,
             Input::List { rows, .. } => *rows as f32 * LIST_ROW + 6.0,
             Input::Preview(h) => *h,
+            Input::Well(well) => well.height(),
             Input::Lines(_, rows) => *rows as f32 * LINE + 8.0,
             Input::Grid(grid) => (grid.shown + 1) as f32 * CELL + 2.0,
             _ => ROW,
@@ -681,6 +696,17 @@ impl Form {
         (out, y + high)
     }
 
+    /// Where a field of the open tab is in the window.
+    pub(crate) fn place_on_screen(&self, key: Key, view: (f32, f32)) -> Option<UiRect> {
+        let (_, inside, last) = self.frame(view);
+        let places = self.places().0;
+        let (_, r) = places
+            .into_iter()
+            .find(|(n, _)| self.parts[*n].key == key)?;
+        let y = inside.y + r.y - self.scroll.min(last);
+        Some(UiRect::new(inside.x + r.x, y, r.w, r.h))
+    }
+
     /// How wide a preview that spans some of the twelve columns is.
     pub(crate) fn preview_width(&self, span: u8) -> f32 {
         (self.width - 36.0 + GAP) / 12.0 * f32::from(span) - GAP
@@ -769,54 +795,17 @@ pub(crate) fn act(action: FormAction) -> WidgetAction {
 }
 
 /// The rows of the colour menu: theme colours with lighter and darker ones, then standard ones.
-pub(crate) fn color_rows() -> Vec<Vec<ColorValue>> {
-    use kata_model::ThemeColorSlot as S;
-    let slots = [
-        S::Light1,
-        S::Dark1,
-        S::Light2,
-        S::Dark2,
-        S::Accent1,
-        S::Accent2,
-        S::Accent3,
-        S::Accent4,
-        S::Accent5,
-        S::Accent6,
-    ];
-    let mut rows = Vec::new();
-    for (tint, shade) in [
-        (None, None),
-        (Some(0x33), None),
-        (Some(0x66), None),
-        (Some(0x99), None),
-        (None, Some(0xBF)),
-        (None, Some(0x80)),
-    ] {
-        let of = |slot| {
-            // White cannot get lighter, nor black darker.
-            let (tint, shade): (Option<u8>, Option<u8>) = match slot {
-                S::Light1 | S::Light2 => (None, shade.or(tint.map(|t: u8| 0xFF - t / 4))),
-                S::Dark1 => (tint.or(shade.map(|s: u8| s.saturating_add(0x20))), None),
-                _ => (tint, shade),
-            };
-            ColorValue::Theme { slot, tint, shade }
-        };
-        rows.push(slots.map(of).to_vec());
+pub(crate) fn color_rows(recent: &[Color]) -> Vec<Vec<ColorValue>> {
+    let theme = crate::colors::theme_colors();
+    let mut rows: Vec<Vec<ColorValue>> = theme
+        .chunks(10)
+        .map(|row| row.iter().map(|c| c.1.clone()).collect())
+        .collect();
+    let standard = crate::colors::STANDARD.map(|c| ColorValue::Rgb(c.1));
+    rows.push(standard.to_vec());
+    if !recent.is_empty() {
+        rows.push(recent.iter().map(|c| ColorValue::Rgb(*c)).collect());
     }
-    let standard = [
-        0xC0_0000,
-        0xFF_0000,
-        0xFF_C000,
-        0xFF_FF00,
-        0x92_D050,
-        0x00_B050,
-        0x00_B0F0,
-        0x00_70C0,
-        0x00_2060,
-        0x70_30A0_u32,
-    ];
-    let of = |c: u32| ColorValue::Rgb(Color::rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
-    rows.push(standard.map(of).to_vec());
     rows
 }
 
@@ -1027,6 +1016,7 @@ impl Form {
                     p.outline(own, 4.0, 1.5, pal.accent);
                 }
             }
+            Input::Well(well) => well.draw(p, own),
             Input::Preview(_) => {
                 p.fill(own, 4.0, Color::WHITE);
                 p.outline(own, 4.0, 1.0, pal.border);
@@ -1079,8 +1069,8 @@ impl Form {
             }
             Input::Color { value, none } => {
                 p.hit(view, close, "");
-                let rows = color_rows();
-                let h = SWATCH * rows.len() as f32 + 46.0;
+                let rows = color_rows(&ctrl.settings.colors.recent);
+                let h = SWATCH * rows.len() as f32 + 46.0 + 10.0 + 28.0;
                 let w = SWATCH * 10.0 + 16.0;
                 let below = anchor.y + anchor.h + 2.0;
                 let y = if below + h > view.h - 4.0 {
@@ -1100,8 +1090,9 @@ impl Form {
                 p.write_in(label, value.is_none(), p.pal.text, none);
                 p.hit(first, act(FormAction::Color(part.key, None)), "");
                 for (n, row) in rows.into_iter().enumerate() {
-                    // A little room before the standard colours.
-                    let y = shell.y + 34.0 + SWATCH * n as f32 + if n == 6 { 5.0 } else { 0.0 };
+                    // A little room before the standard and the last colours.
+                    let gap = 5.0 * n.saturating_sub(5) as f32;
+                    let y = shell.y + 34.0 + SWATCH * n as f32 + gap;
                     for (c, color) in row.into_iter().enumerate() {
                         let x = shell.x + 8.0 + SWATCH * c as f32;
                         let r = UiRect::new(x + 2.0, y + 2.0, SWATCH - 4.0, SWATCH - 4.0);
@@ -1116,6 +1107,13 @@ impl Form {
                         p.hit(r, act(FormAction::Color(part.key, Some(color))), "");
                     }
                 }
+                let last = UiRect::new(first.x, shell.y + h - 30.0, first.w, first.h);
+                if p.over(last) {
+                    p.fill(last, 3.0, p.pal.hover_bg);
+                }
+                let label = UiRect::new(last.x + 6.0, last.y, last.w - 12.0, last.h);
+                p.write_in(label, false, p.pal.text, "More Colors...");
+                p.hit(last, act(FormAction::MoreColors(part.key)), "");
             }
             _ => {}
         }
@@ -1188,6 +1186,12 @@ impl AppController {
                 form.set_color(key, color);
                 self.form_changed(key);
             }
+            FormAction::MoreColors(key) => {
+                (form.focus, form.open) = (Some(key), None);
+                self.open_form(FormKind::Colors(crate::colors::ColorFor::Field(key)));
+            }
+            FormAction::Paint(color) => self.paint_form(color),
+            FormAction::Spectrum { light } => self.start_spectrum(light),
             FormAction::Step(key, steps) => {
                 form.focus_on(key);
                 form.step(key, steps);
@@ -1261,7 +1265,12 @@ impl AppController {
                 self.form = Some(form);
             }
             // What it did may have opened another one.
-            Ok(()) if self.form.is_none() => self.close_form(),
+            Ok(()) if self.form.is_none() => {
+                self.close_form();
+                if let FormKind::Colors(crate::colors::ColorFor::Field(key)) = form.kind {
+                    self.form_changed(key);
+                }
+            }
             Ok(()) => {}
         }
     }

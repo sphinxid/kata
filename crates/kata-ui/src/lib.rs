@@ -2,7 +2,9 @@
 
 pub mod actions;
 pub mod auto_correct;
+mod button_icons;
 pub mod chart_edit;
+pub mod colors;
 pub mod commands;
 mod control_edit;
 pub mod controller;
@@ -41,6 +43,7 @@ pub mod print_panel;
 pub mod read_aloud;
 pub mod reading;
 mod review_panes;
+mod ribbon;
 pub mod settings;
 pub mod shape_edit;
 pub mod side_panes;

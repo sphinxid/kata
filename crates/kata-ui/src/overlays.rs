@@ -1,5 +1,5 @@
 use kata_layout::{FontDatabase, FontId};
-use kata_model::{Alignment, UnderlineStyle};
+use kata_model::Alignment;
 use kata_primitives::{Color, NodeId};
 use kata_render::UiDrawCmd;
 
@@ -7,11 +7,11 @@ use crate::controller::{AppController, RibbonCommand, RibbonTab, ViewMode};
 use crate::dialogs_extra::draw_extra_modal_content;
 use crate::forms::{FormKind, Target};
 use crate::object_geometry::ObjectRef;
+use crate::paint::Paint;
 use crate::popups::{PALETTE_ROWS, PopupList, draw_scroll_mark};
 use crate::theme::{IconKind, WordPalette, draw_icon};
 use crate::widgets::{
-    ActivePopover, BackstageSection, HitTarget, InlineModalKind, TITLE_BAR_H, UiRect, WidgetAction,
-    text_width_px,
+    BackstageSection, HitTarget, InlineModalKind, TITLE_BAR_H, UiRect, WidgetAction, text_width_px,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -486,183 +486,26 @@ pub fn filtered_palette_commands(query: &str) -> Vec<PaletteEntry> {
     found.into_iter().map(|(_, e)| e).collect()
 }
 
-/// Renders the contextual floating Microsoft Word Mini-Toolbar right above a text selection.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_mini_toolbar(
-    cmds: &mut Vec<UiDrawCmd>,
-    hits: &mut Vec<HitTarget>,
+/// The small toolbar next to selected text.
+pub(crate) fn draw_mini_toolbar(
+    paint: &mut Paint<'_>,
     ctrl: &AppController,
-    pal: WordPalette,
-    f_reg: FontId,
-    f_bold: FontId,
-    f_italic: FontId,
+    slanted: FontId,
     vw: f32,
     canvas_top: f32,
-    hx: f32,
-    hy: f32,
 ) {
-    let w = 342.0_f32;
-    let h = 36.0_f32;
-    let x = (ctrl.mini_toolbar_pos.0 - w * 0.35).clamp(12.0, (vw - w - 12.0).max(12.0));
-    let y = (ctrl.mini_toolbar_pos.1 - h - 10.0).max(canvas_top + 6.0);
-
-    // Card shadow + rounded surface
-    cmds.push(UiDrawCmd::FillRoundedRect {
-        x: x + 2.0,
-        y: y + 3.0,
-        w,
-        h,
-        radius: 6.0,
-        color: Color::rgba(0, 0, 0, 38),
-    });
-    cmds.push(UiDrawCmd::FillRoundedRect {
-        x,
-        y,
-        w,
-        h,
-        radius: 6.0,
-        color: pal.ribbon_card_bg,
-    });
-    cmds.push(UiDrawCmd::StrokeRoundedRect {
-        x,
-        y,
-        w,
-        h,
-        radius: 6.0,
-        width: 1.0,
-        color: pal.border,
-    });
-
-    let rpr = ctrl.active_resolved_run_props();
-    let mut bx = x + 6.0;
-    let by = y + 5.0;
-    let bh = 26.0;
-
-    let mut mini_btn = |bw: f32,
-                        label: &str,
-                        font_id: FontId,
-                        active: bool,
-                        action: WidgetAction,
-                        tip: &'static str| {
-        let r = UiRect::new(bx, by, bw, bh);
-        if active || r.contains(hx, hy) {
-            cmds.push(UiDrawCmd::FillRoundedRect {
-                x: r.x,
-                y: r.y,
-                w: r.w,
-                h: r.h,
-                radius: 4.0,
-                color: if active { pal.active_bg } else { pal.hover_bg },
-            });
-        }
-        cmds.push(UiDrawCmd::Text {
-            font_id,
-            font_size_px: 11.5,
-            x: r.x + (bw - (label.len() as f32 * 6.5)).max(4.0) * 0.5,
-            baseline_y: r.y + 17.5,
-            color: if active { pal.accent } else { pal.text },
-            text: label.to_string(),
-        });
-        hits.push(HitTarget {
-            rect: r,
-            action,
-            tooltip: tip,
-        });
-        bx += bw + 3.0;
-    };
-
-    mini_btn(
-        24.0,
-        "B",
-        f_bold,
-        rpr.bold,
-        WidgetAction::Ribbon(RibbonCommand::ToggleBold),
-        "Bold (Ctrl+B)",
-    );
-    mini_btn(
-        24.0,
-        "I",
-        f_italic,
-        rpr.italic,
-        WidgetAction::Ribbon(RibbonCommand::ToggleItalic),
-        "Italic (Ctrl+I)",
-    );
-    mini_btn(
-        24.0,
-        "U",
-        f_reg,
-        rpr.underline != UnderlineStyle::None,
-        WidgetAction::Ribbon(RibbonCommand::ToggleUnderline),
-        "Underline (Ctrl+U)",
-    );
-    mini_btn(
-        24.0,
-        "ab",
-        f_reg,
-        rpr.strike,
-        WidgetAction::ToggleStrikethrough,
-        "Strikethrough",
-    );
-    mini_btn(
-        26.0,
-        "A+",
-        f_bold,
-        false,
-        WidgetAction::GrowFont,
-        "Increase Font Size (Ctrl+])",
-    );
-    mini_btn(
-        26.0,
-        "A-",
-        f_reg,
-        false,
-        WidgetAction::ShrinkFont,
-        "Decrease Font Size (Ctrl+[)",
-    );
-    mini_btn(
-        26.0,
-        "Hi",
-        f_bold,
-        rpr.highlight.is_some(),
-        WidgetAction::SetHighlightColor(if rpr.highlight.is_some() {
-            None
-        } else {
-            Some(Color::rgb(0xFF, 0xF1, 0x00))
-        }),
-        "Toggle Yellow Highlight",
-    );
-    mini_btn(
-        26.0,
-        "A",
-        f_bold,
-        false,
-        WidgetAction::TogglePopover(ActivePopover::FontColor),
-        "Font Color",
-    );
-    mini_btn(
-        34.0,
-        "Link",
-        f_reg,
-        false,
-        WidgetAction::OpenInlineModal(InlineModalKind::Hyperlink),
-        "Insert Hyperlink (Ctrl+K)",
-    );
-    mini_btn(
-        28.0,
-        "Cmt",
-        f_reg,
-        false,
-        WidgetAction::OpenInlineModal(InlineModalKind::NewComment),
-        "New Comment",
-    );
-    mini_btn(
-        34.0,
-        "Font",
-        f_reg,
-        false,
-        WidgetAction::OpenForm(FormKind::Font(Target::Selection)),
-        "Font Dialog (Ctrl+D)",
-    );
+    let cells = crate::ribbon::mini(ctrl, slanted);
+    let (w, h) = (crate::ribbon::cells_width(&cells) + 12.0, 74.0);
+    let (px, py) = ctrl.mini_toolbar_pos;
+    let x = (px - w * 0.35).clamp(12.0, (vw - w - 12.0).max(12.0));
+    let y = (py - h - 10.0).max(canvas_top + 6.0);
+    let shell = UiRect::new(x, y, w, h);
+    let shadow = UiRect::new(x + 2.0, y + 3.0, w, h);
+    paint.fill(shadow, 6.0, Color::rgba(0, 0, 0, 38));
+    paint.fill(shell, 6.0, paint.pal.ribbon_card_bg);
+    paint.outline(shell, 6.0, 1.0, paint.pal.border);
+    let inside = UiRect::new(x + 6.0, y + 4.0, w - 12.0, h - 8.0);
+    crate::ribbon::draw_cells(paint, ctrl, &cells, inside);
 }
 
 /// Renders the right-click context menu (lazy spellcheck suggestions, clipboard, formatting, table ops).

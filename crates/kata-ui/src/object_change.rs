@@ -20,6 +20,9 @@ use crate::shape_edit::Drawing;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
+    /// A colour from a menu. `None` takes it away or makes it the usual one.
+    Color(crate::colors::ColorFor, Option<Tone>),
+    Highlight(Option<Color>),
     /// The colour of the selected cells of a table.
     CellColor(Tone),
     PenColor(Option<Tone>),
@@ -404,6 +407,8 @@ impl AppController {
         // The dialog stays open while its values change.
         self.active_popover = None;
         match change {
+            Change::Color(what, tone) => self.use_color(what, tone),
+            Change::Highlight(color) => self.highlight_text(color),
             Change::Draw(what) => self.start_drawing(what),
             Change::CellColor(tone) => self.shade_cells(Some(&tone.color)),
             Change::PenColor(tone) => {

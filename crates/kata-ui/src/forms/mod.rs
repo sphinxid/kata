@@ -59,6 +59,8 @@ pub enum Target {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FormKind {
+    /// "More Colors"
+    Colors(crate::colors::ColorFor),
     Options,
     CustomizeRibbon,
     CustomizeKeyboard,
@@ -148,7 +150,9 @@ pub enum FormKind {
     MergeField,
     MergeRule(MergeRule),
     CheckMerge,
-    FinishMerge { print: bool },
+    FinishMerge {
+        print: bool,
+    },
     Control,
     InsertChart,
     ChartType,
@@ -326,6 +330,7 @@ impl AppController {
             FormKind::Compare => self.compare_form(false),
             FormKind::Combine => self.compare_form(true),
             FormKind::RestrictEditing => self.restrict_form(),
+            FormKind::Colors(what) => self.colors_form(what),
             FormKind::Options => self.options_form(),
             FormKind::CustomizeRibbon => self.ribbon_form(),
             FormKind::CustomizeKeyboard => self.keyboard_form(),
@@ -450,6 +455,7 @@ impl AppController {
             FormKind::Field => Self::field_form_changed(&mut form, key),
             FormKind::Organizer => self.sync_organizer(&mut form, None),
             FormKind::RestrictEditing => Self::restrict_changed(&mut form),
+            FormKind::Colors(_) => Self::colors_form_changed(&mut form, key),
             FormKind::CustomizeRibbon => Self::ribbon_form_changed(&mut form, key),
             FormKind::CustomizeKeyboard => Self::keyboard_form_changed(&mut form, key),
             FormKind::Versions => self.versions_changed(&form, key),
@@ -766,6 +772,7 @@ impl AppController {
             FormKind::Compare => self.apply_compare(form, false),
             FormKind::Combine => self.apply_compare(form, true),
             FormKind::RestrictEditing => self.apply_restrict_form(form),
+            FormKind::Colors(what) => self.apply_colors(form, what),
             FormKind::Options => self.apply_options(form),
             FormKind::CustomizeRibbon => self.apply_ribbon(form),
             FormKind::CustomizeKeyboard => {

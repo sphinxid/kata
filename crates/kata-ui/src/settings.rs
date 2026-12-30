@@ -90,6 +90,7 @@ pub struct UserSettings {
     /// Pens of the Draw tab. None are the usual ones.
     pub pens: Vec<kata_model::graphic::InkPen>,
     pub reading: crate::reading::ReadingOptions,
+    pub colors: crate::colors::ColorMemory,
     pub look: crate::forms::Look,
     /// Tabs of the ribbon in their order; empty for the usual ones.
     pub ribbon: Vec<crate::forms::TabSetting>,

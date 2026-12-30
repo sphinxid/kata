@@ -187,6 +187,16 @@ pub struct LineBox {
 }
 
 impl LineBox {
+    /// Turns text without a colour of its own white where what lies behind it is dark.
+    pub(crate) fn stand_out(&mut self, behind: Option<Color>) {
+        let marker = self.list_marker.iter_mut().map(|m| &mut m.props);
+        for props in self.spans.iter_mut().map(|s| &mut s.props).chain(marker) {
+            if let Some(color) = props.shading.or(behind) {
+                props.stand_out(color);
+            }
+        }
+    }
+
     pub fn plain_text(&self) -> String {
         let mut s = String::new();
         for sp in &self.spans {
@@ -337,6 +347,36 @@ impl ParagraphLayouter {
 
     #[allow(clippy::too_many_arguments)]
     pub fn layout_paragraph_full(
+        doc: &Document,
+        para: &Paragraph,
+        fonts: &FontDatabase,
+        available_width: Twip,
+        default_tab_stop: Twip,
+        list_marker: Option<(String, Twip, Twip)>,
+        exclusions: &[ExclusionZone],
+        start_y_rel: Twip,
+        field_ctx: FieldEvalContext,
+    ) -> LaidOutParagraph {
+        let mut laid = Self::layout_lines(
+            doc,
+            para,
+            fonts,
+            available_width,
+            default_tab_stop,
+            list_marker,
+            exclusions,
+            start_y_rel,
+            field_ctx,
+        );
+        let behind = laid.resolved_ppr.shading;
+        for line in &mut laid.lines {
+            line.stand_out(behind);
+        }
+        laid
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_lines(
         doc: &Document,
         para: &Paragraph,
         fonts: &FontDatabase,
@@ -2022,6 +2062,7 @@ fn show_change(props: &mut ResolvedRunProps, look: ChangeLook, color: Color) {
         return;
     }
     props.color = color;
+    props.auto_color = false;
     props.underline_color = color;
     match look {
         ChangeLook::Bold => props.bold = true,

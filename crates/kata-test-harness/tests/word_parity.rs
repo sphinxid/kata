@@ -18,6 +18,11 @@ fn the_comparison_with_word_is_true() {
         .collect();
     // Buttons have no list of their own; their labels are in the code that draws them.
     let places = [
+        "ribbon/tabs",
+        "ribbon/objects",
+        "ribbon/tools",
+        "gallery",
+        "gallery/menus",
         "widgets",
         "overlays",
         "forms/text",

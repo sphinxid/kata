@@ -41,6 +41,17 @@ pub struct CellLine {
     pub line: LineBox,
 }
 
+/// Keeps the text of a dark cell readable, also in tables inside it.
+fn stand_out(lines: &mut [CellLine], tables: &mut [LaidOutTable], behind: Color) {
+    for line in lines {
+        line.line.stand_out(Some(behind));
+    }
+    let cells = tables.iter_mut().flat_map(|t| &mut t.rows);
+    for cell in cells.flat_map(|r| &mut r.cells) {
+        stand_out(&mut cell.lines, &mut cell.nested_tables, behind);
+    }
+}
+
 #[derive(Default)]
 struct CellContents {
     lines: Vec<CellLine>,
@@ -439,11 +450,14 @@ impl TableLayouter {
                 } else {
                     inner_w
                 };
-                let contents = if cell.v_merge == VMerge::Continue || cell.spacer {
+                let mut contents = if cell.v_merge == VMerge::Continue || cell.spacer {
                     CellContents::default()
                 } else {
                     Self::layout_cell(doc, cell, fonts, line_w, depth, lists)
                 };
+                if let Some(color) = resolved_shading {
+                    stand_out(&mut contents.lines, &mut contents.nested_tables, color);
+                }
                 let content_h = if turned { line_w } else { contents.height };
 
                 let cell_nat_h = (content_h + margins.top + margins.bottom).max(Twip(220));
