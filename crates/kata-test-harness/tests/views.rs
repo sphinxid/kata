@@ -599,7 +599,10 @@ fn a_speech_program_gets_the_sentences() {
     assert_eq!(said, "200 One -- $(not a command).\n200 Two `neither`.\n");
 
     // One that does not work does not go through the whole text.
-    ctrl.speech = Some(Speech::Espeak("/bin/false".into()));
+    let broken = folder.path().join("broken");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("written");
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).expect("may run");
+    ctrl.speech = Some(Speech::Espeak(broken));
     type_text(&mut ctrl, " Three. Four. Five. Six.");
     at_start(&mut ctrl);
     act(

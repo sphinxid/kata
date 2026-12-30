@@ -38,7 +38,7 @@ impl Default for SpellChecker {
 
 impl SpellChecker {
     pub fn with_builtin_dictionaries() -> Self {
-        let mut en_words: HashSet<String> = [
+        let en_words: HashSet<String> = [
             "a",
             "about",
             "academic",
@@ -436,22 +436,6 @@ impl SpellChecker {
         .into_iter()
         .map(String::from)
         .collect();
-
-        // Optionally enrich en-US with system dictionary if present on host OS
-        for dict_path in ["/usr/share/dict/american-english", "/usr/share/dict/words"] {
-            if let Ok(contents) = std::fs::read_to_string(dict_path) {
-                for line in contents.lines() {
-                    let w = line.trim();
-                    if w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic()) {
-                        let lw = w.to_ascii_lowercase();
-                        if lw != "teh" && lw != "bonjur" && lw != "recieve" {
-                            en_words.insert(lw);
-                        }
-                    }
-                }
-                break;
-            }
-        }
 
         let mut dictionaries = BTreeMap::new();
         dictionaries.insert("en-US".to_string(), en_words);
