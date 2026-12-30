@@ -1,66 +1,50 @@
-# 09 — Open-Source Governance, Licensing & Contributor Standards
+# 09. Contributing
 
-## 1. Licensing & Third-Party Dependency Policy
+## Licenses
 
-Kata is dual-licensed under the standard Rust ecosystem terms:
-- **MIT License** (`LICENSE-MIT`)
-- **Apache License, Version 2.0** (`LICENSE-APACHE`)
+Kata is under the MIT license or the Apache License 2.0, as the user chooses. Contributions are under
+both.
 
-### Automated License & Security Enforcement (`cargo-deny`)
-Every PR runs `cargo deny check` enforcing:
-- **Allowed Dependency Licenses**: `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0` (only where dynamically/file-level compatible), `CC0-1.0`.
-- **Disallowed Licenses**: No `GPL`/`AGPL` dependencies inside Kata crates (preserving clean MIT/Apache-2.0 licensing for all downstream users and embedders).
-- **Security Advisories**: Fails CI on any known RustSec vulnerability or unmaintained critical crate.
-- **Bundled Fonts**: Only OFL-1.1 / Apache-2.0 licensed fonts (`Carlito`, `Caladea`, `Liberation`, `Noto`) with complete license notices in `assets/fonts/LICENSES/`.
+- **Libraries** need a license that fits. `deny.toml` has the list (MIT, Apache-2.0, BSD, ISC, Zlib,
+  Unicode, MPL-2.0, CC0, BSL-1.0); GPL and AGPL are not allowed. `cargo deny check` compares it; it does
+  not run on GitHub yet, so run it after adding a library.
+- **Fonts** that are built in need the SIL Open Font License or Apache-2.0, with the text in
+  `assets/fonts/LICENSES`.
+- **Icons** are from WordCraft; see [their note](../crates/kata-ui/assets/icons/README.md).
 
----
+## Rules for code
 
-## 2. Rust Coding & Safety Standards
+- **No `unsafe`.** The workspace rejects it; the core crates forbid it for good.
+- **No crash on bad input.** Files, the clipboard and the journal can contain anything. Return an error
+  that says what is wrong.
+- **The core stays without windows.** `cargo xtask layers` knows which crate may use which.
+- **The same input gives the same output.** Do not let the order of a `HashMap` decide the order in a
+  file or on a page; use `BTreeMap` or `IndexMap`.
+- **Changes to a document** go through `Document::apply`, so that undo, tracking, protection and
+  recovery work.
+- `cargo fmt` and `cargo clippy` with all warnings as errors (`pedantic`, with exceptions in
+  `Cargo.toml`).
+- Rust edition 2024, at least Rust 1.88. GitHub uses the version named in the workflows.
 
-1. **Memory Safety (`unsafe` Policy)**:
-   - `#![forbid(unsafe_code)]` is mandatory in:
-     - `kata-primitives`
-     - `kata-model`
-     - `kata-ooxml`
-     - `kata-layout`
-     - `kata-review`
-     - `kata-mcp` *(Phase 6)*
-     - `xtask`
-   - Any `unsafe` required for OS print/windowing FFI in `kata-io` or `kata-ui` must be isolated into tiny audited adapter modules with explicit `// SAFETY:` invariants and `#![deny(unsafe_code)]` elsewhere.
-2. **Compiler & Lint Discipline**:
-   - Workspace-wide `[workspace.lints.clippy]` enables `pedantic` warnings (with noisy stylistic lints selectively allowed) and CI runs `cargo clippy --workspace --all-targets -- -D warnings`.
-   - Zero `.unwrap()` / `.expect()` on untrusted user data (`.docx` XML, clipboard HTML/RTF, font tables, WAL files). Fallible operations return typed `thiserror` errors.
-   - Strict formatting via `rustfmt` (`cargo fmt --check`).
-3. **MSRV (Minimum Supported Rust Version)**:
-   - Pinned in `rust-toolchain.toml` (tracking recent stable Rust; bumped deliberately with changelog note).
-4. **Determinism Rule**:
-   - Core crates (`kata-model`, `kata-layout`, `kata-ooxml`) must **never** iterate over standard `HashMap`/`HashSet` in ways that affect output ordering (XML serialization, layout order, snapshot order). Use `BTreeMap` or `IndexMap` with deterministic hashers (`rustc-hash` / fixed seed) whenever iteration order is observable.
+## Rules for the interface
 
----
+- Dialogs look and work as in Word, with clear labels.
+- A button for each feature that can be used with the mouse, and a name in the search (`Alt+Q`).
+- A new or changed feature also changes the [comparison with Word](10-word-parity-check.md); a test
+  compares it with the program.
 
-## 3. Pull Request & Regression Discipline
+## Pull requests
 
-Every Pull Request must satisfy:
-1. **Scoped & Atomic**: Focused on one feature, fix, or refactor; references an Issue or RFC.
-2. **Test Coverage Attached**:
-   - Bug fixes include a dedicated regression test reproducing the bug before the fix.
-   - Features include unit + invariant (`INV-*`) + deterministic layout/OOXML/UI tests referencing `TC-*` IDs.
-3. **Golden Image Reviews**: Any PR updating `tests/golden_images/` or `tests/snapshots/` must include a brief explanation of *why* the visual/layout change is intentional.
-4. **Zero Regressions**: All PR CI gates via `cargo xtask ci` (layer boundaries, Linux/Windows/macOS tests, `vello_cpu` visual goldens, clippy, cargo-deny, `iai-callgrind` perf check) must pass green before merge.
+1. One subject for each pull request, with the reason.
+2. Tests as in [06](06-testing-and-regression-strategy.md#rules). For a changed golden picture, say why
+   it looks different.
+3. `cargo xtask ci` passes.
+4. The documents say what is true after the change.
+5. No personal or confidential documents, in tests or anywhere else. `.gitignore` leaves out all `.pdf`
+   and `.docx` files outside of `tests/corpus`.
 
----
+For a big change, such as a new format or another structure of the document, open an issue first and
+describe what it is for and how it would work.
 
-## 4. RFC Process & Community Structure
-
-Major architectural changes (new file format backends, CRDT collaboration protocol, plugin/WASM scripting API, major DOM schema changes) go through a lightweight **RFC** process under `docs/rfcs/NNNN-short-title.md`:
-1. Motivation & Word parity requirements
-2. Detailed design & DOM / OOXML impact
-3. Invariants & deep test plan (`TC-*`)
-4. Alternatives considered & performance/memory impact
-
-Planned repository community files (created in Phase 0):
-- `CONTRIBUTING.md` (local setup, running headless/visual/fuzz tests, golden update workflow)
-- `CODE_OF_CONDUCT.md` (Contributor Covenant)
-- `SECURITY.md` (responsible disclosure for `.docx`/parser vulnerabilities)
-- `.github/ISSUE_TEMPLATE/` (`bug_report.yml` with `.docx` reproducer checklist, `word_parity_gap.yml`, `feature_request.yml`)
-- `.github/PULL_REQUEST_TEMPLATE.md` (with built-in regression test & invariant checklist)
+Report bugs and wishes at <https://github.com/sphinxid/kata/issues>. For a file that looks wrong, a small
+example without private contents helps most.

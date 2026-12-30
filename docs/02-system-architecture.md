@@ -1,244 +1,121 @@
-# 02 — System Architecture & Cargo Workspace Design
+# 02. Architecture
 
-## 1. Architectural Principles
+## Principles
 
-Kata is designed around five strict architectural boundaries that make a massive codebase maintainable, fast, and deeply testable:
+1. **The core knows nothing of windows.** The document, layout, files, review and PDF work without a
+   screen. The command line, the tests and `kata-mcp` use the same code as the window.
+2. **One way for changes.** A command makes a `Transaction` of `DocOp`s, the document applies it, the
+   layout is made again, the window is drawn from the layout.
+3. **Whole numbers in the core.** Sizes and places are twips (1/20 point) or EMU. Fractions only
+   appear when pixels are drawn.
+4. **No `unsafe` code.** The compiler rejects it in the whole workspace.
 
-1. **Strict Headless Core Separation**: `kata-model`, `kata-layout`, `kata-ooxml`, `kata-io`, and `kata-review` have **zero** GPU, windowing, or OS-GUI dependencies. Every core feature—including full paginated layout and `.docx`/`.pdf` conversion—runs deterministically in headless tests and CLI pipelines.
-2. **Unidirectional Data Flow**:
-   `User Input / Command -> Transaction (DocOps) -> kata-model (new Document Revision) -> kata-layout (LayoutSnapshot) -> kata-render (Vello Scene) -> Screen / PDF / Print`
-3. **Immutable Snapshots & Copy-on-Write (CoW)**: `kata-model` exposes cheap structural snapshots (`Arc`-backed persistent nodes / versioned revisions) so background workers (pagination, spellcheck, autosave, search indexing) read consistent document states with zero lock contention on the UI thread.
-4. **Exact Integer Geometry in Core**: All document dimensions, coordinates, line metrics, and page boxes are stored in integer **Twips** (`1/20 pt = 1/1440 in`) and **EMUs** (`1/914400 in`). Floating point is used strictly at the final GPU/screen rasterization boundary.
-5. **Test-First Crate Architecture**: `kata-test-harness` sits as a first-class workspace member with access to headless layout, headless GPU/CPU rendering, golden snapshot engines, and OOXML validators.
-
----
-
-## 2. High-Level System Architecture
-
-```mermaid
-flowchart TD
-    subgraph App["kata-app (Desktop Shell & CLI)"]
-        Window["Window & Lifecycle (winit)"]
-        WAL["Autosave & WAL Crash Recovery"]
-        CLI["Headless CLI (--export-pdf, --inspect)"]
-    end
-
-    subgraph UI["kata-ui (Custom Rust Ribbon & Editor UI)"]
-        Ribbon["Ribbon / Toolbars / Dialogs (taffy)"]
-        Canvas["Document Canvas & Selection Controller"]
-        A11y["Accessibility Tree (accesskit)"]
-        IME["Keyboard, Shortcuts & IME Handler"]
-    end
-
-    subgraph Render["kata-render (GPU & Vector Backend)"]
-        Vello["Vello + wgpu GPU Pipeline"]
-        VelloCpu["vello_cpu Fallback & Headless CI Renderer"]
-        DisplayList["Shared PageDisplayList"]
-    end
-
-    subgraph Core["Headless Core Engine (Zero GUI Dependencies)"]
-        Model["kata-model (DOM, Styles, Transactions, Undo)"]
-        Layout["kata-layout (Parley/HarfBuzz, Pagination, Tables)"]
-        Review["kata-review (Track Changes, Spellcheck, Search)"]
-        OOXML["kata-ooxml (.docx/.dotx Lossless Codec)"]
-        IO["kata-io (PDF, Print, MD, HTML, RTF, ODT, Clipboard)"]
-        MCP["kata-mcp (Phase 6: AI/Agent MCP Server)"]
-    end
-
-    Window --> UI
-    UI --> Model
-    UI --> Review
-    UI --> DisplayList
-    Canvas --> Layout
-    Model --> Layout
-    Model --> Review
-    Model --> OOXML
-    Model --> IO
-    Layout --> DisplayList
-    Layout --> IO
-    DisplayList --> Vello
-    DisplayList --> VelloCpu
-    CLI --> OOXML
-    CLI --> Layout
-    CLI --> IO
-    MCP --> Model
-    MCP --> Layout
-    MCP --> OOXML
-    WAL --> Model
-```
-
----
-
-## 3. Cargo Workspace & Crate Dependency Graph
+## The crates
 
 ```mermaid
 graph BT
-    primitives["kata-primitives<br/>(Twips, EMUs, Color, NodeId, Errors)"]
-    model["kata-model<br/>(DOM, PieceTable, Styles, Ops, Undo)"]
-    ooxml["kata-ooxml<br/>(ECMA-376 .docx Codec + Passthrough)"]
-    layout["kata-layout<br/>(Shaping, LineBreak, Pagination, Tables)"]
-    review["kata-review<br/>(TrackChanges, Spellcheck, Search, Diff)"]
-    io["kata-io<br/>(PDF, Print, HTML, MD, RTF, ODT)"]
-    render["kata-render<br/>(wgpu + vello + vello_cpu fallback)"]
-    ui["kata-ui<br/>(Ribbon, Canvas, Taffy, AccessKit, winit)"]
-    mcp["kata-mcp [Phase 6]<br/>(Headless MCP Agent Server)"]
-    app["kata-app<br/>(Binary, WAL, Settings, CLI)"]
-    harness["kata-test-harness<br/>(Fixtures, Golden Diffs, Proptest, Fuzz)"]
-    xtask["xtask<br/>(cargo xtask ci / layers / goldens)"]
-
-    model --> primitives
-    ooxml --> model
-    layout --> model
-    review --> model
-    io --> model
-    io --> layout
+    primitives["kata-primitives"]
+    model["kata-model"] --> primitives
+    ooxml["kata-ooxml"] --> model
+    layout["kata-layout"] --> model
+    review["kata-review"] --> model
+    io["kata-io"] --> layout
     io --> ooxml
-    render --> layout
-    ui --> model
-    ui --> layout
+    render["kata-render"] --> layout
+    ui["kata-ui"] --> io
     ui --> review
     ui --> render
-    ui --> io
-    mcp --> model
-    mcp --> layout
-    mcp --> ooxml
-    mcp --> io
-    app --> ui
-    app --> ooxml
-    app --> io
-    harness --> model
-    harness --> layout
-    harness --> ooxml
-    harness --> io
-    harness --> render
-    harness --> review
-    harness --> ui
+    mcp["kata-mcp"] --> io
+    mcp --> review
+    app["kata-app"] --> ui
 ```
 
-### 3.1 Crate Responsibilities & Safety Policies
+| Crate | What is in it | Main libraries |
+|---|---|---|
+| `kata-primitives` | Units, colors, rectangles, node numbers | |
+| `kata-model` | The document, styles, numbering, tables, fields, equations, tracked changes, edits, undo, the check of the rules of a valid document | `unicode-segmentation` |
+| `kata-ooxml` | Reading and saving `.docx` and `.dotx`, passwords, charts, SmartArt, ink, embedded files | `zip`, `quick-xml`, `aes`, `sha2` |
+| `kata-layout` | Fonts, lines, pages, tables, equations, shapes, hyphenation; the drawing commands of a page | `skrifa`, `unicode-bidi`, `unicode-linebreak` |
+| `kata-review` | Spelling, grammar, thesaurus, search, compare and combine, fields, formulas, citations, mail merge | `regex` |
+| `kata-io` | PDF export and import, `.doc`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.tex`, clipboard, printing, lists of recipients | `krilla`, `lopdf`, `pulldown-cmark`, `arboard`, `image` |
+| `kata-render` | Turns the drawing commands into pixels; picture effects | `vello_cpu`, `image` |
+| `kata-ui` | The window: ribbon, dialogs, panes, mouse, keyboard, settings | `winit`, `softbuffer`, `taffy`, `accesskit` |
+| `kata-app` | The program `kata`: command line and crash recovery | `clap` |
+| `kata-mcp` | The program `kata-mcp`: a server without a window | `serde_json` |
+| `kata-test-harness` | Tests that need several crates, and helpers for them | `proptest`, `lopdf` |
+| `xtask` | `cargo xtask ci`, `layers`, `bless-goldens` | `cargo_metadata` |
 
-| Crate | Primary Responsibilities | `unsafe` Policy | Key Dependencies |
-|-------|--------------------------|-----------------|------------------|
-| **`kata-primitives`** | Units (`Twip`, `Emu`, `HalfPt`, `EighthPt`), `Color`, `Rect`, `NodeId`, `RevisionId`, `Locale`, shared error types. | `#![forbid(unsafe_code)]` | `serde`, `thiserror` |
-| **`kata-model`** | Canonical Document Tree, Piece Table / Rope text store, Style Registry & Cascade Resolver, Sections, Tables, Floats, Numbering, Fields, Revisions, Comments, Transaction/Command Engine, Undo/Redo stack, Invariant Checker. | `#![forbid(unsafe_code)]` | `slotmap`, `ropey` (or custom piece table), `smallvec`, `indexmap`, `im` / CoW `Arc` |
-| **`kata-ooxml`** | OPC ZIP package reader/writer, ECMA-376 XML parser/serializer (`document.xml`, `styles.xml`, `numbering.xml`, `settings.xml`, `footnotes.xml`, `comments.xml`, `header*.xml`, `theme1.xml`, media, relationships), lossless unknown-XML passthrough store. | `#![forbid(unsafe_code)]` | `zip`, `quick-xml`, `roxmltree` (validation) |
-| **`kata-layout`** | Font database (`fontique`), BiDi & Unicode segmentation (`unicode-bidi`, `unicode-segmentation`, `unicode-linebreak`), HarfBuzz shaping (`parley` + `swash`/`rustybuzz`), hyphenation, paragraph/line breaking, table solver, float exclusion, footnote balancing, incremental page pagination, hit-testing API, `PageDisplayList` emitter. | `#![forbid(unsafe_code)]` | `parley`, `fontique`, `swash`, `unicode-bidi`, `unicode-linebreak`, `unicode-segmentation`, `hyphenation`, `icu_segmenter` |
-| **`kata-review`** | Spellcheck engine (Hunspell dictionaries), incremental Find & Replace (literal, Word wildcards, regex), Track Changes query/accept/reject engine, word/character stats, Document Compare/Diff. | `#![forbid(unsafe_code)]` | `spellbook`, `regex`, `similar` |
-| **`kata-io`** | Vector PDF exporter sharing `PageDisplayList`, OS printing adapter, Markdown/HTML/RTF/ODT import & export, system clipboard rich format codecs. | `#![deny(unsafe_code)]` (FFI isolated to print bindings if needed) | `krilla` (pure Rust vector PDF + font subsetting), `pulldown-cmark`, `html5ever`, `arboard`, `image` |
-| **`kata-render`** | Converts `PageDisplayList` + UI draw commands into `vello::Scene`; manages `wgpu` device/surface (GPU primary) with automatic **`vello_cpu` software fallback** for older GPUs/VMs/remote desktops and deterministic headless CI visual golden rendering; HiDPI scaling. | `#![deny(unsafe_code)]` | `wgpu`, `vello`, `vello_cpu`, `peniko`, `kurbo`, `image` |
-| **`kata-ui`** | Pure-Rust desktop UI toolkit tailored for Word: `winit` event loop, `taffy` flex/grid layout for Ribbon/Panels/Dialogs, custom crisp controls (Ribbon tabs, gallery dropdowns, font/color pickers, rulers, scrollbars, status bar, context menus), caret/selection/drag state machine, `accesskit` accessibility tree, Fluent i18n. | `#![deny(unsafe_code)]` | `winit`, `taffy`, `accesskit`, `accesskit_winit`, `rfd` (native file dialogs), `fluent-bundle` |
-| **`kata-mcp`** *(Phase 6)* | Optional headless Model Context Protocol (MCP) server exposing structured DOM inspection, batched transactional edits (`DocOp`), layout queries, and `.docx`/`.pdf` conversion for AI agents. | `#![forbid(unsafe_code)]` | `serde_json`, `tokio` (or sync stdio JSON-RPC) |
-| **`kata-app`** | Executable entrypoint, multi-window/tab document manager, WAL autosave & crash recovery daemon, user preferences, structured logging (`tracing`), CLI subcommands (`export`, `inspect`, `validate`). | `#![deny(unsafe_code)]` | `clap`, `tracing`, `tracing-subscriber`, `directories`, `toml` |
-| **`kata-test-harness`** | Test DSL / document builders, bundled deterministic fonts loader, headless layout snapshot runner (`insta`), headless `vello_cpu`/GPU visual renderer + pixel/SSIM diff reporter, OOXML round-trip oracle, property-test generators (`proptest`), fuzz harnesses. | `#![deny(unsafe_code)]` | `insta`, `proptest`, `png`, `dssim` / pixel diff |
-| **`xtask`** | Workspace automation binary (`cargo xtask ci`, `cargo xtask layers`, `cargo xtask bless-goldens`, `cargo xtask fuzz`) enforcing strict crate layering rules via `cargo metadata`. | `#![forbid(unsafe_code)]` | `cargo_metadata`, `clap` |
+`cargo xtask layers` holds the list of allowed dependencies between the crates (`xtask/src/main.rs`)
+and fails if a crate uses another one, or if a core crate uses a library for windows or graphics.
 
----
-
-## 4. Directory Layout
+## Folders
 
 ```text
-kata/
-├── Cargo.toml                  # Workspace manifest, shared dependencies & lints
-├── Cargo.lock
-├── deny.toml                   # cargo-deny license & security advisory policy
-├── rust-toolchain.toml         # Pinned stable MSRV & components
-├── LICENSE-APACHE
-├── LICENSE-MIT
-├── README.md
-├── docs/                       # Architecture, PRD, Specs, Test Strategy, Roadmap
-├── assets/
-│   ├── fonts/                  # Bundled open-source fallback & deterministic test fonts
-│   ├── icons/                  # Vector SVG icons for Ribbon & UI
-│   ├── locales/                # Fluent (.ftl) localization files
-│   └── dictionaries/           # Bundled base Hunspell spellcheck dictionary (en_US)
-├── crates/
-│   ├── kata-primitives/
-│   ├── kata-model/
-│   ├── kata-ooxml/
-│   ├── kata-layout/
-│   ├── kata-review/
-│   ├── kata-io/
-│   ├── kata-render/
-│   ├── kata-ui/
-│   ├── kata-mcp/               # Phase 6: Optional MCP server for AI agents
-│   ├── kata-app/
-│   └── kata-test-harness/
-├── xtask/                      # cargo xtask ci / layers / goldens automation
-├── tests/
-│   ├── corpus/                 # Real-world & synthetic .docx / .html / .rtf test files
-│   ├── snapshots/              # Deterministic LayoutTree & OOXML insta snapshots
-│   └── golden_images/          # Headless rendered PNG golden baselines
-├── fuzz/                       # cargo-fuzz targets (ooxml, rtf, html, layout)
-└── benches/                    # Criterion performance & memory regression suites
+assets/fonts/        the Liberation fonts, built into the program, with their license
+crates/              the crates above
+docs/                these documents
+packaging/linux/     .deb and .rpm, desktop entry, icon, AppStream data
+packaging/windows/   the .msi installer
+tests/corpus/        small .docx and .pdf files made for the tests
+tests/golden_images/ the picture that the drawing of a page is compared with
+xtask/               checks and tasks
+.github/workflows/   ci.yml (checks), release.yml (packages)
 ```
 
----
+Icons, equation symbols and similar data are in the crates that use them.
 
-## 5. Threading & Concurrency Model
+## Threads
 
-A word processor feels instant only when the UI/render thread never blocks on I/O, full-document pagination, or spellcheck.
+Editing, layout, spelling and drawing run one after the other on the main thread. That is fast enough
+because only the changed part of a document is laid out again (see
+[04](04-layout-and-rendering-engine.md#only-what-changed)). `vello_cpu` uses several threads to draw.
 
-```mermaid
-flowchart LR
-    UI["Main Thread (winit + kata-ui + kata-render)<br/>60–120 FPS Event Loop"]
-    LayoutW["Layout Worker Thread(s)<br/>Incremental Pagination & Shaping"]
-    IoW["I/O & Autosave Worker<br/>WAL Flush, .docx Save, PDF Export"]
-    ProofW["Proofing & Index Worker<br/>Spellcheck, Word Count, Search Index"]
+Other threads are used for what can take long outside of Kata: downloading a font, asking for the
+printers, printing, and waiting for programs that Kata starts.
 
-    UI -- "Arc&lt;DocumentSnapshot&gt; + Viewport Hint" --> LayoutW
-    LayoutW -- "Arc&lt;LayoutSnapshot&gt; (Visible Pages First)" --> UI
-    UI -- "Committed Transaction Ops" --> IoW
-    UI -- "Arc&lt;DocumentSnapshot&gt;" --> ProofW
-    ProofW -- "Squiggles / Stats / Search Hits" --> UI
-```
+Opening and saving run on the main thread, so the window waits for a very large file. Doing layout and
+files in the background is planned.
 
-### Key Concurrency Rules
-- **Single Writer for Document State**: All document mutations happen synchronously as fast atomic transactions (`< 0.2 ms`) on the document controller, producing an incremented `RevisionId` and an immutable `Arc<DocumentSnapshot>`.
-- **Synchronous Fast-Path vs. Asynchronous Background Pagination**:
-  - Editing the currently visible paragraph executes an **incremental single-paragraph layout fast-path** (`< 2 ms`) so the typed character appears on the **exact same frame** with zero flicker.
-  - Downstream page reflow (e.g., typing on page 3 shifts pages 4–400) runs asynchronously on the Layout Worker with cancellation tokens: if a newer `RevisionId` arrives mid-reflow, the worker immediately aborts stale work and restarts from the dirty checkpoint.
-- **Zero Blocking Disk I/O on Main Thread**: File open, `.docx` serialization, WAL fsync, PDF export, and image decoding run exclusively on background workers with progress notifications.
+## Keeping work safe
 
----
+- **Crash recovery** (`kata-app/src/recovery.rs`, `wal.rs`). Each running Kata has a folder below
+  `recovery/`. It gets a copy of the document at the first unsaved edit, and a journal of all edits
+  after that. Each entry has a checksum; a damaged end is left out. The journal reaches the disk within
+  a second, so a power failure costs about that much, and a crash of Kata alone nothing. At the next
+  start Kata offers the lost work.
+- **Saving** writes a new file beside the old one, waits until it is on the disk, and then puts it in
+  place of the old one. If something fails, the old file is untouched.
+- **AutoSave** can be switched on. It saves a few seconds after the last change.
+- **Version history** keeps a copy at each save, at most 50 and 200 MB.
 
-## 6. Crash Recovery & Write-Ahead Logging (WAL)
+These files, the settings (`settings.json`) and downloaded fonts are in one folder:
 
-Word users expect zero lost work if the OS crashes, power fails, or the app terminates unexpectedly.
+| System | Folder |
+|---|---|
+| Linux | `~/.local/share/kata`, or `$XDG_DATA_HOME/kata` |
+| Windows | `%LOCALAPPDATA%\kata` |
+| macOS | `~/Library/Application Support/kata` |
 
-1. **Journal File**: Every open dirty document maintains an append-only binary WAL file (`<app_data>/recovery/<doc_uuid>.kata-wal`) storing:
-   - Header: original file path, file hash at open time, base revision ID, schema version.
-   - Records: length-prefixed, CRC32-checksummed serialized `Transaction` batches (the exact same `DocOp` primitives used by Undo/Redo).
-2. **Flush Policy**: Committed transactions are buffered and flushed asynchronously to the WAL every `1,500 ms` (or after 32 edits), keeping data loss bounded to `< 2 seconds` without hurting typing latency.
-3. **Clean Save / Close**: Atomic save writes `.docx` to a sibling temp file (`<name>.kata.tmp`), `fsync`s, atomically renames over the target, and truncates/removes the WAL file.
-4. **Startup Recovery**: On launch, `kata-app` scans `<app_data>/recovery/`. For any orphaned WAL, it loads the base `.docx` (or empty doc), replays all CRC-valid WAL transactions cleanly via `kata-model`, and presents a familiar Word-style **Document Recovery Pane** allowing the user to compare, save, or discard recovered drafts.
+## The systems
 
----
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Window | Wayland or X11 | Win32 | AppKit |
+| Drawing | `vello_cpu`, shown with `softbuffer` | same | same |
+| Printing | CUPS (`lp`, `lpstat`) | not yet | CUPS |
+| Files | the dialog of Kata | same | same |
+| Packages | `.deb`, `.rpm`, `.tar.gz` | `.msi`, `.zip` | `.tar.gz` |
 
-## 7. Cross-Platform Strategy
+`KATA_RENDERER` and the check for a graphics card exist for later; the window is always drawn by the
+processor.
 
-| Subsystem | Linux | Windows | macOS |
-|-----------|-------|---------|-------|
-| **Windowing & Input** | `winit` (Wayland primary + X11 fallback) | `winit` (Win32) | `winit` (Cocoa/AppKit) |
-| **GPU / Fallback Backend** | Vulkan (`wgpu` + `vello`), automatic `vello_cpu` fallback (VMs/older GPUs) | DirectX 12 (`wgpu` + `vello`), Vulkan & `vello_cpu` fallback | Metal (`wgpu` + `vello`), `vello_cpu` fallback |
-| **Font Discovery (`fontique`)** | Fontconfig | DirectWrite | CoreText |
-| **Accessibility (`accesskit`)** | AT-SPI2 | UI Automation (UIA) | NSAccessibility |
-| **File Dialogs (`rfd`)** | XDG Desktop Portal / GTK | IFileDialog (Win32) | NSOpenPanel / NSSavePanel |
-| **Printing** | CUPS (vector PDF spooling) | Win32 XPS / Print Spooler | Cocoa NSPrintOperation (PDF) |
-| **Shortcuts** | `Ctrl+...` (Word standard) | `Ctrl+...` (Word standard) | `Cmd+...` (Word for Mac standard) |
+## Command line and server
 
----
+The [README](../README.md#command-line) shows the commands of `kata`. `export`, `validate` and
+`inspect-layout` use only the built-in fonts, so that the result is the same on every computer;
+`convert` uses the fonts that are installed.
 
-## 8. Headless CLI Mode
-
-Because the core engine is completely headless, `kata-app` ships with built-in CLI subcommands that power both user automation and our automated test suite:
-
-```bash
-# Deterministic PDF export (same layout engine as GUI)
-kata export input.docx --output output.pdf --fonts ./custom-fonts
-
-# Dump deterministic LayoutTree JSON for debugging or regression testing
-kata inspect-layout input.docx --output layout.json --deterministic-fonts
-
-# Validate .docx structure and test lossless round-trip integrity
-kata validate input.docx --roundtrip-check
-```
+`kata-mcp` speaks JSON-RPC 2.0 on standard input and output (Model Context Protocol, version
+2024-11-05). Its tools: `create_document`, `open_document`, `save_document`, `export_pdf`,
+`inspect_outline`, `inspect_tree`, `inspect_layout`, `word_count`, `apply_edits`, `undo`, `redo`,
+`compare_documents`. Edits of one call are applied together or not at all.

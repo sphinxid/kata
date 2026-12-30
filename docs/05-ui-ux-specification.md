@@ -1,157 +1,120 @@
-# 05 — UI/UX & Ribbon Architecture Specification
+# 05. User interface
 
-## 1. UX Philosophy: Word Muscle Memory, Modern Speed
+People who know Word should find everything where they expect it. Dialogs are the usual ones with clear
+names, and what cannot be done says so.
 
-Users migrating from Microsoft Word have decades of muscle memory:
-- They know where Bold, Styles, Margins, Track Changes, and Insert Table live on the Ribbon.
-- They expect `Ctrl+B`, `Ctrl+Shift+V`, `Ctrl+H`, `Ctrl+Enter`, `Alt+Shift+Up` (move paragraph), triple-click to select a paragraph, and clicking in the left margin to select a line.
-- They expect instant responsiveness—zero UI stutter, crisp vector icons, clean modern aesthetics (Light, Dark, and Dark-Page modes), and rock-solid keyboard accessibility.
+## How it is built
 
----
+`kata-ui` draws its own controls. Every action is a `UiEvent` for the `AppController`, so tests can use
+the whole interface without a window. Each document has one controller; several windows of a document
+take turns with it.
 
-## 2. Custom Pure-Rust UI Framework (`kata-ui`)
-
-Built directly on `winit` + `vello` + `taffy` + `accesskit`:
-
-- **Layout (`taffy`)**: Standard CSS Flexbox & Grid layout for the Ribbon, Quick Access Toolbar, Navigation Pane, Rulers, Status Bar, Dialogs, and Context Menus.
-- **Retained Widget Tree + Immediate-Style State Binding**: Clean retained tree for hit-testing, hover/focus animations, keyboard Tab navigation, and `accesskit` accessibility node synchronization.
-- **Headless Testability**: Every UI event (`KeyDown`, `TextInput`, `ImePreedit`, `ImeCommit`, `PointerDown/Move/Up`, `Scroll`, `RibbonAction`) is an enum `UiEvent` injected into `AppController::handle_event(event)`. The entire UI can be driven deterministically in headless tests without a real OS window!
-
----
-
-## 3. Window Chrome & Workspace Layout
+## The window
 
 ```text
-+------------------------------------------------------------------------------+
-| [Save][Undo][Redo]  |     Document1.docx - Kata     | [Search/Tell Me] [-][x]|  <- Title Bar + Quick Access Toolbar
-+------------------------------------------------------------------------------+
-| File | Home | Insert | Design | Layout | References | Review | View | [Ctx]  |  <- Ribbon Tab Strip
-+------------------------------------------------------------------------------+
-| [Paste] | [Calibri v][11 v] | [Align][Lists] | [Normal][H1][H2] | [Find]     |  <- Active Ribbon Panel
-| [Cut  ] | [B][I][U][ab][A]  | [Indent][Spac] | [Title][Sub...]  | [Replace]  |
-+------------------------------------------------------------------------------+
-|      | 1   .   2   .   3   .   4   .   5   .   6   .   7   |                 |  <- Horizontal Ruler
-+------+-----------------------------------------------------+-----------------+
-| Nav  |  +-----------------------------------------------+  | Comments /      |
-| Pane |  |                                               |  | Review Pane     |
-|      |  |              Paginated WYSIWYG                |  | (Collapsible)   |
-| > H1 |  |               Document Canvas                 |  |                 |
-| > H2 |  |                                               |  |                 |
-|      |  +-----------------------------------------------+  |                 |
-+------+-----------------------------------------------------+-----------------+
-| Page 1 of 12 | 3,412 words | English (US) | [Read][Print][Web]  [-]===+ 100% |  <- Status Bar
-+------------------------------------------------------------------------------+
++--------------------------------------------------------------------------+
+| Save  Undo  Redo  AutoSave      Letter.docx - Kata                       |
+| File  Home  Insert  Draw  Design  Layout  References  Mailings  Review … |
+| [ buttons of the tab, in groups                                        ] |
++--------------------------------------------------------------------------+
+| Navigation |            ruler                             | Pane at the  |
+| headings,  |  +----------------------------------------+  | right:       |
+| pages,     |  |              the page                  |  | styles,      |
+| results    |  |                                        |  | comments, …  |
++--------------------------------------------------------------------------+
+| Page 1 of 12 | 3,412 words | language      views      zoom ---+--- 100% |
++--------------------------------------------------------------------------+
 ```
 
----
+- **Themes**: light, dark, dark with dark pages, high contrast. Dark pages change only the screen.
+- **Views**: Print Layout, Web Layout, Draft, Outline, Read Mode, Focus and Immersive Reader; split
+  window, side by side, several windows.
+- **Zoom**: the slider goes from 50 to 250 %, the zoom commands from 10 to 500 %.
+- **Language**: the interface is in English. Labels for screen readers also exist in Indonesian, French
+  and Japanese.
 
-## 4. Ribbon Tab Specification
+## The ribbon
 
-### 4.1 File (Backstage View)
-- **New** (Blank Document + Templates `.dotx`), **Open** (opens the file dialog at once), **Save** (asks nothing if the file has been saved before), **Save As** (file dialog; `.docx`, `.md`, `.html`, `.rtf`, `.odt`, `.txt`, `.tex`), **Export to PDF** (file dialog), **Print** (Interactive live Print Preview + printer/page/copies/duplex settings), **Document Info** (Properties, Word stats, Compatibility checker), **Options/Preferences**.
+Every button and what it does is in the [comparison with Word](10-word-parity-check.md); a test checks
+that the list and the ribbon agree.
 
-### 4.2 Home Tab (P0–P1)
-- **Clipboard**: Paste (dropdown: Keep Source, Merge Formatting, Keep Text Only), Cut, Copy, Format Painter (single-click & double-click lock).
-- **Font**: Font Family combobox (live preview on hover), Font Size, Grow/Shrink font, Change Case, Clear All Formatting, Bold, Italic, Underline (dropdown for 17 styles + color), Strikethrough, Subscript, Superscript, Highlight Color, Font Color (Theme + Standard + Custom Picker).
-- **Paragraph**: Bullets, Numbering, Multilevel List, Decrease/Increase Indent, Text Direction (LTR/RTL), Sort, Show/Hide Formatting Marks (`¶`), Align Left/Center/Right/Justify, Line & Paragraph Spacing, Shading, Borders dropdown.
-- **Styles**: Live visual Style Gallery (Normal, No Spacing, Heading 1–6, Title, Subtitle, Quote, Code) + expandable Styles Side Pane.
-- **Editing**: Find, Replace, Select (All, Similar Formatting).
+| Tab | Groups of buttons for |
+|---|---|
+| File | New, Open, Info, Save, Save As, Export to PDF, Print, Options, Close |
+| Home | Clipboard, font, paragraph, styles, find and replace |
+| Insert | Pages, tables, pictures, shapes, icons, charts, SmartArt, links, comments, headers, text, symbols |
+| Draw | Pens, eraser, lasso |
+| Design | Themes, colors, fonts, watermark, page color and borders |
+| Layout | Margins, paper, columns, breaks, line numbers, hyphenation, indents, arranging objects |
+| References | Contents, notes, citations, captions, index, table of authorities |
+| Mailings | Envelopes, labels, mail merge |
+| Review | Spelling, thesaurus, read aloud, comments, tracked changes, compare, protect |
+| View | Views, ruler, gridlines, panes, zoom, windows |
+| Developer | Content controls, form fields, protection |
 
-### 4.3 Insert Tab (P1–P3)
-- **Pages**: Cover Page, Blank Page, Page Break.
-- **Tables**: Visual Grid Picker (`10x8` hover preview), Insert Table Dialog, Draw Table.
-- **Illustrations**: Pictures (From File), Shapes, Text Box.
-- **Links**: Link/Hyperlink, Bookmark, Cross-reference.
-- **Comments**: New Comment.
-- **Header & Footer**: Header, Footer, Page Number (Top/Bottom/Margins/Format).
-- **Symbols**: Equation (OMML, P3), Symbol picker.
+More tabs appear with what is selected: Table Design, Table Layout, Picture Format, Shape Format, Chart
+Design, SmartArt Design, Equation, Header & Footer, Outlining. Tabs can be hidden, moved and added.
+Commands without a button are in the "More" menu and in the search (`Alt+Q`).
 
-### 4.4 Design Tab (P2)
-- **Document Formatting**: Themes, Color Palettes, Font Sets, Paragraph Spacing presets.
-- **Page Background**: Watermark, Page Color, Page Borders.
+### Files
 
-### 4.5 Layout Tab (P1–P2)
-- **Page Setup**: Margins (Normal, Narrow, Moderate, Wide, Mirrored, Custom), Orientation (Portrait/Landscape), Size (Letter, A4, Legal, Custom), Columns (1, 2, 3, Left, Right, More), Breaks (Page, Column, Text Wrapping, Section Next Page/Continuous/Even/Odd), Line Numbers, Hyphenation.
-- **Paragraph**: Exact numeric spinboxes for Indent Left/Right and Spacing Before/After.
-- **Arrange**: Position, Wrap Text, Bring Forward / Send Backward, Align, Rotate.
+**Open** and **Save As** show a file dialog with folders, a list and the file type. **Save** asks nothing
+if the document has a name. A PDF is made with **Export to PDF**, not with Save As. **Print** shows a
+preview with printer, pages, copies, both sides and pages per sheet.
 
-### 4.6 References Tab (P1–P3)
-- **Table of Contents**: Auto TOC, Update Table.
-- **Footnotes**: Insert Footnote, Insert Endnote, Next Footnote, Show Notes.
-- **Captions**: Insert Caption, Insert Table of Figures, Cross-reference.
+## Mouse
 
-### 4.7 Review Tab (P2)
-- **Proofing**: Spelling & Grammar check, Word Count dialog, Language selector.
-- **Comments**: New, Delete, Previous, Next, Show Comments.
-- **Tracking**: Track Changes toggle, Display for Review (`All Markup`, `Simple Markup`, `No Markup`, `Original`), Reviewing Pane.
-- **Changes**: Accept (and Move to Next / All), Reject (and Move to Next / All), Previous, Next.
-- **Compare**: Compare / Combine documents (P3).
+| Action | Result |
+|---|---|
+| Click, double click, triple click | Place the cursor, select the word, the paragraph |
+| Click left of the text once, twice, three times | Select the line, the paragraph, everything |
+| `Shift` + click | Extend the selection |
+| `Ctrl` + drag | Add to the selection |
+| `Alt` + drag | Select a rectangle |
+| `Ctrl` + click on a link | Open it |
+| Double click in the margin at the top or bottom | Edit the header or footer |
+| Wheel | Scroll the pages, or the menu or list under the pointer |
+| Handles of a picture or shape | Resize; the round one turns it. `Shift` keeps to steps of 15° |
+| Markers on the ruler | First-line indent and left indent |
 
-### 4.8 View Tab (P0–P2)
-- **Views**: Read Mode, Print Layout (default), Web Layout, Draft, Focus Mode.
-- **Show**: Ruler, Gridlines, Navigation Pane, Formatting Marks (`¶`).
-- **Zoom**: Zoom dialog, 100%, One Page, Multiple Pages, Page Width.
-- **Window**: New Window, Split View, Side-by-Side Sync Scroll.
+## Keyboard
 
-### 4.9 Contextual Tabs (Auto-appear based on cursor context)
-- **Table Design** & **Table Layout** (when cursor is inside a table): Row/Col insert & delete, Merge/Split cells, Cell size, Alignment (9-grid), Repeat Header Rows, Table Styles, Borders & Shading.
-- **Picture Format** (when an image is selected): Crop, Wrap Text, Size & Aspect Ratio lock, Borders, Reset Picture.
-- **Header & Footer** (when editing a header/footer): Different First Page, Different Odd & Even, Link to Previous, Insert Page Number / Total Pages, Close Header & Footer.
+On a Mac, `Cmd` works like `Ctrl`. `Alt` alone shows a letter on each tab. Shortcuts can be changed in
+the dialog `Customize Keyboard...`.
 
----
+| Action | Keys |
+|---|---|
+| New, open, save, print | `Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+P` |
+| Save As | `F12` |
+| Undo, redo or repeat | `Ctrl+Z`, `Ctrl+Y` (`Ctrl+Shift+Z`, `F4`) |
+| Cut, copy, paste, paste only text | `Ctrl+X`, `Ctrl+C`, `Ctrl+V`, `Ctrl+Shift+V` |
+| Copy and paste the format | `Ctrl+Alt+C`, `Ctrl+Alt+V` |
+| Bold, italic, underline, double underline | `Ctrl+B`, `Ctrl+I`, `Ctrl+U`, `Ctrl+Shift+D` |
+| Font dialog, larger, smaller | `Ctrl+D`, `Ctrl+]`, `Ctrl+[` (`Ctrl+Shift+>`, `Ctrl+Shift+<`) |
+| Subscript, superscript | `Ctrl+=`, `Ctrl+Shift++` |
+| All caps, small caps, change case | `Ctrl+Shift+A`, `Ctrl+Shift+K`, `Shift+F3` |
+| Remove the format of the text, of the paragraph | `Ctrl+Space`, `Ctrl+Q` |
+| Left, center, right, justify, distribute | `Ctrl+L`, `Ctrl+E`, `Ctrl+R`, `Ctrl+J`, `Ctrl+Shift+J` |
+| Line spacing 1, 1.5, 2 | `Ctrl+1`, `Ctrl+5`, `Ctrl+2` |
+| Indent more, less; hanging indent | `Ctrl+M`, `Ctrl+Shift+M`; `Ctrl+T` |
+| Bullets | `Ctrl+Shift+L` |
+| Normal, Heading 1 to 3 | `Ctrl+Shift+N`, `Ctrl+Alt+1` to `3` |
+| Move a paragraph; change its level | `Alt+Shift+Up`, `Down`; `Alt+Shift+Left`, `Right` |
+| Line break, page break, column break | `Shift+Enter`, `Ctrl+Enter`, `Ctrl+Shift+Enter` |
+| Find, replace, go to | `Ctrl+F`, `Ctrl+H`, `Ctrl+G` (`F5`) |
+| Link, comment, footnote, endnote | `Ctrl+K`, `Ctrl+Alt+M`, `Ctrl+Alt+F`, `Ctrl+Alt+D` |
+| Equation | `Alt+=` |
+| Track changes | `Ctrl+Shift+E` |
+| Spelling, thesaurus | `F7`, `Shift+F7` |
+| Update fields, show their codes | `F9`, `Alt+F9` |
+| Marks for paragraphs and spaces | `Ctrl+Shift+8` |
+| Word count | `Ctrl+Shift+G` |
+| Search for a command, list of shortcuts | `Alt+Q`, `F1` |
 
-## 5. Document Canvas Interaction & Editing Semantics
+In a table, `Tab` goes to the next cell and adds a row after the last one.
 
-### 5.1 Caret & Selection Rules (Exact Word Behavior)
-- **Soft-Wrap Caret Affinity**: Clicking the end of a soft-wrapped line places the caret visually at the end of line `N` (`Affinity::Upstream`), whereas `Home` on line `N+1` places it at the start of line `N+1` (`Affinity::Downstream`)—even though both map to the same logical byte offset.
-- **Vertical Arrow Memory (`preferred_x`)**: Pressing `Up`/`Down` through short or empty lines remembers the original horizontal `x` coordinate until a horizontal move or text edit occurs.
-- **Click Multiplicity**:
-  - `1x Click`: Place caret (snapped to nearest grapheme cluster boundary).
-  - `2x Click`: Select word (including trailing space per Word behavior, configurable).
-  - `3x Click`: Select entire paragraph (including paragraph mark).
-  - `Ctrl + Click`: Select sentence.
-  - `Left Margin Click`: `1x` = select visual line, `2x` = select paragraph, `3x` = select entire document.
-  - `Alt + Drag`: Rectangular column selection.
-- **Table Navigation**: `Tab` moves to next cell (or inserts a new row when pressed in the last cell of a table!), `Shift+Tab` moves to previous cell, `Ctrl+Tab` inserts a literal tab inside a cell.
-- **IME Composition**: Full inline preedit string rendering with composition underline, candidate window anchor positioning (`winit::Window::set_ime_cursor_area`), and clean Undo behavior (only the committed text enters Undo history).
+## Screen readers
 
-### 5.2 Interactive Rulers
-- **Horizontal Ruler** displays left/right page margins, first-line indent triangle, hanging indent triangle, left-indent square, right-indent triangle, tab-stop selector button (cycles Left/Center/Right/Decimal/Bar), clickable tab stops, and table column dividers when inside a table.
-- Dragging any ruler marker renders a vertical dashed alignment guide across the full page height (holding `Alt` shows live precise measurements in inches/cm!).
-
----
-
-## 6. Microsoft Word Keyboard Shortcut Parity Table
-
-*(On macOS, `Ctrl` maps to `Cmd` per Word for Mac conventions.)*
-
-| Action | Windows / Linux | macOS |
-|--------|-----------------|-------|
-| New / Open / Save / Save As / Print | `Ctrl+N` / `O` / `S` / `F12` / `P` | `Cmd+N` / `O` / `S` / `Cmd+Shift+S` / `P` |
-| Undo / Redo | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | `Cmd+Z` / `Cmd+Y` (`Cmd+Shift+Z`) |
-| Cut / Copy / Paste / Paste Plain Text | `Ctrl+X` / `C` / `V` / `Ctrl+Shift+V` | `Cmd+X` / `C` / `V` / `Cmd+Shift+V` |
-| Bold / Italic / Underline | `Ctrl+B` / `I` / `U` | `Cmd+B` / `I` / `U` |
-| Grow / Shrink Font (step / 1pt) | `Ctrl+Shift+>` / `<` (`Ctrl+]` / `[`) | `Cmd+Shift+>` / `<` (`Cmd+]` / `[`) |
-| Subscript / Superscript | `Ctrl+=` / `Ctrl+Shift++` | `Cmd+=` / `Cmd+Shift++` |
-| Clear Direct Formatting | `Ctrl+Space` (char) / `Ctrl+Q` (para) | `Ctrl+Space` / `Cmd+Shift+N` |
-| Align Left / Center / Right / Justify | `Ctrl+L` / `E` / `R` / `J` | `Cmd+L` / `E` / `R` / `J` |
-| Line Spacing Single / Double / 1.5 | `Ctrl+1` / `Ctrl+2` / `Ctrl+5` | `Cmd+1` / `Cmd+2` / `Cmd+5` |
-| Apply Normal / Heading 1 / 2 / 3 | `Ctrl+Shift+N` / `Ctrl+Alt+1..3` | `Cmd+Shift+N` / `Cmd+Opt+1..3` |
-| Soft Line Break / Page Break | `Shift+Enter` / `Ctrl+Enter` | `Shift+Return` / `Cmd+Return` |
-| Find / Replace / Go To | `Ctrl+F` / `Ctrl+H` / `Ctrl+G` | `Cmd+F` / `Cmd+Shift+H` / `Cmd+Opt+G` |
-| Insert Hyperlink / Comment / Footnote | `Ctrl+K` / `Ctrl+Alt+M` / `Ctrl+Alt+F` | `Cmd+K` / `Cmd+Opt+A` / `Cmd+Opt+F` |
-| Toggle Track Changes | `Ctrl+Shift+E` | `Cmd+Shift+E` |
-| Toggle Formatting Marks (`¶`) | `Ctrl+Shift+8` (`Ctrl+*`) | `Cmd+8` |
-| Move Paragraph Up / Down | `Alt+Shift+Up` / `Down` | `Ctrl+Shift+Up` / `Down` |
-| Command Palette ("Tell Me") | `Alt+Q` / `Ctrl+Shift+P` | `Cmd+Shift+P` |
-
----
-
-## 7. Accessibility, Themes & Localization
-
-- **Screen Readers (`accesskit`)**: Exposes the full Ribbon tree (roles, labels, toggle states, shortcuts) and active Document text runs/selection/caret bounds to Orca (Linux), NVDA/JAWS/Narrator (Windows), and VoiceOver (macOS).
-- **Themes**:
-  - **Light Mode**: Crisp neutral light chrome with white page sheet.
-  - **Dark Mode**: Modern dark chrome with toggleable White Page vs. Dark Canvas Page (visual-only inversion—exported PDF/print always remains true document colors!).
-  - **High-Contrast Mode**: Automatically respects OS high-contrast accessibility settings.
-- **Localization**: All UI strings live in Fluent (`.ftl`) bundles under `assets/locales/` with pluralization and RTL UI mirroring support.
+`build_accesskit_tree` describes the main buttons and the current paragraph, and tests check it. It is
+not passed on to the system yet, so screen readers cannot use Kata. **Read Aloud** reads the text with
+the speech program of the system.

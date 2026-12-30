@@ -1,22 +1,50 @@
 # Kata
 
-**Kata** is an open-source, cross-platform Microsoft Word–compatible word processor written entirely in **Rust**.
+**Kata** is an open-source word processor for Linux, Windows and macOS, written in **Rust**. It opens,
+edits and saves Microsoft Word `.docx` files and looks and works much like Word: the same ribbon, the
+same shortcuts, real pages.
 
-> **Project Status: Phases 0–6 Implemented & Passing `cargo xtask ci` (v1.0 Feature-Complete Workspace)**
-> The 12-crate pure-Rust workspace implements all 6 roadmap phases end-to-end—covering Core DOM, Style XOR Cascade, Multi-Page WYSIWYG Pagination & Incremental Checkpointing, Lossless `.docx`/`.dotx` OOXML Codec + Passthrough & Password-Encrypted Packages, Tables (Merges, Nested Tables, AutoFit, Repeating Headers, OOXML Border Conflict Resolution & Table Styles), Multi-Level Outline Lists, Inline/Floating Images & Cropping, Text Wrapping & Rich Text Boxes, Dynamic Headers/Footers, Footnotes/Endnotes, OMML Math Equations (`<m:oMath>` + LaTeX linear input), Auto-TOC / `REF` / `SEQ` / `STYLEREF` & Table Formulas, Document Compare & Mail Merge (CSV/JSON), Track Changes (4 Markup Modes + Accept/Reject), Threaded Comments, Multilingual Spellcheck, Word-Wildcard Find & Replace, Multi-Column Continuous Section Balancing, Watermarks & Page Borders, Full 8+4 Contextual Ribbon State, Localized `accesskit` Screen-Reader Tree (`en-US`, `id-ID`, `fr-FR`, `ja-JP`), AutoCorrect 2-Step Undo, Vector PDF Export, `.rtf`/`.odt`/Markdown/HTML/Clipboard converters, `vello_cpu` Fallback Renderer, Native Desktop UI, WAL Crash Recovery, Headless CLI, Headless MCP Server (`kata-mcp` over stdio JSON-RPC 2.0), Linux Desktop/AppStream packaging manifests, and a deep 8-layer regression test suite. Architecture and roadmap specifications live under [`docs/`](docs/README.md).
+> **Status: before the first release (0.1.0).** Of 529 features of Word, Kata has 497 fully and 17 in
+> part; 15 are missing. The [comparison with Word](docs/10-word-parity-check.md) lists every one.
 
-## Core Design Goals
+## What it can do
 
-- **100% Pure Rust**: Built from the ground up with `winit`, `wgpu`, `vello` (with automatic `vello_cpu` software fallback), and `parley` (HarfBuzz-grade text shaping)—zero Electron, zero WebView, zero C++ office suite legacy.
-- **True WYSIWYG Pagination**: Deterministic, integer-twip layout engine where screen display, print output, and PDF export share the exact same layout geometry.
-- **Lossless `.docx` (OOXML) Fidelity**: Native ECMA-376 `.docx` reader and writer that preserves unknown/advanced Word XML parts untouched on round-trip.
-- **Cross-Platform Desktop**: First-class support for Linux, Windows, and macOS with native accessibility (`accesskit`), IME, printing, and OS conventions.
-- **Regression-Proof Engineering**: An 8-layer automated testing strategy (unit, property-based invariants, deterministic headless layout snapshots, visual golden image diffs, OOXML round-trip corpus, E2E UI simulation, fuzzing, and performance benchmarks) built *before* feature code.
-- **Open-Source**: Dual-licensed under **MIT** and **Apache-2.0**.
+- **Write and format**: fonts, styles, themes, lists, tabs, columns, sections, headers and footers,
+  footnotes and endnotes, page borders, watermarks, line numbers, hyphenation.
+- **Tables**: merged and nested cells, table styles, header rows that repeat, formulas, drawing by hand.
+- **Pictures and drawings**: resize, rotate, flip, crop, effects and text wrapping; shapes, text boxes,
+  WordArt, ink, charts, SmartArt and equations.
+- **Long documents**: table of contents, captions, cross-references, index, citations, outline view.
+- **Review**: tracked changes, comments with replies, compare and combine, spelling and simple grammar
+  checks, thesaurus, document protection and passwords.
+- **Mail merge**: letters, envelopes, labels and directories from Excel, CSV, Word or web page lists.
+- **Safe work**: unsaved work comes back after a crash, AutoSave, copies of earlier versions.
+
+### Files
+
+| | Open | Save or export |
+| --- | --- | --- |
+| Word | `.docx`, `.dotx`, `.doc` (text only) | `.docx`, `.dotx` |
+| PDF | `.pdf`, as editable text | `.pdf` |
+| Others | `.odt`, `.rtf`, `.txt`, `.html`, `.md` | `.odt`, `.rtf`, `.txt`, `.html`, `.md`, `.tex` |
+| Pictures of the pages | | `.png`, `.jpg` |
+
+Parts of a Word file that Kata does not know, such as macros, are kept and saved again unchanged.
+
+### Not there yet
+
+- Printing from Windows. Export a PDF there and print that. Linux and macOS print through CUPS.
+- Screen readers: Kata describes its window for them, but is not connected to the system yet.
+- Other languages for the menus; they are in English.
+- The window is drawn by the processor. Drawing by the graphics card is planned.
+- Letters that join or change shape are handled for Arabic only. Scripts such as Devanagari and Thai
+  are shown letter by letter, and there is no kerning and there are no ligatures.
+- The features marked "no" in the [comparison](docs/10-word-parity-check.md), such as sharing online,
+  translation, macros and 3D models.
 
 ## Installing
 
-Each release on GitHub has these files:
+The [releases](https://github.com/sphinxid/kata/releases) have these files:
 
 | System | File |
 | --- | --- |
@@ -26,28 +54,60 @@ Each release on GitHub has these files:
 | Windows | `.msi` installer, or `.zip` to run without installing |
 | macOS | `universal.tar.gz`, for Apple silicon and Intel |
 
-A tag such as `v0.1.0` starts the release: `.github/workflows/release.yml` builds, tries and publishes the files.
+The Windows and macOS files are not signed, so the system warns when they are started the first time.
 
-## Documentation Index
+### Fonts and the network
 
-Start with the [Documentation Index & Review Checklist](docs/README.md), or jump directly to any specification:
+Kata uses the fonts installed on the computer. The Liberation fonts are built in and stand in for
+Times New Roman, Arial and Courier New.
 
-1. [Product Vision, Requirements & Word Parity Matrix](docs/01-vision-and-prd.md)
-2. [System Architecture & Cargo Workspace Design](docs/02-system-architecture.md)
-3. [Document Model, Style Cascade & OOXML Fidelity Spec](docs/03-document-model-and-ooxml.md)
-4. [Typography, Pagination & GPU Rendering Engine Design](docs/04-layout-and-rendering-engine.md)
-5. [UI/UX & Ribbon Architecture Specification](docs/05-ui-ux-specification.md)
-6. [Deep Testing Strategy & Regression Safety Net](docs/06-testing-and-regression-strategy.md)
-7. [Comprehensive Deep Test Case Catalog](docs/07-deep-test-cases-catalog.md)
-8. [Phased Implementation Roadmap & Definition of Done](docs/08-implementation-roadmap.md)
-9. [Open-Source Governance, Licensing & Contributor Standards](docs/09-open-source-and-contributing.md)
-10. [Comparison with Microsoft Word, feature by feature](docs/10-word-parity-check.md)
+Kata has no accounts and sends no data about its use. It goes online for one thing: if a text needs a
+script that no installed font has, it downloads a free font (from `cdn.jsdelivr.net` or
+`raw.githubusercontent.com`). `kata download-fonts` gets the usual ones in advance.
+
+## Command line
+
+`kata` without arguments opens the window. On Windows, use `kata-cli.exe` for these commands.
+
+```bash
+kata convert letter.docx -o letter.pdf              # make a PDF with the fonts of this computer
+kata export letter.docx -o letter.pdf               # the same with the built-in fonts, equal everywhere
+kata convert scan.pdf -o scan.docx                  # change the format; --password for a locked PDF
+kata compare old.docx new.docx -o changes.docx      # differences as tracked changes
+kata mail-merge letter.docx people.csv -o all.docx  # one letter for each row (CSV or JSON)
+kata validate report.docx --roundtrip-check         # check a file, and that saving keeps it
+kata inspect-layout report.docx                     # where everything is on the pages, as JSON
+kata download-fonts                                 # free fonts for many scripts
+```
+
+`kata-mcp` is a second program without a window. Other programs can open, change and export documents
+with it over the Model Context Protocol (JSON-RPC on standard input and output).
+
+## Building
+
+Kata needs a current stable Rust.
+
+```bash
+cargo run --release --bin kata   # build and start
+cargo xtask ci                   # all checks: layers, format, lints, tests
+```
+
+GitHub runs the same checks on Linux, Windows and macOS. A tag such as `v0.1.0` starts
+`.github/workflows/release.yml`, which builds, tries and publishes the files above.
+
+## Documentation
+
+[docs/README.md](docs/README.md) lists the documents: how Kata is built, how it is tested and what is
+planned. Start with [02 Architecture](docs/02-system-architecture.md) to work on the code, and
+[09 Contributing](docs/09-open-source-and-contributing.md) for the rules.
 
 ## License
 
-Kata will be dual-licensed under either of:
+Either of these, as you choose:
 
-- Apache License, Version 2.0 (`LICENSE-APACHE`)
-- MIT License (`LICENSE-MIT`)
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
 
-at your option.
+The icons are from [WordCraft](https://github.com/storytold/wordcraft); see
+[their note](crates/kata-ui/assets/icons/README.md). The Liberation fonts are under the SIL Open Font
+License.

@@ -1,168 +1,116 @@
-# 03 — Document Model, Style Cascade & OOXML Fidelity Spec
+# 03. Document model and .docx files
 
-## 1. Design Goals for `kata-model`
+## Units
 
-A word processor's Document Object Model (DOM) is its permanent foundation. Every feature—formatting, styles, tables, pagination, undo/redo, Track Changes, `.docx` round-trip, and future collaboration—depends on getting these invariants right on day one:
+| Type | One is | Used for |
+|---|---|---|
+| `Twip` | 1/20 point, 1/1440 inch | Pages, margins, indents, spacing, tables, layout |
+| `Emu` | 1/914,400 inch (635 make a twip) | Pictures and shapes |
+| `HalfPt` | 1/2 point | Font sizes |
+| `EighthPt` | 1/8 point | Width of borders |
+| `Line240` | 1/240 of a line | Line spacing |
+| `Pct50` | 1/50 percent | Widths in percent |
 
-1. **Semantic Alignment with OOXML (ECMA-376)**: Kata's internal DOM closely mirrors WordprocessingML's semantic hierarchy so `.docx` import/export is direct, predictable, and lossless—without exposing raw XML ugliness to the editor or layout engine.
-2. **Exact Integer Units Everywhere**: Zero floating-point coordinates in the document model.
-3. **Fast Text Editing + Structural Addressing**: O(log N) text insertions/deletions even in 10-million-character documents, combined with stable `NodeId` addressing for tables, paragraphs, bookmarks, comments, and layout caches.
-4. **Atomic, Invertible Operations**: Every edit is expressed as a `Transaction` of `DocOp`s with guaranteed mathematical invertibility (`apply(op)` then `apply(op.invert())` restores bit-identical state).
+The model has no fractional places, so results do not differ between computers. Calculations stop at
+the largest value instead of overflowing, because files can contain anything.
 
----
-
-## 2. Exact Units & Measurement System (`kata-primitives`)
-
-Microsoft Word's layout behavior depends on exact integer units. Using `f32`/`f64` inside the DOM causes subtle cumulative drift across pages and platforms.
-
-| Unit Type | Rust Representation | Exact Definition | Primary Usage |
-|-----------|---------------------|------------------|---------------|
-| **`Twip`** | `struct Twip(pub i32)` | `1/20 pt = 1/1440 inch` (`1 inch = 1440 Twip`, `1 cm ≈ 567 Twip`) | Page sizes, margins, indents, paragraph spacing, tab stops, table cell widths, layout coordinates |
-| **`Emu`** | `struct Emu(pub i64)` | `1/914,400 inch` (`1 Twip = 635 EMU`, `1 pt = 12,700 EMU`) | DrawingML images, shapes, crop boxes, floating object offsets |
-| **`HalfPt`** | `struct HalfPt(pub u16)` | `1/2 pt` (`11 pt = HalfPt(22)`) | Font sizes (`w:sz`), exact OOXML parity |
-| **`EighthPt`** | `struct EighthPt(pub u16)` | `1/8 pt` | Table & paragraph border widths (`w:sz` on borders, 2..96 eighth-pts) |
-| **`Line240`** | `struct Line240(pub i32)` | `1/240` of a single line (`240 = Single`, `360 = 1.5x`, `480 = Double`) | Proportional line spacing (`w:lineRule="auto"`) |
-| **`Pct50`** | `struct Pct50(pub i32)` | `1/50 %` (`5000 = 100%`) | Percentage table/cell widths (`w:type="pct"`) |
-
-All arithmetic uses checked/saturating integer operations to prevent overflow panics on malicious `.docx` inputs.
-
----
-
-## 3. Canonical Document Tree Hierarchy
+## The document
 
 ```mermaid
 flowchart TD
-    Doc["Document"]
-    Doc --> Settings["DocumentSettings & CompatibilityFlags"]
-    Doc --> Styles["StyleRegistry (Defaults, Para, Char, Table, Numbering)"]
-    Doc --> Theme["Theme (ColorScheme, FontScheme)"]
-    Doc --> Num["NumberingRegistry (AbstractNum -> Num)"]
-    Doc --> Media["MediaStore (Content-Addressed Binary Assets)"]
-    Doc --> Passthrough["OoxmlPassthroughStore (Untouched Parts & Unknown XML)"]
-    Doc --> Notes["Footnotes / Endnotes / Comments / Headers / Footers Stores"]
-    Doc --> Body["Body (Ordered Sections)"]
-
-    Body --> Sec["Section (SectionProperties: PageSize, Margins, Cols, H/F refs)"]
-    Sec --> Blocks["BlockList (Paragraph | Table | ContentControl)"]
-
-    Blocks --> Para["Paragraph (NodeId, ParagraphProps, Runs/Inlines)"]
-    Blocks --> Table["Table (NodeId, TableProps, TableGrid, Rows)"]
-
-    Table --> Row["TableRow (RowProps, Cells)"]
-    Row --> Cell["TableCell (CellProps, GridSpan, VMerge, BlockList)"]
-
-    Para --> Inlines["InlineList"]
-    Inlines --> Run["Run (RunProps, TextSpan in TextBuffer | Break | Tab | Drawing | Field)"]
-    Inlines --> Hyperlink["Hyperlink (Target, Tooltip, Inlines)"]
-    Inlines --> Revision["TrackedChange (Ins | Del, Author, Timestamp, Inlines)"]
-    Inlines --> Bookmark["BookmarkStart / BookmarkEnd (Id, Name)"]
-    Inlines --> CommentRange["CommentRangeStart / End / Reference (CommentId)"]
+    Doc["Document"] --> Sections["Sections: page size, margins, columns, headers"]
+    Doc --> Stores["By number: paragraphs, tables, floating objects, headers, footers, notes, comments"]
+    Doc --> Shared["Styles, numbering, theme, settings, bookmarks, pictures"]
+    Doc --> Kept["Parts of the file that Kata does not know"]
+    Sections -- "list of blocks" --> Stores
+    Stores --> Para["Paragraph: properties and runs"]
+    Stores --> Table["Table: rows, cells, blocks in each cell"]
+    Para --> Run["Run: format and text, break, tab, picture, field, equation, ..."]
 ```
 
-### 3.1 Text Storage & Node Addressing
+- Each paragraph and table has a `NodeId`. Sections and cells list their blocks by these numbers.
+- A `Paragraph` holds its text in `Run`s: stretches with one format. Neighbours with the same format
+  are joined.
+- A place (`DocPos`) is the part of the document it is in (body, header, note, ...), the paragraph and
+  the byte in its text. It is always between two characters as people see them, never inside an emoji.
+- The collections are sorted, so that the same document always gives the same file and layout.
 
-- **Structural Nodes** live in a generational arena (`SlotMap<NodeId, Node>`) wrapped in CoW `Arc` containers per subtree/block for cheap snapshotting.
-- **Text Storage**: Each `Paragraph` stores its run text in a compact UTF-8 text buffer (small inline buffer for normal paragraphs; rope-backed chunking for mega-paragraphs > 64KB) paired with an ordered `Vec<InlineItem>` where `Run`s reference `(byte_start, byte_len)` slices or compact `Arc<str>` segments.
-  - **Why per-paragraph buffers + structural tree instead of a single flat document rope?**
-    - Typing inside paragraph `P` mutates *only* `P` (O(1) dirty marking for incremental layout & spellcheck!).
-    - Structural invariants (tables, nested cells, headers, footnotes, tracked changes) stay strictly typed and impossible to corrupt via raw offset math.
-    - Splitting/merging paragraphs is trivial, fast, and trivially invertible in Undo/Redo.
-- **Document Positions (`DocPos`)**:
-  - A cursor or selection anchor is represented cleanly as:
-    ```rust
-    pub struct DocPos {
-        pub story: StoryId,         // Body, Header(id), Footer(id), Footnote(id), Comment(id), TextBox(id)
-        pub paragraph: NodeId,      // Exact paragraph NodeId
-        pub byte_offset: usize,     // Guaranteed valid UTF-8 & grapheme boundary within paragraph logical text
-        pub affinity: CaretAffinity,// Upstream / Downstream (critical at soft line wrap boundaries!)
-    }
-    ```
-  - Every `DocPos` is validated against the document after every transaction by the invariant checker.
+`Document::check_invariants()` checks the rules of a valid document. They are listed in
+[06](06-testing-and-regression-strategy.md#rules-of-a-valid-document).
 
----
+## Styles
 
-## 4. Word Style Cascade & Property Resolution Engine
+The format of text is put together from these layers; a later one wins:
 
-One of the #1 reasons open-source Word clones fail formatting parity is getting Word's **Style Property Cascade** wrong. Kata implements the exact ECMA-376 §17.7.2 resolution hierarchy:
+1. the defaults of the document
+2. the table style with its parts (header row, bands, first column, ...)
+3. the paragraph style and those it is based on
+4. the character style and those it is based on
+5. the format given to the text itself
 
-### 4.1 Resolution Precedence (Lowest -> Highest)
+Paragraphs have the same layers without the fourth; the indents of a list level come in as Word does it.
 
-1. **Application Hardcoded Defaults** (e.g., 10pt/11pt Calibri/Carlito fallback, left-aligned, black text)
-2. **Document Defaults** (`w:docDefaults` -> `rPrDefault` & `pPrDefault`)
-3. **Table Style** (if inside a table, including conditional `tblStylePr` in exact OOXML priority order:
-   `wholeTable` -> `band1Vert`/`band2Vert` -> `band1Horz`/`band2Horz` -> `firstCol`/`lastCol` -> `firstRow`/`lastRow` -> corner cells `neCell`/`nwCell`/`seCell`/`swCell`)
-4. **Numbering Level Properties** (indents & run formatting inherited from list level `w:lvl`)
-5. **Paragraph Style Chain** (resolved recursively via `basedOn` up to Normal, with cycle detection!)
-6. **Direct Paragraph Formatting** (`w:pPr`, including `w:pPr/w:rPr` paragraph mark properties for list bullets/numbers)
-7. **Character Style Chain** (resolved recursively via `basedOn`)
-8. **Direct Run Formatting** (`w:rPr`)
+**Switches.** Bold, italic, caps, small caps, strikethrough and similar properties are switches in
+styles: a bold character style on top of a bold paragraph style gives text that is not bold. The format
+of the text itself simply sets the value.
 
-### 4.2 Word Toggle-Property XOR Semantics (Critical Parity Detail!)
+**Themes.** Colors and fonts can refer to the theme. The reference is kept beside the value, so another
+theme changes all of them, and saving keeps the reference.
 
-In Microsoft Word / OOXML, boolean **toggle properties** (`bold`, `italic`, `caps`, `smallCaps`, `strike`, `emboss`, `imprint`, `outline`, `shadow`, `vanish`) do **NOT** simply overwrite—they follow **XOR toggle semantics** across the style hierarchy:
+## Edits and undo
 
-- If Paragraph Style `Heading 1` sets `bold = true`, and a Character Style `Emphasis` applied on top also sets `bold = true` (without an explicit `val="0"`), the resolved value is **`bold = false`** (`true XOR true = false`)!
-- An explicit `val="0"` (`ToggleProp::ForceOff`) forces `false` regardless of parent state.
-- Direct run formatting overrides normally unless explicitly toggling.
+All edits go through `Document::apply(Transaction)`. A transaction is a list of `DocOp`s and is applied
+as a whole; if one of them fails, the document is as before. The kinds of `DocOp` are in
+`kata-model/src/ops.rs`: text, runs, paragraphs, sections, styles, tables, objects, headers, notes,
+comments, bookmarks, links, settings.
 
-`kata-model` models toggle properties explicitly as:
-```rust
-pub enum ToggleProp {
-    Inherit,     // Not specified at this level
-    ToggleOn,    // <w:b/> or <w:b w:val="1"/> (participates in style-level XOR)
-    ForceOff,    // <w:b w:val="0"/> (explicitly disables)
-}
-```
-This guarantees 100% fidelity with Word's style engine and is thoroughly verified in test cases `TC-STY-001` through `TC-STY-010`.
+- Each `DocOp` gives its opposite. Undo applies these, redo the original ones; the selection comes back
+  too.
+- Letters typed within half a second of each other are one step of undo. "Replace All" or a paste is
+  one step. After an automatic correction the first undo takes back the correction, the second the
+  letter.
+- With Track Changes on, the edits are turned into tracked ones here, so every command is tracked.
+- Protection of the document and of content controls is checked here too.
+- The same operations are written to the journal for crash recovery.
 
-### 4.3 Theme Resolution (`theme1.xml`)
+## .docx files
 
-Colors and fonts may reference theme slots (e.g., `themeColor="accent1"` with `themeTint="CC"` or `themeShade="BF"`, `asciiTheme="majorHAnsi"`). Kata stores **both** the semantic theme reference and resolved RGB/font family so:
-- Switching a Document Theme immediately updates every theme-bound element across the entire document.
-- Unmodified theme references round-trip cleanly back to `.docx`.
+### What is read and saved
 
----
+The body, styles, numbering, theme, settings, headers, footers, footnotes, endnotes, comments with
+replies, building blocks (glossary), document properties, pictures, shapes, charts, SmartArt, ink,
+equations, content controls and embedded files. Both kinds of the format, Transitional and Strict, are
+read; files are saved as Transitional. `.dotx` templates open as a new document.
 
-## 5. Transaction & Invertible Operation Engine (Undo/Redo + WAL + Future CRDT)
+### What Kata does not know
 
-Direct mutation of `Document` fields from UI or I/O code is **forbidden by API design**. All edits pass through `Document::apply(tx: Transaction) -> Result<AppliedTransaction, ModelError>`.
+- **Whole parts of the file**, such as `vbaProject.bin` or custom XML, are kept byte for byte, with
+  their relations and content types.
+- **Elements and attributes** inside paragraphs, runs, tables, sections and settings are kept as text
+  and written back in their place.
 
-### 5.1 Atomic `DocOp` Primitives
+So a file can be opened, changed and saved without losing them. They are not shown.
 
-| Category | `DocOp` Variants |
-|----------|------------------|
-| **Text** | `InsertText { para, offset, text, rpr }`, `DeleteText { para, range }`, `FormatRange { para, range, rpr_delta }` |
-| **Paragraphs** | `SplitParagraph { para, offset, new_id }`, `MergeParagraphWithNext { para }`, `SetParagraphProps { para, delta }`, `InsertParagraph { parent, index, node }`, `DeleteParagraph { parent, index }` |
-| **Tables** | `InsertTable`, `InsertRow`, `DeleteRow`, `InsertCol`, `DeleteCol`, `MergeCells`, `SplitCell`, `SetTableProps`, `SetCellProps`, `ResizeColumn` |
-| **Styles & Sections** | `UpsertStyle`, `DeleteStyle`, `SetSectionProps`, `InsertSectionBreak`, `UpdateNumbering` |
-| **Objects & Notes** | `InsertInlineObject`, `UpdateObjectProps`, `InsertFootnote`, `DeleteFootnote`, `InsertComment`, `ResolveComment`, `UpsertBookmark` |
-| **Revisions** | `AcceptRevision { rev_id }`, `RejectRevision { rev_id }` |
+### Passwords
 
-### 5.2 Undo/Redo & Typing Coalescing Rules
-- Every `AppliedTransaction` stores its **exact inverse `Vec<DocOp>`** plus pre-transaction and post-transaction `Selection` snapshots.
-- **Coalescing**: Sequential character insertions within `500 ms` on the same run (broken by whitespace/punctuation boundaries or cursor jumps) coalesce into a single logical Undo step—matching Word's natural undo granularity.
-- **Compound Atomicity**: "Replace All" (500 replacements), "Paste 3 tables + 20 paragraphs", or "AutoCorrect" execute as a single `Transaction`, so `Ctrl+Z` undoes the entire operation atomically (and AutoCorrect splits cleanly into 2 undo steps just like Word: first `Ctrl+Z` reverts the auto-correction, second reverts the typed character!).
+Kata opens files that are encrypted by Word 2007 and later and saves them with the newer method (agile
+encryption, AES). The password for editing restrictions is stored as Word does it.
 
----
+### Limits for harmful files
 
-## 6. Lossless `.docx` (OOXML ECMA-376) Fidelity Strategy
+| Limit | Value |
+|---|---|
+| Parts in a file | 4,096 |
+| Size of a part, unpacked | 32 MB |
+| Size of all parts, unpacked | 128 MB |
+| Compression | 200 : 1 |
+| Nested XML elements | 256 |
 
-Microsoft Word's `.docx` format (OPC ZIP archive containing XML parts + relationships + media) contains hundreds of obscure tags (SmartArt diagrams, Excel charts, ActiveX controls, custom XML properties, PowerPoint embeddings, VML fallbacks, Ink annotations).
+XML entities are not expanded. The other formats have limits of their own.
 
-If a word processor parses `.docx` into a simplified model and re-serializes from scratch, it **destroys** everything it doesn't yet support. Kata prevents this via a **Three-Tier Preservation Architecture**:
+### Known differences from Word
 
-### Tier 1: First-Class Modeled Parts (Parsed, Edited, Layout-Rendered, Serialized)
-- `word/document.xml`, `word/styles.xml`, `word/numbering.xml`, `word/settings.xml`, `word/fontTable.xml`, `word/theme/theme1.xml`
-- `word/header*.xml`, `word/footer*.xml`, `word/footnotes.xml`, `word/endnotes.xml`, `word/comments.xml`, `word/commentsExtended.xml`
-- `docProps/core.xml`, `docProps/app.xml`, `word/media/*`
-
-### Tier 2: Node-Level Unknown XML Passthrough (`UnknownXmlBag`)
-- Every structural DOM node (`Paragraph`, `Run`, `Table`, `TableCell`, `Section`, `Style`) carries an optional `passthrough: Option<Arc<UnknownXmlBag>>` capturing any unrecognized child elements or attributes with their exact namespace prefixes and sibling ordering anchors.
-- On save, Kata re-emits these unknown tags intact in their original schema-valid positions!
-
-### Tier 3: Package-Level Untouched Part Passthrough (`OoxmlPassthroughStore`)
-- Any OPC package part not directly regenerated by Kata (e.g., `word/diagrams/*`, `word/charts/*`, `word/embeddings/*`, `word/vbaProject.bin`, `customXml/*`, `[Content_Types].xml` extra overrides, untouched `rId` relationships) is preserved byte-for-byte in the package store and copied verbatim into the saved `.docx` archive with stable relationship IDs (`rId*`).
-
-### Dirty-Tracking Save Optimization
-- Unmodified paragraphs/tables/parts retain their original XML fidelity metadata; modified nodes emit clean ECMA-376 Transitional/Strict XML while keeping all untouched sibling parts intact.
-- Every `.docx` produced by Kata is validated in CI against **ECMA-376 XML schemas** and tested via round-trip invariance (`TC-OOX-001`..`TC-OOX-020`).
+- Fonts embedded in a file are kept, but not used to show it.
+- Saving compresses the package anew, so the file is not the same byte for byte, even without changes.
+- Kinds of charts and layouts of SmartArt that Kata does not know are kept; see
+  [10](10-word-parity-check.md).

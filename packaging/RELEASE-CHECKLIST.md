@@ -1,18 +1,31 @@
-# Kata v1.0 Release & Packaging Checklist
+# Release checklist
 
-## 1. Automated Quality Gate
-- [ ] `cargo fmt --all -- --check` passes cleanly
-- [ ] `cargo xtask layers` verifies all 12 workspace crates (`#![forbid(unsafe_code)]` on headless core crates including `kata-mcp`)
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` produces 0 warnings
-- [ ] `cargo test --workspace` passes 100% of unit, property, layout, golden PNG, OOXML corpus, MCP, fuzz, and performance gates
-- [ ] `cargo build --release --bin kata --bin kata-mcp` builds stripped release binaries
+GitHub builds, tries and publishes a release (`.github/workflows/release.yml`). By hand:
 
-## 2. Platform Packages
-- **Linux**: `.deb`, `.rpm`, Flatpak (`packaging/linux/io.github.sphinxid.Kata.metainfo.xml`, `packaging/linux/kata.desktop`), AppImage
-- **Windows**: `.msi` (WiX) / `.exe` installer with `.docx`/`.dotx`/`.rtf`/`.odt` file associations
-- **macOS**: Universal (`aarch64-apple-darwin` + `x86_64-apple-darwin`) signed & notarized `.dmg`
+1. **Version**: `version` in `Cargo.toml` is that of the release. For 0.1.0 it already is.
+2. **Documents**: the README and `docs/` say what is true.
+3. **Checks**: the last CI run on `main` passed on Linux, Windows and macOS.
+4. **Trial**: run the workflow "Release" by hand (`gh workflow run release.yml -f tag=v0.1.0-dev`). It
+   does everything except publishing.
+5. **Look at the program** from the trial on the systems you have: open, edit and save a document, print
+   it, export a PDF.
+6. **Tag**: `git tag v0.1.0 && git push origin v0.1.0`. The workflow publishes the release if all files
+   were built and tried.
 
-## 3. Distribution Artifacts
-- `kata` desktop + CLI binary
-- `kata-mcp` headless stdio JSON-RPC MCP server binary
-- Bundled OFL Liberation fonts (`assets/fonts/`) + `LICENSE-MIT`, `LICENSE-APACHE`, `assets/fonts/LICENSES/LIBERATION-OFL.txt`
+## Files of a release
+
+| System | Files |
+| --- | --- |
+| Ubuntu 26.04, 24.04, 22.04 (Intel/AMD) | a `.deb` and a `.tar.gz` for each |
+| Ubuntu 22.04 (ARM) | `.deb` and `.tar.gz` |
+| Fedora, Red Hat, AlmaLinux, Rocky Linux from 8 on | `.rpm` |
+| Windows | `.msi` and `.zip` |
+| macOS | `.tar.gz` for Apple silicon, for Intel, and for both |
+| all | `SHA256SUMS` |
+
+Each has `kata`, `kata-mcp`, the licenses and the license of the fonts. The Windows files also have
+`kata-cli.exe`, for the commands.
+
+## Not done yet
+
+The programs are not signed. There is no `.dmg`, Flatpak or AppImage.
