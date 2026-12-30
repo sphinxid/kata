@@ -114,7 +114,7 @@ pub enum ReadCommand {
 pub(crate) struct ViewKey {
     mode: ViewMode,
     size: (i32, i32),
-    zoom: u16,
+    zoom: u32,
     options: Option<ReadingOptions>,
     dark: bool,
 }
@@ -333,7 +333,7 @@ impl AppController {
         let area = self.page_area();
         let dpi = self.effective_dpi();
         let twip = |px: f32| Twip::from_px_f32(px, dpi);
-        let zoom = f32::from(self.zoom_percent) / 100.0;
+        let zoom = self.page_scale();
         let text = (self.settings.reading.width.px() * zoom).max(120.0);
         Some(match self.view_mode {
             ViewMode::WebLayout => Sheet {
@@ -372,7 +372,7 @@ impl AppController {
 
     /// How many pages stand side by side in Read Mode, and their width.
     pub(crate) fn read_columns(&self, wide: f32) -> (usize, f32) {
-        let zoom = f32::from(self.zoom_percent) / 100.0;
+        let zoom = self.page_scale();
         let need = self.settings.reading.width.px() * zoom + 56.0;
         let room = wide - 40.0;
         let gap = Self::PAGE_GAP_PX;
@@ -392,7 +392,11 @@ impl AppController {
             } else {
                 (0, 0)
             },
-            zoom: if needs_size { self.zoom_percent } else { 0 },
+            zoom: if needs_size {
+                (self.page_scale() * 1_000.0).round() as u32
+            } else {
+                0
+            },
             options: self.is_reading().then(|| self.settings.reading.clone()),
             dark,
         }

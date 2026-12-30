@@ -2,6 +2,55 @@
 
 use accesskit::{Affine, TreeUpdate};
 use kata_render::Frame;
+use serde::{Deserialize, Serialize};
+
+/// What the user can choose, in percent.
+pub const SCREEN_CHOICES: [u16; 13] = [
+    75, 90, 100, 110, 120, 125, 130, 140, 150, 175, 200, 250, 300,
+];
+pub const TEXT_CHOICES: [u16; 10] = [80, 90, 100, 110, 120, 125, 130, 150, 175, 200];
+
+/// The scaling that the user wants, in percent.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scaling {
+    /// Of the whole window; 0 to do as the system says.
+    pub screen: u16,
+    /// Of the ribbon, menus and dialogs beside that; 0 for 100. The page keeps its size.
+    pub text: u16,
+}
+
+impl Scaling {
+    /// How much larger the text of the program is than that of the page.
+    pub fn text_factor(self) -> f64 {
+        match self.text {
+            0 => 1.0,
+            percent => f64::from(percent.clamp(50, 300)) / 100.0,
+        }
+    }
+
+    /// The pixels for a unit, on a system that says `system` and a screen with so many pixels.
+    pub fn scale(self, system: f64, monitor: Option<(u32, u32)>) -> f64 {
+        let system = valid(system);
+        let screen = match self.screen {
+            0 => system,
+            percent => f64::from(percent.clamp(50, 500)) / 100.0,
+        };
+        // The options have to fit on the screen, or there is no way back.
+        let most = monitor.map_or(8.0, |(w, h)| {
+            (f64::from(w) / 640.0).min(f64::from(h) / 480.0).max(system)
+        });
+        valid(screen * self.text_factor()).min(most)
+    }
+}
+
+fn valid(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    }
+}
 
 /// The room of a window on its screen, and how large the system wants things to be.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -14,15 +63,10 @@ pub struct Screen {
 
 impl Screen {
     pub fn new(width: u32, height: u32, scale: f64) -> Self {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale.clamp(0.5, 8.0)
-        } else {
-            1.0
-        };
         Self {
             width: width.max(1),
             height: height.max(1),
-            scale,
+            scale: valid(scale),
         }
     }
 

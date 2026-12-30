@@ -715,7 +715,7 @@ pub fn build_word_ui_frame(ctrl: &AppController) -> UiFrame {
                         let my = page_y + (pl.y + pl.line.baseline).to_px_f32(dpi);
                         page_overlays.push(UiDrawCmd::Text {
                             font_id: f_reg,
-                            font_size_px: 11.0 * (f32::from(ctrl.zoom_percent) / 100.0),
+                            font_size_px: 11.0 * ctrl.page_scale(),
                             x: mx,
                             baseline_y: my,
                             color: pal.accent,

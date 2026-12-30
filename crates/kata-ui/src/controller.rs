@@ -488,6 +488,8 @@ pub struct AppController {
     pub locale: crate::i18n::Locale,
     /// What became of the wish to draw with the graphics card
     pub graphics: crate::graphics::CardState,
+    /// The scaling that the system asks for, and the one that is used
+    pub scales: (f64, f64),
     pub current_file: Option<PathBuf>,
     /// Where a document that was converted from another format would be saved.
     pub suggested_file: Option<PathBuf>,
@@ -691,6 +693,7 @@ impl AppController {
             style_target: None,
             locale: crate::i18n::Locale::EnUs,
             graphics: crate::graphics::CardState::Off,
+            scales: (1.0, 1.0),
             current_file: None,
             suggested_file: None,
             locked_file: None,
@@ -893,7 +896,19 @@ impl AppController {
     }
 
     pub fn effective_dpi(&self) -> f32 {
-        96.0 * (f32::from(self.zoom_percent.clamp(10, 500)) / 100.0)
+        96.0 * self.page_scale()
+    }
+
+    /// Units of the window for 1/96 inch of the page. Text scaling makes only the rest larger.
+    pub(crate) fn page_scale(&self) -> f32 {
+        let zoom = f32::from(self.zoom_percent.clamp(10, 500)) / 100.0;
+        zoom / self.settings.look.scaling.text_factor() as f32
+    }
+
+    /// Shows the page so that 1/96 inch takes up so many units of the window.
+    pub(crate) fn set_page_scale(&mut self, scale: f32) {
+        let zoom = scale * self.settings.look.scaling.text_factor() as f32 * 100.0;
+        self.zoom_percent = zoom.floor().clamp(10.0, 500.0) as u16;
     }
 
     pub fn relayout(&mut self) {

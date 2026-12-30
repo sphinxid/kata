@@ -32,7 +32,9 @@ take turns with it.
 - **Zoom**: the slider goes from 50 to 250 %, the zoom commands from 10 to 500 %.
 - **Scaling of the system**, for example 125 %: the whole window is drawn larger, sharp and not
   stretched. It follows at once when the scaling changes or the window goes to another screen. New
-  windows are not larger than the screen.
+  windows are not larger than the screen. **File > Options > Scaling** sets another size for the whole
+  window, and one for the ribbon, menus and dialogs only, which leaves the page as it is. Kata does not
+  read the setting for larger text of the system.
 - **Language**: the interface is in English. Labels for screen readers also exist in Indonesian, French
   and Japanese.
 

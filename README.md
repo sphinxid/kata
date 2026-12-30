@@ -4,7 +4,7 @@
 edits and saves Microsoft Word `.docx` files and looks and works much like Word: the same ribbon, the
 same shortcuts, real pages.
 
-> **Status: before the first release (0.1.0).** Of 529 features of Word, Kata has 498 fully and 16 in
+> **Status: early releases (0.1).** Of 529 features of Word, Kata has 498 fully and 16 in
 > part; 15 are missing. The [comparison with Word](docs/10-word-parity-check.md) lists every one.
 
 ## What it can do
@@ -21,6 +21,8 @@ same shortcuts, real pages.
 - **Languages**: right-to-left text and scripts whose letters join or change shape, such as Arabic,
   Devanagari and Thai; ligatures and kerning; fonts that are embedded in a Word file.
 - **Screen readers** get every button, dialog and menu and the text with the cursor.
+- **Any screen**: follows the scaling of the system, such as 125 %, or the one set under
+  File > Options > Scaling.
 - **Safe work**: unsaved work comes back after a crash, AutoSave, copies of earlier versions.
 
 ### Files

@@ -109,7 +109,8 @@ These files, the settings (`settings.json`) and downloaded fonts are in one fold
 | Packages | `.deb`, `.rpm`, `.tar.gz` | `.msi`, `.zip` | `.tar.gz` |
 
 Kata counts in units of 1/96 inch. `screen.rs` turns them into the pixels of the screen, and the places
-of mouse, pen and touch back into units; the drawing itself is made larger in `canvas.rs`.
+of mouse, pen and touch back into units; the drawing itself is made larger in `canvas.rs`. The user can
+choose another scaling than that of the system in the options.
 
 The processor draws the window unless **Use the graphics card** is on in the options, see
 [04](04-layout-and-rendering-engine.md#drawing). `KATA_RENDERER=cpu` never uses the card, and

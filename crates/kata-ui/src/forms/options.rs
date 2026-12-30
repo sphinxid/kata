@@ -10,6 +10,7 @@ use crate::controller::{AppController, Modifiers, RibbonTab, UiKey, UiTheme};
 use crate::form::{Form, Key, Unit};
 use crate::forms::FormKind;
 use crate::overlays::{PaletteEntry, all_palette_commands};
+use crate::screen::{SCREEN_CHOICES, Scaling, TEXT_CHOICES};
 use crate::widgets::WidgetAction;
 
 /// How the program looks at its start.
@@ -25,6 +26,7 @@ pub struct Look {
     pub zoom: u16,
     /// Draws with the graphics card instead of the processor.
     pub graphics_card: bool,
+    pub scaling: Scaling,
     /// Where dialogs for files start.
     pub folder: Option<PathBuf>,
 }
@@ -228,6 +230,41 @@ impl AppController {
             Some(s.look.graphics_card),
         );
         f.note(self.graphics.describe());
+        f.tab("Scaling");
+        f.title("Screen scaling");
+        let now = s.look.scaling;
+        let percent = |p: &u16| format!("{p}%");
+        let (system, used) = self.scales;
+        let system = (system * 100.0).round();
+        let automatic = format!("Automatic: as the system says ({system}%)");
+        let screens = std::iter::once(automatic).chain(SCREEN_CHOICES.iter().map(percent));
+        let chosen = match now.screen {
+            0 => Some(0),
+            p => SCREEN_CHOICES.iter().position(|c| *c == p).map(|n| n + 1),
+        };
+        f.pick(
+            "screen_scale",
+            "Size of the whole window:",
+            8,
+            screens,
+            chosen,
+        );
+        f.title("Text scaling");
+        let text = if now.text == 0 { 100 } else { now.text };
+        let chosen = TEXT_CHOICES.iter().position(|c| *c == text);
+        let texts = TEXT_CHOICES.iter().map(percent);
+        f.pick(
+            "text_scale",
+            "Size of the ribbon, menus and dialogs:",
+            8,
+            texts,
+            chosen,
+        );
+        f.note("The page keeps its size. Use the zoom to make it larger.");
+        f.note(format!(
+            "In use now, both together: {}%",
+            (used * 100.0).round()
+        ));
         f.tab("Proofing");
         f.title("When correcting spelling and grammar");
         f.check(
@@ -308,6 +345,14 @@ impl AppController {
             self.settings.user_name.clone_from(&name);
             self.doc.track_author = name;
         }
+        let mut scaling = self.settings.look.scaling;
+        // Another value from the file of the settings stays if nothing is chosen.
+        if let Some(at) = f.chosen("screen_scale") {
+            scaling.screen = at.checked_sub(1).map_or(0, |n| SCREEN_CHOICES[n]);
+        }
+        if let Some(at) = f.chosen("text_scale") {
+            scaling.text = TEXT_CHOICES[at];
+        }
         let zoom_now = self.zoom_percent;
         let s = &mut self.settings;
         s.skip_grammar = !f.is_on("grammar");
@@ -322,6 +367,7 @@ impl AppController {
             no_spelling: !f.is_on("spelling"),
             zoom: zoom as u16,
             graphics_card: f.is_on("graphics_card"),
+            scaling,
             folder: folder.clone(),
         };
         self.use_look();

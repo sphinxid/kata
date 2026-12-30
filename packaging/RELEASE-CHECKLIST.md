@@ -2,14 +2,15 @@
 
 GitHub builds, tries and publishes a release (`.github/workflows/release.yml`). By hand:
 
-1. **Version**: `version` in `Cargo.toml` is that of the release. For 0.1.0 it already is.
+1. **Version**: `version` in `Cargo.toml` is that of the release, and the metainfo file in
+   `packaging/linux` lists it.
 2. **Documents**: the README and `docs/` say what is true.
 3. **Checks**: the last CI run on `main` passed on Linux, Windows and macOS.
-4. **Trial**: run the workflow "Release" by hand (`gh workflow run release.yml -f tag=v0.1.0-dev`). It
+4. **Trial**: run the workflow "Release" by hand (`gh workflow run release.yml -f tag=v0.1.1-dev`). It
    does everything except publishing.
 5. **Look at the program** from the trial on the systems you have: open, edit and save a document, print
    it, export a PDF.
-6. **Tag**: `git tag v0.1.0 && git push origin v0.1.0`. The workflow publishes the release if all files
+6. **Tag**: `git tag v0.1.1 && git push origin v0.1.1`. The workflow publishes the release if all files
    were built and tried.
 
 ## Files of a release

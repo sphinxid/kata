@@ -9,6 +9,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::controller::{AppController, DragMode, Modifiers, UiEvent, UiKey};
@@ -23,6 +24,8 @@ struct Pane {
     renderer: CpuPageRenderer,
     window: Rc<Window>,
     screen: Screen,
+    /// What the system says about the scaling
+    system_scale: f64,
     /// Screen readers and other aids of the system
     aids: Adapter,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -114,6 +117,11 @@ impl Pane {
 
     fn redraw(&mut self, ctrl: &mut AppController, graphics: &mut Graphics) {
         graphics.follow(ctrl.settings.look.graphics_card);
+        // The options were changed, here or in another window.
+        if (self.wanted_scale(ctrl) - self.screen.scale()).abs() > 1e-6 {
+            self.fit(ctrl, self.window.inner_size(), self.system_scale);
+        }
+        ctrl.scales = (self.system_scale, self.screen.scale());
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -146,11 +154,20 @@ impl Pane {
     }
 
     /// Takes over the size of the window and the scaling of the system.
-    fn fit(&mut self, ctrl: &mut AppController, size: PhysicalSize<u32>, scale: f64) {
+    fn fit(&mut self, ctrl: &mut AppController, size: PhysicalSize<u32>, system: f64) {
+        self.system_scale = system;
+        let scale = self.wanted_scale(ctrl);
         self.screen = Screen::new(size.width, size.height, scale);
+        ctrl.scales = (system, scale);
         let (width, height) = self.screen.units();
         ctrl.handle_event(UiEvent::Resize { width, height });
         self.window.request_redraw();
+    }
+
+    /// The scaling of the system, or that of the options.
+    fn wanted_scale(&self, ctrl: &AppController) -> f64 {
+        let monitor = self.window.current_monitor().map(|m| m.size().into());
+        ctrl.settings.look.scaling.scale(self.system_scale, monitor)
     }
 
     fn describe(&mut self, ctrl: &AppController) {
@@ -417,17 +434,25 @@ impl DesktopApp {
         let on = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next());
-        let on = on.map(|m| Screen::new(m.size().width, m.size().height, m.scale_factor()));
+        let system = on.as_ref().map_or(1.0, MonitorHandle::scale_factor);
+        let size = on.map(|m| (m.size().width, m.size().height));
+        let scale = ctrl.settings.look.scaling.scale(system, size);
+        let on = size.map(|(w, h)| Screen::new(w, h, scale));
         let wanted = (
             ctrl.viewport_width.min(1_600),
             ctrl.viewport_height.min(1_000),
         );
         let (width, height) = first_size(wanted, on);
+        // The system counts with its own scaling.
+        let logical = |units: u32| f64::from(units) * scale / system;
         let attrs = WindowAttributes::default()
             .with_title(title.clone())
             // Screen readers must be told about it before it shows.
             .with_visible(false)
-            .with_inner_size(winit::dpi::LogicalSize::new(width, height));
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                logical(width),
+                logical(height),
+            ));
         let Ok(win) = event_loop.create_window(attrs) else {
             return;
         };
@@ -445,6 +470,7 @@ impl DesktopApp {
             renderer: CpuPageRenderer::new_desktop(),
             window: win,
             screen: Screen::new(size.width, size.height, scale),
+            system_scale: scale,
             aids,
             surface,
             surface_size: (0, 0),
@@ -571,11 +597,18 @@ impl ApplicationHandler<AidEvent> for DesktopApp {
             pane.describe(ctrl);
             return;
         }
+        let before = ctrl.settings.look.scaling;
         pane.handle(ctrl, event);
+        let scaled = ctrl.settings.look.scaling != before;
         pane.sync_full_screen(ctrl);
         let desk = pane.desk();
         let orders = self.space.settle(key, desk);
         self.obey(event_loop, orders);
+        if scaled {
+            for pane in &self.panes {
+                pane.window.request_redraw();
+            }
+        }
     }
 
     /// A screen reader or another aid wants to know or do something.

@@ -588,7 +588,7 @@ impl AppController {
                 PageFlow::Side => Some(high),
             };
             if let Some(zoom) = zoom {
-                self.zoom_percent = (zoom * 100.0).floor().clamp(10.0, 500.0) as u16;
+                self.set_page_scale(zoom);
             }
         }
         self.show_place(page, Twip::from_px_f32(40.0, self.effective_dpi()));
@@ -603,15 +603,15 @@ impl AppController {
         let (w, h) = (first.width.to_px_f32(96.0), first.height.to_px_f32(96.0));
         let area = self.page_area();
         let zoom = ((area.h - 2.0 * Self::PAGE_GAP_PX) / h).min((area.w - 2.0 * SIDE) / w);
-        self.zoom_percent = (zoom * 100.0).floor().clamp(10.0, 500.0) as u16;
+        self.set_page_scale(zoom);
         self.show_place(page, Twip::from_px_f32(40.0, self.effective_dpi()));
     }
 
     pub(crate) fn zoom_to_width(&mut self) {
         if let Some(page) = self.layout.pages.first() {
             let wide = page.width.to_px_f32(96.0).max(100.0);
-            let zoom = (self.page_area().w - 2.0 * SIDE) / wide * 100.0;
-            self.zoom_percent = zoom.floor().clamp(10.0, 500.0) as u16;
+            let zoom = (self.page_area().w - 2.0 * SIDE) / wide;
+            self.set_page_scale(zoom);
             self.clamp_scroll();
         }
     }

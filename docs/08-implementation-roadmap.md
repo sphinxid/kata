@@ -25,13 +25,14 @@
 | Screen readers | The whole window for the screen readers of the three systems |
 | Windows printing | All options of the Print page |
 | Graphics card | Drawing with the card, as an option |
+| Scaling | As the system says, or as set in the options |
 | Packages | `.deb`, `.rpm`, `.msi`, `.zip` and `.tar.gz`, built and tried on GitHub for each tag |
 
 The [comparison with Word](10-word-parity-check.md) counts 498 features of 529 as complete.
 
-## Next: release 0.1.0
+## Releases
 
-The steps are in the [release checklist](../packaging/RELEASE-CHECKLIST.md).
+0.1.0 was the first one. The steps for a release are in the [release checklist](../packaging/RELEASE-CHECKLIST.md).
 
 ## Open
 
