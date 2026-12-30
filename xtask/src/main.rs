@@ -215,7 +215,7 @@ fn main() -> ExitCode {
                 run_step(
                     "cargo test --workspace",
                     "cargo",
-                    &["test", "--workspace"],
+                    &["test", "--workspace", "--no-fail-fast"],
                     &[],
                 )
             }),

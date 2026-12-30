@@ -7,6 +7,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # A fixed version, so that a new Rust with new rules does not stop a build.
+  RUSTUP_TOOLCHAIN: "1.99.0"
 
 jobs:
   check-and-test:
@@ -17,8 +19,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run Kata CI Suite (layers, fmt, clippy, tests)
