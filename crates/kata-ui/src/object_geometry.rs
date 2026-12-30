@@ -15,6 +15,8 @@ pub enum ObjectRef {
         para: NodeId,
         offset: usize,
     },
+    /// Objects that are grouped.
+    Group(u32),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -74,6 +76,8 @@ pub enum DragKind {
     Move,
     Resize(ResizeHandle),
     Rotate,
+    /// Moves an edge of the visible part of a picture.
+    Crop(ResizeHandle),
 }
 
 /// The editable geometry of an object. `x`/`y` are the float offsets and stay zero for inline ones.
@@ -167,6 +171,64 @@ impl ObjectState {
             transform: self.transform.with_degrees(degrees),
             ..self
         }
+    }
+}
+
+/// The frame around objects, as seen on the page.
+pub fn bounds_of(states: impl IntoIterator<Item = ObjectState>) -> Option<ObjectState> {
+    let frame = |s: ObjectState| {
+        let rect = RectTwip::new(s.x, s.y, s.width, s.height);
+        s.transform.bounding_rect(rect)
+    };
+    let all = states.into_iter().map(frame).reduce(RectTwip::union)?;
+    Some(ObjectState {
+        x: all.x,
+        y: all.y,
+        width: all.width,
+        height: all.height,
+        transform: ObjectTransform::default(),
+    })
+}
+
+/// Where a member of a group is after the whole group went from one frame to another.
+#[must_use]
+pub fn follow_group(member: ObjectState, from: ObjectState, to: ObjectState) -> ObjectState {
+    if from == to {
+        return member;
+    }
+    let middle = |s: ObjectState| {
+        let half = |at: Twip, side: Twip| f64::from(at.0) + f64::from(side.0) / 2.0;
+        (half(s.x, s.width), half(s.y, s.height))
+    };
+    let ratio = |a: Twip, b: Twip| f64::from(a.0) / f64::from(b.0.max(1));
+    let (sx, sy) = (ratio(to.width, from.width), ratio(to.height, from.height));
+    let ((fx, fy), (tx, ty), (mx, my)) = (middle(from), middle(to), middle(member));
+    let (mut dx, mut dy) = ((mx - fx) * sx, (my - fy) * sy);
+    let mut transform = member.transform;
+    if to.transform.flip_h {
+        dx = -dx;
+        transform.flip_h = !transform.flip_h;
+        transform = transform.with_rotation(-i64::from(transform.rotation));
+    }
+    if to.transform.flip_v {
+        dy = -dy;
+        transform.flip_v = !transform.flip_v;
+        transform = transform.with_rotation(-i64::from(transform.rotation));
+    }
+    let degrees = to.transform.degrees();
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (cx, cy) = (tx + dx * cos - dy * sin, ty + dx * sin + dy * cos);
+    // Something lying on its side gets wider when the group gets higher.
+    let on_side = (member.transform.degrees().rem_euclid(180.0) - 90.0).abs() < 45.0;
+    let (sw, sh) = if on_side { (sy, sx) } else { (sx, sy) };
+    let side = |v: Twip, scale: f64| f64::from(v.0) * scale;
+    let (w, h) = (side(member.width, sw), side(member.height, sh));
+    ObjectState {
+        x: Twip((cx - w / 2.0).round() as i32),
+        y: Twip((cy - h / 2.0).round() as i32),
+        width: Twip((w.round() as i32).max(1)),
+        height: Twip((h.round() as i32).max(1)),
+        transform: transform.with_degrees(transform.degrees() + degrees),
     }
 }
 
@@ -316,6 +378,10 @@ impl ObjectDrag {
                     y: Twip(self.origin.y.0 + twips(dy).round() as i32),
                     ..self.origin
                 }
+            }
+            DragKind::Crop(handle) => {
+                self.origin
+                    .resized(handle, twips(dx), twips(dy), false, false)
             }
             DragKind::Resize(handle) => self.origin.resized(
                 handle,

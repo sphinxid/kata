@@ -1,6 +1,5 @@
 use kata_io::{
-    export_odt_bytes, export_rtf, import_odt_bytes, import_rtf, mail_merge_combined,
-    mail_merge_records, parse_csv_records, parse_json_records,
+    export_odt_bytes, export_rtf, import_odt_bytes, import_rtf, parse_csv_list, parse_json_list,
 };
 use kata_layout::{DrawCommand, LayoutEngine};
 use kata_model::{
@@ -26,7 +25,7 @@ fn tc_obj_005_omml_math_equations_layout_render_and_roundtrip() {
 
     let inline_expr = MathExpr::parse_linear(r"\frac{a+b}{c} + \sqrt[3]{x^2 + 1}");
     let display_expr = MathExpr::parse_linear(r"\int_{0}^{\infty} x_i^2");
-    let matrix_expr = MathExpr::parse_linear(r"\matrix{a & b \\ c & d}");
+    let matrix_expr = MathExpr::parse_linear(r"\bmatrix{a & b \\ c & d}");
 
     // Verify AST structure parsed accurately
     assert!(
@@ -46,7 +45,7 @@ fn tc_obj_005_omml_math_equations_layout_render_and_roundtrip() {
         |n| matches!(n, MathNode::Nary { op, lower: Some(_), upper: Some(_), .. } if op == "∫")
     ));
     assert!(
-        matrix_expr.nodes.iter().any(
+        matrix_expr.nodes[0].slots()[0].nodes.iter().any(
             |n| matches!(n, MathNode::Matrix { rows } if rows.len() == 2 && rows[0].len() == 2)
         )
     );
@@ -71,6 +70,7 @@ fn tc_obj_005_omml_math_equations_layout_render_and_roundtrip() {
                     runs: vec![Run::math(display_expr.clone(), true, RunProps::default())],
                     hyperlinks: Vec::new(),
                     passthrough: None,
+                    revision: kata_model::ParagraphRevision::default(),
                 },
             },
             DocOp::InsertParagraph {
@@ -82,6 +82,7 @@ fn tc_obj_005_omml_math_equations_layout_render_and_roundtrip() {
                     runs: vec![Run::math(matrix_expr.clone(), true, RunProps::default())],
                     hyperlinks: Vec::new(),
                     passthrough: None,
+                    revision: kata_model::ParagraphRevision::default(),
                 },
             },
         ],
@@ -109,11 +110,16 @@ fn tc_obj_005_omml_math_equations_layout_render_and_roundtrip() {
         .display_list
         .commands
         .iter()
-        .filter(|c| matches!(c, DrawCommand::StrokeLine { .. }))
+        .filter(|c| {
+            matches!(
+                c,
+                DrawCommand::StrokeLine { .. } | DrawCommand::DrawPath { .. }
+            )
+        })
         .count();
     assert!(
-        stroke_count >= 10,
-        "expected >= 10 vector math strokes (fraction bar + radical + matrix brackets), got {stroke_count}"
+        stroke_count >= 7,
+        "expected the fraction bar, four lines of the radical and two matrix brackets, got {stroke_count}"
     );
 
     // Rasterize via `vello_cpu` and verify non-blank crisp output
@@ -142,21 +148,21 @@ fn tc_obj_005_omml_math_equations_layout_render_and_roundtrip() {
     assert!(
         r_p0.runs
             .iter()
-            .any(|r| matches!(&r.content, InlineKind::Math { expr, display: false } if expr == &inline_expr)),
+            .any(|r| matches!(&r.content, InlineKind::Math { expr, display: false, .. } if expr == &inline_expr)),
         "inline OMML AST must survive .docx round-trip"
     );
     let r_p1 = reloaded.paragraph(reloaded_pids[1]).unwrap();
     assert!(
         r_p1.runs
             .iter()
-            .any(|r| matches!(&r.content, InlineKind::Math { expr, display: true } if expr == &display_expr)),
+            .any(|r| matches!(&r.content, InlineKind::Math { expr, display: true, .. } if expr == &display_expr)),
         "display OMML AST must survive .docx round-trip"
     );
     let r_p2 = reloaded.paragraph(reloaded_pids[2]).unwrap();
     assert!(
         r_p2.runs
             .iter()
-            .any(|r| matches!(&r.content, InlineKind::Math { expr, display: true } if expr == &matrix_expr)),
+            .any(|r| matches!(&r.content, InlineKind::Math { expr, display: true, .. } if expr == &matrix_expr)),
         "matrix OMML AST must survive .docx round-trip"
     );
 }
@@ -177,6 +183,7 @@ fn phase6_auto_toc_ref_seq_and_table_formulas() {
         content: InlineKind::Field {
             code: code.to_string(),
             cached_result: String::new(),
+            flags: kata_model::FieldFlags::default(),
         },
         revision: None,
         passthrough: None,
@@ -225,6 +232,7 @@ fn phase6_auto_toc_ref_seq_and_table_formulas() {
                     ],
                     hyperlinks: Vec::new(),
                     passthrough: None,
+                    revision: kata_model::ParagraphRevision::default(),
                 },
             },
             DocOp::InsertParagraph {
@@ -239,6 +247,7 @@ fn phase6_auto_toc_ref_seq_and_table_formulas() {
                     ],
                     hyperlinks: Vec::new(),
                     passthrough: None,
+                    revision: kata_model::ParagraphRevision::default(),
                 },
             },
             DocOp::InsertParagraph {
@@ -255,6 +264,7 @@ fn phase6_auto_toc_ref_seq_and_table_formulas() {
                     ],
                     hyperlinks: Vec::new(),
                     passthrough: None,
+                    revision: kata_model::ParagraphRevision::default(),
                 },
             },
         ],
@@ -264,6 +274,8 @@ fn phase6_auto_toc_ref_seq_and_table_formulas() {
     doc.bookmarks.insert(
         1,
         BookmarkSpan {
+            editors: None,
+            control: None,
             id: 1,
             name: "sec_intro".into(),
             start_para: p_h1,
@@ -403,6 +415,7 @@ fn phase6_document_compare_and_mail_merge() {
                     content: InlineKind::Field {
                         code: "MERGEFIELD Name".into(),
                         cached_result: String::new(),
+                        flags: kata_model::FieldFlags::default(),
                     },
                     revision: None,
                     passthrough: None,
@@ -413,30 +426,25 @@ fn phase6_document_compare_and_mail_merge() {
     ))
     .unwrap();
 
-    let csv_records = parse_csv_records("Name,Amount\nAlice,$120\n\"Bob, Jr.\",$250\n");
-    assert_eq!(csv_records.len(), 2);
-    let merged_csv = mail_merge_records(&tmpl, &csv_records);
-    assert_eq!(
-        merged_csv[0]
-            .paragraph(merged_csv[0].first_paragraph_id())
+    let list = parse_csv_list("Name,Amount\nAlice,$120\n\"Bob, Jr.\",$250\n");
+    let how = kata_model::MergeSettings::default();
+    let answers = std::collections::BTreeMap::new();
+    let one = |row: usize| {
+        let merged = kata_review::merge_document(&tmpl, &list, &how, vec![row], &answers);
+        let doc = merged.unwrap().document;
+        doc.paragraph(doc.first_paragraph_id())
             .unwrap()
-            .plain_text(),
-        "Dear Alice, your invoice total is $120."
-    );
-    assert_eq!(
-        merged_csv[1]
-            .paragraph(merged_csv[1].first_paragraph_id())
-            .unwrap()
-            .plain_text(),
-        "Dear Bob, Jr., your invoice total is $250."
-    );
+            .plain_text()
+    };
+    assert_eq!(one(0), "Dear Alice, your invoice total is $120.");
+    assert_eq!(one(1), "Dear Bob, Jr., your invoice total is $250.");
 
-    let json_records =
-        parse_json_records(r#"[{"Name":"Cara","Amount":"$99"},{"Name":"Dan","Amount":"$42"}]"#)
-            .unwrap();
-    let combined = mail_merge_combined(&tmpl, &json_records);
-    combined.assert_invariants();
-    assert_eq!(combined.sections.len(), 2);
+    let list = parse_json_list(r#"[{"Name":"Cara","Amount":"$99"},{"Name":"Dan","Amount":"$42"}]"#)
+        .unwrap();
+    let combined = kata_review::merge_document(&tmpl, &list, &how, vec![0, 1], &answers);
+    let combined = combined.unwrap();
+    combined.document.assert_invariants();
+    assert_eq!((combined.count, combined.document.sections.len()), (2, 2));
 }
 
 /// Phase 6: `.rtf`, `.odt`, `.dotx` Templates & Password-Encrypted OOXML round-trip.
@@ -485,6 +493,7 @@ fn phase6_rtf_odt_dotx_and_encrypted_ooxml() {
                     ],
                     hyperlinks: Vec::new(),
                     passthrough: None,
+                    revision: kata_model::ParagraphRevision::default(),
                 },
             },
         ],
@@ -557,12 +566,17 @@ fn phase6_rtf_odt_dotx_and_encrypted_ooxml() {
         decrypt_ooxml_package(&encrypted, "WrongPassword"),
         Err(OoxmlError::InvalidPassword)
     ));
-    // Tampered ciphertext rejected cleanly
+    // A file that somebody changed is not opened.
+    let streams = kata_ooxml::compound::read_streams(&encrypted).unwrap();
+    let package = &streams["EncryptedPackage"];
+    let at = encrypted
+        .windows(64)
+        .position(|w| *w == package[..64])
+        .unwrap();
     let mut tampered = encrypted;
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0xFF;
+    tampered[at + 40] ^= 0xFF;
     assert!(matches!(
         decrypt_ooxml_package(&tampered, "SuperSecret!2026"),
-        Err(OoxmlError::InvalidPassword)
+        Err(OoxmlError::Compound(_))
     ));
 }

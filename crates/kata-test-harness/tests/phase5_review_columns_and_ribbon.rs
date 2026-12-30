@@ -318,7 +318,7 @@ fn tc_rev_006_find_replace_wildcards_and_format() {
     let replaced_fmt = replace_all(
         &mut doc,
         "foo",
-        "bar",
+        Some("bar"),
         &FindOptions {
             required_bold: Some(true),
             ..FindOptions::default()
@@ -342,7 +342,7 @@ fn tc_rev_006_find_replace_wildcards_and_format() {
     let replaced_wc = replace_all(
         &mut doc,
         "<([A-Z][a-z]@) ([A-Z][a-z]@)>",
-        r"\2, \1",
+        Some(r"\2, \1"),
         &FindOptions {
             use_wildcards: true,
             ..FindOptions::default()
@@ -381,6 +381,7 @@ fn tc_rev_007_word_count_accuracy() {
             note: kata_model::NoteStory {
                 id: 1,
                 blocks: vec![Block::Paragraph(fnp)],
+                mark: None,
             },
             owned_paragraphs: vec![Paragraph::with_text(
                 fnp,
@@ -492,18 +493,14 @@ fn tc_dom_007_and_ui_005_autocorrect_and_contextual_ribbon() {
     assert!(state_tbl.contextual_tabs.contains(&RibbonTab::TableDesign));
     assert!(state_tbl.contextual_tabs.contains(&RibbonTab::TableLayout));
 
-    // Select a Float & enter Header/Footer -> PictureFormat & HeaderFooter contextual tabs appear!
+    // Select a Float & enter Header/Footer -> ShapeFormat & HeaderFooter contextual tabs appear!
     app.ctrl
         .dispatch_widget_action(kata_ui::WidgetAction::InsertTextBox, 0.0, 0.0);
     let float_id = app.ctrl.doc.floats.keys().next().copied();
     app.ribbon(RibbonCommand::SelectFloat(float_id));
     app.ribbon(RibbonCommand::EditHeaderFooter(true));
     let state_ctx = app.ctrl.ribbon_state();
-    assert!(
-        state_ctx
-            .contextual_tabs
-            .contains(&RibbonTab::PictureFormat)
-    );
+    assert!(state_ctx.contextual_tabs.contains(&RibbonTab::ShapeFormat));
     assert!(state_ctx.contextual_tabs.contains(&RibbonTab::HeaderFooter));
 
     // Verify Heading appears in Navigation Pane and HighContrast theme renders cleanly

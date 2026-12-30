@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use kata_primitives::Twip;
 use serde::{Deserialize, Serialize};
 
+use crate::style::RunProps;
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NumFmt {
     #[default]
@@ -13,10 +15,18 @@ pub enum NumFmt {
     UpperRoman,
     Bullet,
     None,
+    /// 01, 02, 03
+    DecimalZero,
+    /// 1st, 2nd, 3rd
+    Ordinal,
+    /// One, Two, Three
+    CardinalText,
+    /// First, Second, Third
+    OrdinalText,
 }
 
 impl NumFmt {
-    const NAMES: [(Self, &str); 7] = [
+    pub const NAMES: [(Self, &str); 11] = [
         (Self::Decimal, "decimal"),
         (Self::LowerLetter, "lowerLetter"),
         (Self::UpperLetter, "upperLetter"),
@@ -24,6 +34,10 @@ impl NumFmt {
         (Self::UpperRoman, "upperRoman"),
         (Self::Bullet, "bullet"),
         (Self::None, "none"),
+        (Self::DecimalZero, "decimalZero"),
+        (Self::Ordinal, "ordinal"),
+        (Self::CardinalText, "cardinalText"),
+        (Self::OrdinalText, "ordinalText"),
     ];
 
     /// The name of this format in Word files.
@@ -38,7 +52,7 @@ impl NumFmt {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NumLevel {
     pub ilvl: u8,
     pub start: u32,
@@ -47,9 +61,56 @@ pub struct NumLevel {
     pub lvl_text: String,
     /// Level (1-based in OOXML, 0-based `Option<u8>` here) that resets this level's counter.
     /// `None` means default: resets whenever any higher level (`< ilvl`) increments.
+    /// `Some(u8::MAX)` means never.
     pub lvl_restart: Option<u8>,
     pub indent_left: Twip,
     pub hanging: Twip,
+    /// Font, size and colour of the number or bullet itself.
+    #[serde(default)]
+    pub props: RunProps,
+    #[serde(default)]
+    pub follow: NumFollow,
+    #[serde(default)]
+    pub align: NumAlign,
+    /// Paragraphs with this style are on this level.
+    #[serde(default)]
+    pub style: Option<String>,
+}
+
+/// What comes after a number.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NumFollow {
+    #[default]
+    Tab,
+    Space,
+    Nothing,
+}
+
+/// Which side of a number is at its place.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NumAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl Default for NumLevel {
+    fn default() -> Self {
+        Self {
+            ilvl: 0,
+            start: 1,
+            fmt: NumFmt::Decimal,
+            lvl_text: "%1.".into(),
+            lvl_restart: None,
+            indent_left: Twip(720),
+            hanging: Twip(360),
+            props: RunProps::default(),
+            follow: NumFollow::Tab,
+            align: NumAlign::Left,
+            style: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +166,7 @@ impl NumberingRegistry {
                     lvl_restart: None,
                     indent_left: Twip(720 * (i32::from(lvl) + 1)),
                     hanging: Twip(360),
+                    ..NumLevel::default()
                 },
             );
         }
@@ -142,6 +204,7 @@ impl NumberingRegistry {
                     lvl_restart: None,
                     indent_left: Twip(720 * (i32::from(lvl) + 1)),
                     hanging: Twip(360),
+                    ..NumLevel::default()
                 },
             );
         }
@@ -180,6 +243,7 @@ impl NumberingRegistry {
                     lvl_restart: None,
                     indent_left: Twip(720 * (i32::from(lvl) + 1)),
                     hanging: Twip(420),
+                    ..NumLevel::default()
                 },
             );
         }
@@ -225,6 +289,27 @@ impl NumberingRegistry {
             },
         );
         next_id
+    }
+
+    /// Adds a list of its own that starts as a copy of list `base`. Returns its id.
+    pub fn add_list(&mut self, base: u32, mut edit: impl FnMut(&mut NumLevel)) -> u32 {
+        let id = self.abstract_nums.keys().next_back().map_or(1, |n| n + 1);
+        let source = self.nums.get(&base).map_or(base, |n| n.abstract_num_id);
+        let mut levels = self
+            .abstract_nums
+            .get(&source)
+            .map(|a| a.levels.clone())
+            .unwrap_or_default();
+        levels.values_mut().for_each(&mut edit);
+        self.abstract_nums.insert(id, AbstractNum { id, levels });
+        let num_id = self.nums.keys().next_back().map_or(1, |n| n + 1);
+        let list = NumInstance {
+            id: num_id,
+            abstract_num_id: id,
+            start_overrides: BTreeMap::new(),
+        };
+        self.nums.insert(num_id, list);
+        num_id
     }
 }
 
@@ -284,7 +369,7 @@ impl ListCounterEvaluator {
                     .get(&(deeper as u8))
                     .is_none_or(|d| match d.lvl_restart {
                         None => true,
-                        Some(restart_on) => (lvl_idx as u8) <= restart_on,
+                        Some(restart_on) => restart_on != u8::MAX && (lvl_idx as u8) <= restart_on,
                     });
             if should_reset {
                 *slot = None;
@@ -293,6 +378,66 @@ impl ListCounterEvaluator {
 
         let marker = format_lvl_text(&lvl_def.lvl_text, abs, state);
         Some((marker, lvl_def.indent_left, lvl_def.hanging))
+    }
+}
+
+/// The number of a paragraph as others refer to it, without the full stop at its end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListLabel {
+    pub own: String,
+    /// With the numbers of the levels above, if it does not show them itself: `2(a)`.
+    pub full: String,
+    pub level: u8,
+    pub list: u32,
+}
+
+impl ListLabel {
+    /// The number of the item this one is in.
+    pub fn parent(&self) -> (u32, &str) {
+        (self.list, self.full.strip_suffix(&self.own).unwrap_or(""))
+    }
+}
+
+impl crate::Document {
+    /// Numbers of all numbered paragraphs of the text.
+    pub fn list_labels(&self) -> BTreeMap<kata_primitives::NodeId, ListLabel> {
+        let mut counters = ListCounterEvaluator::new();
+        let mut above: BTreeMap<u32, [String; 9]> = BTreeMap::new();
+        let mut out = BTreeMap::new();
+        if self.numbering.nums.is_empty() {
+            return out;
+        }
+        for id in self.all_editable_paragraph_ids() {
+            let list = self.resolve_paragraph_props(id).and_then(|p| p.list_ref);
+            let Some(list) = list else { continue };
+            let Some((text, ..)) = counters.next_marker(&self.numbering, list) else {
+                continue;
+            };
+            let own = text.trim().trim_end_matches('.').to_string();
+            if !own.chars().any(char::is_alphanumeric) {
+                continue;
+            }
+            let level = usize::from(list.ilvl).min(8);
+            let levels = above.entry(list.num_id).or_default();
+            let before = level.checked_sub(1).map_or("", |l| levels[l].as_str());
+            let full = if own.starts_with(before) {
+                own.clone()
+            } else {
+                format!("{before}{own}")
+            };
+            levels[level].clone_from(&full);
+            for deeper in &mut levels[level + 1..] {
+                deeper.clone_from(&full);
+            }
+            let label = ListLabel {
+                own,
+                full,
+                level: list.ilvl,
+                list: list.num_id,
+            };
+            out.insert(id, label);
+        }
+        out
     }
 }
 
@@ -328,7 +473,94 @@ pub fn format_number(n: u32, fmt: NumFmt) -> String {
         NumFmt::UpperRoman => to_roman(n),
         NumFmt::Bullet => "•".to_string(),
         NumFmt::None => String::new(),
+        NumFmt::DecimalZero => format!("{n:02}"),
+        NumFmt::Ordinal => {
+            let ending = match (n % 10, n % 100) {
+                (_, 11..=13) => "th",
+                (1, _) => "st",
+                (2, _) => "nd",
+                (3, _) => "rd",
+                _ => "th",
+            };
+            format!("{n}{ending}")
+        }
+        NumFmt::CardinalText => capital(&number_words(n)),
+        NumFmt::OrdinalText => capital(&ordinal_words(n)),
     }
+}
+
+fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|c| c.to_ascii_uppercase());
+    first.into_iter().chain(letters).collect()
+}
+
+const ONES: [&str; 20] = [
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+];
+const TENS: [&str; 10] = [
+    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+
+/// The number in English words.
+pub fn number_words(n: u32) -> String {
+    let split = |unit: u32, name: &str| {
+        let rest = n % unit;
+        let head = format!("{} {name}", number_words(n / unit));
+        if rest == 0 {
+            head
+        } else {
+            format!("{head} {}", number_words(rest))
+        }
+    };
+    match n {
+        0..=19 => ONES[n as usize].to_string(),
+        20..=99 if n.is_multiple_of(10) => TENS[(n / 10) as usize].to_string(),
+        20..=99 => format!("{}-{}", TENS[(n / 10) as usize], ONES[(n % 10) as usize]),
+        100..=999 => split(100, "hundred"),
+        1_000..=999_999 => split(1_000, "thousand"),
+        1_000_000..=999_999_999 => split(1_000_000, "million"),
+        _ => split(1_000_000_000, "billion"),
+    }
+}
+
+fn ordinal_words(n: u32) -> String {
+    let words = number_words(n);
+    let at = words.rfind([' ', '-']).map_or(0, |at| at + 1);
+    let (head, last) = words.split_at(at);
+    let last = match last {
+        "one" => "first".to_string(),
+        "two" => "second".to_string(),
+        "three" => "third".to_string(),
+        "five" => "fifth".to_string(),
+        "eight" => "eighth".to_string(),
+        "nine" => "ninth".to_string(),
+        "twelve" => "twelfth".to_string(),
+        _ => match last.strip_suffix('y') {
+            Some(stem) => format!("{stem}ieth"),
+            None => format!("{last}th"),
+        },
+    };
+    format!("{head}{last}")
 }
 
 fn to_alpha(n: u32, upper: bool) -> String {
@@ -368,4 +600,27 @@ fn to_roman(mut n: u32) -> String {
         }
     }
     out
+}
+
+/// The digits that numbers in the text are shown with, whatever they are in the file.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Numerals {
+    /// 123
+    #[default]
+    Arabic,
+    /// \u{0661}\u{0662}\u{0663}
+    Hindi,
+    /// As the letters before them
+    Context,
+}
+
+impl Numerals {
+    /// The digit to show. `in_arabic` says whether the letters before it are Arabic.
+    pub fn show(self, c: char, in_arabic: bool) -> char {
+        let hindi = self == Self::Hindi || (self == Self::Context && in_arabic);
+        match c.to_digit(10).filter(|_| hindi) {
+            Some(n) => char::from_u32(0x0660 + n).unwrap_or(c),
+            None => c,
+        }
+    }
 }

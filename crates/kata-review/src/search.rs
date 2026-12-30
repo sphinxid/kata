@@ -1,5 +1,5 @@
-use kata_model::{DocOp, Document, RunProps, Transaction};
-use kata_primitives::NodeId;
+use kata_model::{DocOp, Document, RunProps, ToggleProp, Transaction};
+use kata_primitives::{Color, NodeId};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,18 @@ pub struct FindOptions {
     pub use_regex: bool,
     pub required_bold: Option<bool>,
     pub required_italic: Option<bool>,
+    /// Text must have all formats set here.
+    pub format: Option<RunProps>,
+    /// Text must be in a paragraph of this style or have it as character style.
+    pub style: Option<String>,
+    /// Only the match that begins here.
+    pub only: Option<(NodeId, usize)>,
+}
+
+impl FindOptions {
+    fn asks_for_format(&self) -> bool {
+        self.format.is_some() || self.style.is_some()
+    }
 }
 
 /// Translates Microsoft Word wildcard syntax (`<`, `>`, `@`, `?`, `*`, `(...)`, `[...]`, `{n,m}`)
@@ -111,7 +123,7 @@ pub fn find_all_with_options(
     opts: &FindOptions,
 ) -> Result<Vec<SearchMatch>, ReviewError> {
     if query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(formatted_places(doc, opts));
     }
     let re = compile_search_regex(query, opts)?;
     let mut matches = Vec::new();
@@ -119,7 +131,7 @@ pub fn find_all_with_options(
     for (&pid, p) in &doc.paragraphs {
         let text = p.plain_text();
         for m in re.find_iter(&text) {
-            if !matches_format_filter(doc, pid, m.start(), opts) {
+            if m.is_empty() || !fits(doc, pid, m.start(), m.end(), opts) {
                 continue;
             }
             matches.push(SearchMatch {
@@ -131,6 +143,115 @@ pub fn find_all_with_options(
         }
     }
     Ok(matches)
+}
+
+/// Whether the whole text has the wanted format, not only its start.
+fn fits(doc: &Document, pid: NodeId, start: usize, end: usize, opts: &FindOptions) -> bool {
+    if opts.only.is_some_and(|only| only != (pid, start)) {
+        return false;
+    }
+    if !matches_format_filter(doc, pid, start, opts) {
+        return false;
+    }
+    if !opts.asks_for_format() {
+        return true;
+    }
+    let Some(p) = doc.paragraph(pid) else {
+        return false;
+    };
+    let mut at = 0;
+    p.runs.iter().all(|run| {
+        let from = at;
+        at += run.logical_len();
+        at <= start || from >= end || run_fits(doc, p, &run.props, opts)
+    })
+}
+
+fn run_fits(doc: &Document, p: &kata_model::Paragraph, run: &RunProps, opts: &FindOptions) -> bool {
+    if let Some(style) = &opts.style {
+        let own = p.props.style_id.as_deref().unwrap_or("Normal");
+        if own != style && run.char_style.as_ref() != Some(style) {
+            return false;
+        }
+    }
+    let Some(want) = &opts.format else {
+        return true;
+    };
+    let Some(has) = doc.resolve_run_props(p.id, run) else {
+        return false;
+    };
+    let switch = |want: ToggleProp, has: bool| match want {
+        ToggleProp::Inherit => true,
+        ToggleProp::ToggleOn => has,
+        ToggleProp::ForceOff => !has,
+    };
+    let color = |want: &Option<kata_model::ColorValue>, has: Color| {
+        want.as_ref()
+            .is_none_or(|c| c.resolve(&doc.theme, Color::BLACK) == has)
+    };
+    want.font
+        .as_ref()
+        .is_none_or(|f| f.resolve(&doc.theme).eq_ignore_ascii_case(&has.font_family))
+        && want.size.is_none_or(|s| s == has.size)
+        && want.underline.is_none_or(|u| u == has.underline)
+        && want.vertical_align.is_none_or(|v| v == has.vertical_align)
+        && want.spacing.is_none_or(|v| v == has.spacing)
+        && want.scale.is_none_or(|v| v == has.scale)
+        && want.raise.is_none_or(|v| v == has.raise)
+        && want.emphasis.is_none_or(|v| v == has.emphasis)
+        && want.highlight.is_none_or(|h| Some(h) == has.highlight)
+        && color(&want.color, has.color)
+        && color(&want.underline_color, has.underline_color)
+        && [
+            (want.bold, has.bold),
+            (want.italic, has.italic),
+            (want.strike, has.strike),
+            (want.double_strike, has.double_strike),
+            (want.small_caps, has.small_caps),
+            (want.all_caps, has.all_caps),
+            (want.vanish, has.vanish),
+            (want.emboss, has.emboss),
+            (want.engrave, has.engrave),
+            (want.outline, has.outline),
+            (want.shadow, has.shadow),
+        ]
+        .into_iter()
+        .all(|(want, has)| switch(want, has))
+}
+
+/// All text that has the wanted format, neighbouring runs taken together.
+fn formatted_places(doc: &Document, opts: &FindOptions) -> Vec<SearchMatch> {
+    let mut found: Vec<SearchMatch> = Vec::new();
+    if !opts.asks_for_format() {
+        return found;
+    }
+    for (&paragraph, p) in &doc.paragraphs {
+        let text = p.plain_text();
+        let mut start = 0;
+        for run in &p.runs {
+            let end = start + run.logical_len();
+            let is_text = matches!(run.content, kata_model::InlineKind::Text(_));
+            if is_text && end > start && run_fits(doc, p, &run.props, opts) {
+                match found.last_mut() {
+                    Some(last) if last.paragraph == paragraph && last.end == start => {
+                        last.end = end;
+                    }
+                    _ => found.push(SearchMatch {
+                        paragraph,
+                        start,
+                        end,
+                        matched_text: String::new(),
+                    }),
+                }
+            }
+            start = end;
+        }
+        for place in found.iter_mut().filter(|m| m.paragraph == paragraph) {
+            place.matched_text = text.get(place.start..place.end).unwrap_or("").to_string();
+        }
+    }
+    found.retain(|m| opts.only.is_none_or(|only| only == (m.paragraph, m.start)));
+    found
 }
 
 fn matches_format_filter(doc: &Document, pid: NodeId, offset: usize, opts: &FindOptions) -> bool {
@@ -157,17 +278,60 @@ fn matches_format_filter(doc: &Document, pid: NodeId, offset: usize, opts: &Find
     true
 }
 
+/// Changes only the look of what was found, or replaces text that was found by its look alone.
+fn format_all(
+    doc: &mut Document,
+    query: &str,
+    replacement: Option<&str>,
+    opts: &FindOptions,
+    delta: Option<&RunProps>,
+) -> Result<usize, ReviewError> {
+    let found = find_all_with_options(doc, query, opts)?;
+    let mut ops = Vec::new();
+    for m in found.iter().rev() {
+        let (para, start, end) = (m.paragraph, m.start, m.end);
+        if let Some(text) = replacement {
+            let props = doc.paragraph(para).map(|p| p.run_props_at(end));
+            let mut props = props.unwrap_or_default();
+            if let Some(delta) = delta {
+                props.apply_delta(delta);
+            }
+            ops.push(DocOp::DeleteRange { para, start, end });
+            if !text.is_empty() {
+                ops.push(DocOp::InsertText {
+                    para,
+                    offset: start,
+                    text: text.to_string(),
+                    props,
+                });
+            }
+        } else if let Some(delta) = delta {
+            ops.push(DocOp::FormatRange {
+                para,
+                start,
+                end,
+                delta: delta.clone(),
+            });
+        }
+    }
+    if !ops.is_empty() {
+        doc.apply(Transaction::new("Replace All", ops))
+            .map_err(|e| ReviewError::Model(e.to_string()))?;
+    }
+    Ok(found.len())
+}
+
 /// Performs an atomic single-transaction Replace All across all stories with format & wildcard capture support (`TC-REV-006`).
 pub fn replace_all(
     doc: &mut Document,
     query: &str,
-    replacement: &str,
+    replacement: Option<&str>,
     opts: &FindOptions,
     replace_format_delta: Option<&RunProps>,
 ) -> Result<usize, ReviewError> {
-    if query.is_empty() {
-        return Ok(0);
-    }
+    let Some(replacement) = replacement.filter(|_| !query.is_empty()) else {
+        return format_all(doc, query, replacement, opts, replace_format_delta);
+    };
     let re = compile_search_regex(query, opts)?;
     let rep_template = if opts.use_wildcards {
         convert_word_replacement(replacement)
@@ -188,7 +352,7 @@ pub fn replace_all(
 
         for caps in re.captures_iter(&text) {
             let m = caps.get(0).unwrap();
-            if !matches_format_filter(doc, pid, m.start(), opts) {
+            if m.is_empty() || !fits(doc, pid, m.start(), m.end(), opts) {
                 continue;
             }
             let replaced = if opts.use_wildcards || opts.use_regex {

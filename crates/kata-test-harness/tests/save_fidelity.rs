@@ -110,6 +110,7 @@ fn endnotes() {
                 note: NoteStory {
                     id: 1,
                     blocks: vec![Block::Paragraph(id)],
+                    mark: None,
                 },
                 owned_paragraphs: vec![p],
             },
@@ -136,6 +137,7 @@ fn live_fields_stay_fields() {
     field.content = InlineKind::Field {
         code: "PAGE".into(),
         cached_result: "1".into(),
+        flags: kata_model::FieldFlags::default(),
     };
     let expected = field.content.clone();
     apply(
@@ -164,6 +166,7 @@ fn page_borders_watermark_and_column_line() {
             color: Color::rgb(0xC0, 0xC0, 0xC0),
             font_family: "Calibri".into(),
             diagonal: true,
+            ..Watermark::default()
         });
     });
     let before = doc.sections[0].props.clone();
@@ -264,6 +267,7 @@ fn footnote_formatting() {
                 note: NoteStory {
                     id: 1,
                     blocks: vec![Block::Paragraph(id)],
+                    mark: None,
                 },
                 owned_paragraphs: vec![p],
             },
@@ -577,6 +581,7 @@ fn pictures_and_links_inside_headers() {
         crop: kata_model::ImageCrop::default(),
         alt: "Logo".into(),
         transform: kata_model::ObjectTransform::default().with_degrees(90.0),
+        format: Box::default(),
     };
     p.runs.push(picture.clone());
     p.hyperlinks.push(kata_model::HyperlinkSpan {
@@ -609,6 +614,7 @@ fn pictures_and_links_inside_headers() {
             color: Color::rgb(0xD0, 0xD0, 0xD0),
             font_family: "Arial".into(),
             diagonal: true,
+            ..Watermark::default()
         });
     });
     dump(&doc, "header_picture.docx");

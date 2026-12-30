@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kata_model::{Document, UndoStack};
-use kata_ui::{AppController, SessionKeeper};
+use kata_ui::{AppController, LostRequest, LostWork, SessionKeeper};
 use serde::{Deserialize, Serialize};
 
 use crate::wal::{WalError, WalJournal, atomic_write_file};
@@ -69,6 +69,13 @@ fn lock(dir: &Path) -> std::io::Result<Option<File>> {
     }
 }
 
+/// When the work in a folder was last changed, if there is any.
+fn last_change(dir: &Path) -> Option<std::time::SystemTime> {
+    let modified = |name: &str| dir.join(name).metadata().ok()?.modified().ok();
+    let snapshot = modified(SNAPSHOT)?;
+    Some(modified(JOURNAL).map_or(snapshot, |journal| journal.max(snapshot)))
+}
+
 /// Sessions that ended without saving or discarding their work, newest first. Folders of sessions
 /// that had nothing unsaved when they crashed are removed.
 pub fn find_abandoned(root: &Path) -> Vec<Abandoned> {
@@ -84,8 +91,7 @@ pub fn find_abandoned(root: &Path) -> Vec<Abandoned> {
             continue;
         };
         let modified = |name: &str| dir.join(name).metadata().ok()?.modified().ok();
-        if let Some(snapshot) = modified(SNAPSHOT) {
-            let changed = modified(JOURNAL).map_or(snapshot, |journal| journal.max(snapshot));
+        if let Some(changed) = last_change(&dir) {
             found.push((changed, Abandoned { dir, _lock: lock }));
         } else if modified(LOCK)
             .and_then(|at| at.elapsed().ok())
@@ -245,8 +251,39 @@ impl RecoverySession {
     }
 }
 
+impl RecoverySession {
+    /// Does what was chosen in the list of unsaved documents.
+    fn answer(&mut self, ctrl: &mut AppController, request: &LostRequest) {
+        let (LostRequest::Recover(dir) | LostRequest::Delete(dir)) = request;
+        let gone = "Another window has this work open, or it is no longer there";
+        let Ok(Some(lock)) = lock(dir) else {
+            ctrl.status_message = Some(gone.into());
+            return;
+        };
+        let work = Abandoned {
+            dir: dir.clone(),
+            _lock: lock,
+        };
+        if matches!(request, LostRequest::Delete(_)) {
+            work.delete();
+            return;
+        }
+        match work.load() {
+            Ok((doc, original)) => {
+                ctrl.lost_work.retain(|w| w.folder != work.dir);
+                ctrl.restore_recovered(doc, original);
+                self.adopt(work);
+            }
+            Err(e) => ctrl.status_message = Some(format!("This work cannot be recovered: {e}")),
+        }
+    }
+}
+
 impl SessionKeeper for RecoverySession {
     fn sync(&mut self, ctrl: &mut AppController) {
+        if let Some(request) = ctrl.lost_request.take() {
+            self.answer(ctrl, &request);
+        }
         if self.failed {
             // Keep the journal from growing in memory.
             let _ = ctrl.drain_wal_records();
@@ -288,15 +325,25 @@ pub fn attach_recovery(ctrl: &mut AppController, root: &Path) -> Option<Recovery
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     };
+    let mut restored = false;
     for abandoned in find_abandoned(root) {
-        let wanted = ctrl.current_file.as_ref().is_none_or(|open| {
-            abandoned
-                .original()
-                .is_some_and(|lost| same_file(open, &lost))
-        });
+        let wanted = !restored
+            && ctrl.current_file.as_ref().is_none_or(|open| {
+                abandoned
+                    .original()
+                    .is_some_and(|lost| same_file(open, &lost))
+            });
         if !wanted {
-            ctrl.status_message =
-                Some("Unsaved work from a crash is waiting: start Kata without a file".into());
+            ctrl.lost_work.push(LostWork {
+                original: abandoned.original(),
+                changed: last_change(&abandoned.dir).unwrap_or(std::time::UNIX_EPOCH),
+                folder: abandoned.dir,
+            });
+            if !restored {
+                ctrl.status_message = Some(
+                    "Unsaved work from a crash is waiting: File > Info > Recover Unsaved".into(),
+                );
+            }
             continue;
         }
         match abandoned.load() {
@@ -304,7 +351,7 @@ pub fn attach_recovery(ctrl: &mut AppController, root: &Path) -> Option<Recovery
                 ctrl.restore_recovered(doc, original);
                 session.adopt(abandoned);
                 session.sync(ctrl);
-                break;
+                restored = true;
             }
             Err(e) => {
                 tracing::warn!("unsaved work could not be recovered: {e}");
@@ -313,4 +360,18 @@ pub fn attach_recovery(ctrl: &mut AppController, root: &Path) -> Option<Recovery
         }
     }
     Some(session)
+}
+
+/// Protects each document of the app in a folder of its own. Work of a crash comes back in the
+/// first window.
+pub fn keepers(root: PathBuf) -> kata_ui::KeeperMaker {
+    let mut first = true;
+    Box::new(move |ctrl| {
+        let session = if std::mem::take(&mut first) {
+            attach_recovery(ctrl, &root)
+        } else {
+            RecoverySession::start(&root).ok()
+        };
+        session.map(|s| Box::new(s) as Box<dyn SessionKeeper>)
+    })
 }

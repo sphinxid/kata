@@ -1,8 +1,10 @@
 //! Smaller tools: going back to the last edits, characters by their code, similar formatting,
 //! formulas, dates in fields and the accessibility check.
 
-use kata_model::{Block, DocOp, DocPos, Document, InlineKind, Run, Selection, Transaction};
-use kata_primitives::NodeId;
+use kata_model::{
+    Block, DocOp, DocPos, Document, InlineKind, ResolvedRunProps, Run, Selection, Transaction,
+};
+use kata_primitives::{Color, NodeId};
 
 use crate::controller::AppController;
 
@@ -10,63 +12,125 @@ use crate::controller::AppController;
 const PLACES: usize = 4;
 
 /// A date the way a Word picture such as `dddd, d MMMM yyyy` asks for.
-fn date_text(picture: &str) -> String {
-    let now = chrono::Local::now();
-    let mut out = String::new();
-    let mut rest = picture;
-    let has_half = picture.to_lowercase().contains("am/pm");
-    while let Some(c) = rest.chars().next() {
-        if rest.to_lowercase().starts_with("am/pm") {
-            out.push_str(&now.format("%p").to_string());
-            rest = &rest["am/pm".len()..];
-            continue;
-        }
-        if c == '\'' {
-            let quoted = rest[1..].split('\'').next().unwrap_or("");
-            out.push_str(quoted);
-            rest = rest.get(quoted.len() + 2..).unwrap_or("");
-            continue;
-        }
-        let len = rest.chars().take_while(|x| *x == c).count();
-        let format = match (c, len) {
-            ('y' | 'Y', 1 | 2) => "%y",
-            ('y' | 'Y', _) => "%Y",
-            ('M', 1) => "%-m",
-            ('M', 2) => "%m",
-            ('M', 3) => "%b",
-            ('M', _) => "%B",
-            ('d' | 'D', 1) => "%-d",
-            ('d' | 'D', 2) => "%d",
-            ('d' | 'D', 3) => "%a",
-            ('d' | 'D', _) => "%A",
-            ('H', 1) if !has_half => "%-H",
-            ('H', _) if !has_half => "%H",
-            ('h' | 'H', 1) => "%-I",
-            ('h' | 'H', _) => "%I",
-            ('m', 1) => "%-M",
-            ('m', _) => "%M",
-            ('s', 1) => "%-S",
-            ('s', _) => "%S",
-            _ => "",
-        };
-        let part = &rest[..len * c.len_utf8()];
-        if format.is_empty() {
-            out.push_str(part);
-        } else {
-            out.push_str(&now.format(format).to_string());
-        }
-        rest = &rest[part.len()..];
+pub(crate) fn date_text(picture: &str) -> String {
+    show_date(chrono::Local::now(), picture)
+}
+
+/// The same for a moment written as `2026-12-29T10:00:00Z`.
+pub(crate) fn date_text_at(stamp: &str, picture: &str) -> Option<String> {
+    let time = chrono::DateTime::parse_from_rfc3339(stamp).ok()?;
+    Some(show_date(time.with_timezone(&chrono::Local), picture))
+}
+
+fn show_date(now: chrono::DateTime<chrono::Local>, picture: &str) -> String {
+    moment(now).show(picture)
+}
+
+fn moment(now: chrono::DateTime<chrono::Local>) -> kata_model::Moment {
+    use chrono::{Datelike, Timelike};
+    kata_model::Moment {
+        year: now.year(),
+        month: now.month(),
+        day: now.day(),
+        hour: now.hour(),
+        minute: now.minute(),
+        second: now.second(),
     }
-    out
+}
+
+pub(crate) fn this_moment() -> kata_model::Moment {
+    moment(chrono::Local::now())
 }
 
 /// What accessibility checkers complain about.
-struct Issue {
-    place: DocPos,
-    text: String,
+pub(crate) struct Issue {
+    pub place: DocPos,
+    pub text: String,
 }
 
-fn accessibility_issues(doc: &Document) -> Vec<Issue> {
+/// How well a color can be read on another one, from 1 to 21, as the web guidelines measure it.
+pub(crate) fn contrast(a: Color, b: Color) -> f32 {
+    let light = |c: Color| {
+        let part = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b) + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
+/// Features that Word 2007, 2010 or 2013 brought, and what older versions make of them.
+pub(crate) fn compatibility_issues(doc: &Document) -> Vec<(&'static str, String)> {
+    let mut found = Vec::new();
+    let mut add = |count: usize, title: &'static str, text: &str| {
+        if count > 0 {
+            found.push((title, format!("{count} \u{d7}: {text}")));
+        }
+    };
+    let runs = || doc.paragraphs.values().flat_map(|p| &p.runs);
+    let math = runs().filter(|r| matches!(r.content, InlineKind::Math { .. }));
+    add(
+        math.count(),
+        "Equations",
+        "Word 97-2003 shows them as pictures that cannot be changed",
+    );
+    let glow = runs().filter(|r| r.props.effects.is_some());
+    add(
+        glow.count(),
+        "Text effects",
+        "Word 2007 and older leave out glow, reflection and gradients of text",
+    );
+    let shapes = doc.floats.values();
+    let shapes = shapes.filter(|f| matches!(f.content, kata_model::FloatContent::Shape(_)));
+    add(
+        shapes.count(),
+        "Shapes and text boxes",
+        "Word 2007 and older show a simpler drawing",
+    );
+    let done = doc.comments.values().filter(|c| c.resolved);
+    add(
+        done.count(),
+        "Resolved comments",
+        "Word 2010 and older show them like all others",
+    );
+    let answers = doc.comments.values().filter(|c| c.parent_id.is_some());
+    add(
+        answers.count(),
+        "Answers to comments",
+        "Word 2010 and older show them as separate comments",
+    );
+    let sources = runs().filter(|r| {
+        let InlineKind::Field { code, .. } = &r.content else {
+            return false;
+        };
+        let name = kata_model::FieldCode::parse(code).name;
+        matches!(name.as_str(), "CITATION" | "BIBLIOGRAPHY")
+    });
+    add(
+        sources.count(),
+        "Citations and bibliographies",
+        "Word 97-2003 turns them into plain text",
+    );
+    let nested = doc.tables.values().filter(|t| {
+        let cells = t.rows.iter().flat_map(|r| &r.cells);
+        let mut blocks = cells.flat_map(|c| &c.blocks);
+        blocks.any(|b| matches!(b, Block::Table(_)))
+    });
+    add(
+        nested.count(),
+        "Tables in tables",
+        "Word 97 shows only their text",
+    );
+    found
+}
+
+pub(crate) fn accessibility_issues(doc: &Document) -> Vec<Issue> {
     let mut issues = Vec::new();
     let mut last_level = 0;
     let at = |para, offset| DocPos::body(para, offset);
@@ -102,7 +166,37 @@ fn accessibility_issues(doc: &Document) -> Vec<Issue> {
             }
             offset += run.logical_len();
         }
+        let color = |v: &kata_model::ColorValue| v.resolve(&doc.theme, Color::WHITE);
+        let paper = p.props.shading.as_ref().map_or(Color::WHITE, color);
+        let mut offset = 0;
+        for run in &p.runs {
+            let start = offset;
+            offset += run.logical_len();
+            if !matches!(&run.content, InlineKind::Text(t) if !t.trim().is_empty()) {
+                continue;
+            }
+            let Some(look) = doc.resolve_run_props(para, &run.props) else {
+                continue;
+            };
+            let behind = look.highlight.or(look.shading).unwrap_or(paper);
+            let large = look.size.0 >= 36 || (look.size.0 >= 28 && look.bold);
+            if contrast(look.color, behind) < if large { 3.0 } else { 4.5 } {
+                issues.push(Issue {
+                    place: at(para, start),
+                    text: "Hard to read: the text and its background have similar colors".into(),
+                });
+                break;
+            }
+        }
         for float in doc.floats.values().filter(|f| f.anchor_para == para) {
+            if !float.hidden {
+                issues.push(Issue {
+                    place: at(para, 0),
+                    text: "An object placed here is not in line with the text, so screen \
+                           readers may miss it"
+                        .into(),
+                });
+            }
             if let kata_model::FloatContent::Image { alt, .. } = &float.content
                 && alt.trim().is_empty()
             {
@@ -114,6 +208,18 @@ fn accessibility_issues(doc: &Document) -> Vec<Issue> {
         }
     }
     for table in doc.tables.values() {
+        let is_joined =
+            |c: &kata_model::TableCell| c.grid_span > 1 || c.v_merge != kata_model::VMerge::None;
+        let mut cells = table.rows.iter().flat_map(|r| &r.cells);
+        if let Some(cell) = cells.find(|c| is_joined(c))
+            && let Some(Block::Paragraph(para)) = cell.blocks.first()
+        {
+            issues.push(Issue {
+                place: at(*para, 0),
+                text: "This table has merged cells, which are hard to follow for screen readers"
+                    .into(),
+            });
+        }
         let has_header = table.rows.first().is_some_and(|r| r.is_header);
         if !has_header
             && table.rows.len() > 1
@@ -136,6 +242,9 @@ fn accessibility_issues(doc: &Document) -> Vec<Issue> {
     });
     issues
 }
+
+/// Paragraph style and format of a piece of text.
+type Look = Option<(Option<String>, ResolvedRunProps)>;
 
 impl AppController {
     pub(crate) fn remember_place(&mut self) {
@@ -248,14 +357,14 @@ impl AppController {
 
     /// Goes to the next text that looks like the text at the cursor and selects it. Kata has one
     /// selection at a time, so it cannot mark all of them at once.
-    pub(super) fn select_similar(&mut self) {
+    /// Pieces of text, and how each looks.
+    fn looks(&self) -> Vec<(NodeId, usize, usize, Look)> {
         let looks = |doc: &Document, para: NodeId, run: &Run| {
             let mut props = doc.resolve_run_props(para, &run.props)?;
             props.lang.clear();
             let style = doc.paragraph(para)?.props.style_id.clone();
             Some((style, props))
         };
-        let head = self.doc.selection.head;
         let mut places: Vec<(NodeId, usize, usize, _)> = Vec::new();
         for para in self.doc.all_editable_paragraph_ids() {
             let Some(p) = self.doc.paragraph(para) else {
@@ -276,6 +385,30 @@ impl AppController {
                 at = end;
             }
         }
+        places
+    }
+
+    /// Selects everything that looks like the text at the cursor.
+    pub(super) fn select_all_similar(&mut self) {
+        let head = self.doc.selection.head;
+        let places = self.looks();
+        let here = places.iter().find(|(para, start, end, _)| {
+            *para == head.paragraph && (*start..=*end).contains(&head.byte_offset)
+        });
+        let Some(here) = here else {
+            self.say("Put the cursor in some text first");
+            return;
+        };
+        let same = places.iter().filter(|p| p.3 == here.3);
+        let ranges: Vec<_> = same.map(|p| (p.0, p.1, p.2)).collect();
+        let count = ranges.len();
+        self.select_ranges(ranges);
+        self.say(format!("Selected {count} place(s)"));
+    }
+
+    pub(super) fn select_similar(&mut self) {
+        let head = self.doc.selection.head;
+        let places = self.looks();
         let here = places.iter().position(|(para, start, end, _)| {
             *para == head.paragraph && (*start..=*end).contains(&head.byte_offset)
         });
@@ -312,6 +445,7 @@ impl AppController {
             InlineKind::Field {
                 code: code.clone(),
                 cached_result: "0".into(),
+                flags: kata_model::FieldFlags::default(),
             },
         );
         self.refresh_fields();
@@ -319,47 +453,6 @@ impl AppController {
         if !shown {
             self.say("The formula could not be added");
         }
-    }
-
-    /// Fields that need the clock or the name of the file.
-    pub(crate) fn update_outside_fields(&self, doc: &mut Document) -> usize {
-        let file = self.save_file_name();
-        let author = self.doc.track_author.clone();
-        let stats = self.stats;
-        let mut count = 0;
-        for p in doc.paragraphs.values_mut() {
-            for run in &mut p.runs {
-                let InlineKind::Field {
-                    code,
-                    cached_result,
-                } = &mut run.content
-                else {
-                    continue;
-                };
-                let name = code
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
-                let picture = code.split_once("\\@").map(|(_, rest)| {
-                    let rest = rest.trim();
-                    let quoted = rest.strip_prefix('"').and_then(|r| r.split('"').next());
-                    quoted.unwrap_or_else(|| rest.split_whitespace().next().unwrap_or(""))
-                });
-                let new = match name.as_str() {
-                    "DATE" => picture.map_or_else(super::insert::today, date_text),
-                    "TIME" => date_text(picture.unwrap_or("HH:mm")),
-                    "AUTHOR" | "USERNAME" => author.clone(),
-                    "FILENAME" => file.clone(),
-                    "NUMWORDS" => stats.words.to_string(),
-                    "NUMCHARS" => stats.chars_no_spaces.to_string(),
-                    _ => continue,
-                };
-                count += 1;
-                *cached_result = new;
-            }
-        }
-        count
     }
 
     pub(super) fn cut_to_spike(&mut self) {

@@ -36,6 +36,7 @@ fn picture(transform: ObjectTransform, crop: ImageCrop) -> Run {
             crop,
             alt: String::new(),
             transform,
+            format: Box::default(),
         },
         revision: None,
         passthrough: None,

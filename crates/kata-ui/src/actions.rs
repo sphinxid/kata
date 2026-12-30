@@ -1,13 +1,11 @@
-use kata_io::{mail_merge_combined, parse_csv_records};
 use kata_model::{
-    Block, BookmarkSpan, BorderSpec, BorderStyle, CellBorders, ColorValue, DocOp, DocPos,
-    FloatContent, FloatingObject, FontRef, InlineKind, ListRef, MathExpr, Orientation, Paragraph,
-    ParagraphProps, Run, RunProps, Selection, TabStop, TableAutoFit, TableCell, ToggleProp,
-    Transaction, VerticalAlign, Watermark, WrapMode,
+    Block, BookmarkSpan, BorderSpec, BorderStyle, CellBorders, ColorValue, DocOp, DocPos, FontRef,
+    InlineKind, ListRef, Orientation, RunProps, Selection, ToggleProp, Transaction, VerticalAlign,
 };
 use kata_primitives::{Color, HalfPt, Twip};
 use kata_review::{FindOptions, find_all_with_options, replace_all};
 
+use crate::commands::DeleteCells;
 use crate::controller::{
     AppController, DragMode, FormatPainterState, PendingConfirmAction, RibbonCommand, RibbonTab,
     UiTheme,
@@ -19,6 +17,7 @@ use crate::templates::build_template_document;
 use crate::widgets::{
     BackstageSection, BorderPreset, CaseTransform, InlineModalKind, WidgetAction,
 };
+use crate::workspace::{WindowCommand, WindowRequest};
 
 impl AppController {
     /// Dispatches any interactive Ribbon, Backstage, Ruler, Pane, Find, or Popover `WidgetAction`.
@@ -27,6 +26,7 @@ impl AppController {
         let remembered = action.clone();
         self.run_widget_action(action, click_x, click_y);
         self.remember_edit(remembered, edits);
+        self.refit_view();
     }
 
     fn run_widget_action(&mut self, action: WidgetAction, click_x: f32, click_y: f32) {
@@ -34,7 +34,9 @@ impl AppController {
         // Clicking any non-popover action closes open dropdown popovers & context menus automatically
         if !matches!(
             action,
-            WidgetAction::TogglePopover(_) | WidgetAction::ScrollPopup(_)
+            WidgetAction::TogglePopover(_)
+                | WidgetAction::ScrollPopup(_)
+                | WidgetAction::Control(crate::control_edit::ControlAction::Turn(_))
         ) {
             self.active_popover = None;
         }
@@ -43,6 +45,7 @@ impl AppController {
 
         match action {
             WidgetAction::Noop | WidgetAction::FocusInlineModalInput => {}
+            WidgetAction::Control(action) => self.control_action(action),
             WidgetAction::OpenBackstage(BackstageSection::Print) => self.open_print_page(None),
             WidgetAction::OpenBackstage(section) => {
                 self.close_popups();
@@ -52,12 +55,15 @@ impl AppController {
             }
             WidgetAction::CloseBackstage => self.close_backstage(),
             WidgetAction::BackstageNewTemplate(kind) => {
-                if self.dirty_since_save {
+                let action = PendingConfirmAction::NewTemplate(kind);
+                if self.ask_workspace(WindowRequest::Start(action)) {
+                } else if self.dirty_since_save {
                     self.ask_to_save(PendingConfirmAction::NewTemplate(kind));
                 } else {
                     self.load_new_template_now(kind);
                 }
             }
+            WidgetAction::UseTemplate(path) => self.new_from_template(path),
             WidgetAction::FileOpenDialog => {
                 self.open_builtin_file_browser(FilePanelMode::OpenDocument, "");
             }
@@ -73,7 +79,22 @@ impl AppController {
                 self.active_tab = tab;
                 self.active_popover = None;
             }
+            WidgetAction::Change(change) => self.apply_change(*change),
+            WidgetAction::PaneSelect(id) => {
+                let mods = self.held_modifiers;
+                if mods.shift || mods.primary() {
+                    self.add_to_selection(id);
+                } else if self.clicks == 2 {
+                    self.run_word_command(crate::commands::WordCommand::Ask(
+                        crate::commands::Prompt::ObjectName,
+                    ));
+                } else {
+                    self.select_object(crate::object_geometry::ObjectRef::Float(id));
+                }
+            }
+            WidgetAction::PaneToggle(id) => self.toggle_hidden(id),
             WidgetAction::TogglePopover(pop) => {
+                self.gallery_x = click_x - 24.0;
                 if self.active_popover == Some(pop) {
                     self.active_popover = None;
                 } else {
@@ -83,7 +104,7 @@ impl AppController {
             }
             WidgetAction::Ribbon(cmd) => self.handle_ribbon_command(cmd),
             WidgetAction::Word(command) => self.run_word_command(command),
-            WidgetAction::Answer(prompt, text) => self.answer_prompt(prompt, &text),
+            WidgetAction::Answer(prompt, text) => self.answer_word_prompt(prompt, &text),
             WidgetAction::SetFontFamily(family) => {
                 self.toggle_run_format(|_, delta| {
                     delta.font = Some(FontRef::Direct(family));
@@ -175,141 +196,22 @@ impl AppController {
             WidgetAction::InsertPictureDialog => {
                 self.open_builtin_file_browser(FilePanelMode::InsertPicture, "");
             }
-            WidgetAction::InsertTextBox => {
-                let fid = self.doc.floats.keys().next_back().copied().unwrap_or(0) + 1;
-                let tb_pid = self.doc.alloc_node_id();
-                let tb_para = Paragraph::with_text(
-                    tb_pid,
-                    "Callout Text Box — formatted floating container.",
-                    ParagraphProps::default(),
-                );
-                let anchor_para = if self
-                    .doc
-                    .find_paragraph_location(self.doc.selection.head.paragraph)
-                    .is_some()
-                {
-                    self.doc.selection.head.paragraph
-                } else {
-                    self.doc.first_paragraph_id()
-                };
-                let float = FloatingObject {
-                    id: fid,
-                    anchor_para,
-                    x_offset: Twip(3600),
-                    y_offset: Twip(360),
-                    width: Twip(3200),
-                    height: Twip(1200),
-                    wrap_mode: WrapMode::Square,
-                    rel_h: kata_model::AnchorRelH::Margin,
-                    rel_v: kata_model::AnchorRelV::Paragraph,
-                    content: FloatContent::TextBox {
-                        blocks: vec![Block::Paragraph(tb_pid)],
-                        rotation_deg: 0,
-                        fill: Some(ColorValue::Rgb(Color::rgb(0xE8, 0xF1, 0xFC))),
-                        border: Some(BorderSpec {
-                            style: BorderStyle::Single,
-                            width: kata_primitives::EighthPt(12),
-                            color: ColorValue::Rgb(Color::rgb(0x18, 0x5A, 0xBD)),
-                            space_pt: 4,
-                        }),
-                    },
-                };
-                self.commit_tx(Transaction::new(
-                    "Insert Text Box",
-                    vec![DocOp::UpsertFloat {
-                        float,
-                        owned_paragraphs: vec![tb_para],
-                    }],
-                ));
-                self.selected_float = Some(fid);
-                self.active_tab = RibbonTab::PictureFormat;
-                self.status_message = Some("Inserted floating text box".into());
-            }
+            WidgetAction::InsertTextBox => self.insert_text_box(),
             WidgetAction::InsertHeaderFooter { is_header } => self.edit_margin_text(is_header),
             WidgetAction::InsertPageNumber => {
                 let item = InlineKind::Field {
                     code: "PAGE".into(),
                     cached_result: "1".into(),
+                    flags: kata_model::FieldFlags::default(),
                 };
                 self.insert_inline("Insert Page Number", item);
             }
             WidgetAction::InsertFootnote => self.insert_note(false),
-            WidgetAction::InsertCaption => {
-                let head = self.doc.selection.head;
-                let pid = self.doc.alloc_node_id();
-                let (sec_idx, blk_idx) = self
-                    .doc
-                    .find_paragraph_location(head.paragraph)
-                    .map_or((0, self.doc.sections[0].blocks.len()), |(s, b)| (s, b + 1));
-                let p = Paragraph {
-                    id: pid,
-                    props: ParagraphProps::default(),
-                    runs: vec![
-                        Run::text(
-                            "Figure ",
-                            RunProps {
-                                italic: ToggleProp::ToggleOn,
-                                ..RunProps::default()
-                            },
-                        ),
-                        Run {
-                            props: RunProps {
-                                italic: ToggleProp::ToggleOn,
-                                ..RunProps::default()
-                            },
-                            content: InlineKind::Field {
-                                code: "SEQ Figure".into(),
-                                cached_result: "1".into(),
-                            },
-                            revision: None,
-                            passthrough: None,
-                        },
-                        Run::text(
-                            ": Caption description",
-                            RunProps {
-                                italic: ToggleProp::ToggleOn,
-                                ..RunProps::default()
-                            },
-                        ),
-                    ],
-                    hyperlinks: Vec::new(),
-                    passthrough: None,
-                };
-                self.commit_tx(Transaction::new(
-                    "Insert Caption",
-                    vec![DocOp::InsertParagraph {
-                        section_idx: sec_idx,
-                        block_idx: blk_idx,
-                        paragraph: p,
-                    }],
-                ));
-                self.refresh_fields();
-            }
+            WidgetAction::InsertCaption => self.open_form(crate::forms::FormKind::Caption),
             WidgetAction::TableSelectAll(tid) => {
-                let mut cell_pids = Vec::new();
-                if let Some(tbl) = self.doc.tables.get(&tid) {
-                    for row in &tbl.rows {
-                        for cell in &row.cells {
-                            for blk in &cell.blocks {
-                                if let Block::Paragraph(pid) = blk {
-                                    cell_pids.push(*pid);
-                                }
-                            }
-                        }
-                    }
-                }
-                if let (Some(&first), Some(&last)) = (cell_pids.first(), cell_pids.last()) {
-                    let end_len = self
-                        .doc
-                        .paragraph(last)
-                        .map_or(0, kata_model::Paragraph::logical_len);
-                    self.doc.selection = Selection {
-                        anchor: DocPos::body(first, 0),
-                        head: DocPos::body(last, end_len),
-                    };
+                if let Some(whole) = self.doc.tables.get(&tid).map(kata_model::Table::whole) {
+                    self.select_cells(tid, &whole);
                     self.active_tab = RibbonTab::TableDesign;
-                    self.status_message =
-                        Some(format!("Selected entire table ({} cells)", cell_pids.len()));
                 }
             }
             WidgetAction::TableResizeCol { table_id, col_idx } => {
@@ -347,10 +249,9 @@ impl AppController {
                 }
                 self.inline_modal = Some(kind);
                 self.inline_modal_text = match kind {
-                    InlineModalKind::Equation => r"\frac{a+b}{c} = \sqrt{x^2 + y^2}".to_string(),
+                    InlineModalKind::Equation => self.equation_latex(),
                     InlineModalKind::NewComment | InlineModalKind::Word(_) => String::new(),
                     InlineModalKind::Hyperlink => "https://".to_string(),
-                    InlineModalKind::MergeField => "Email".to_string(),
                     InlineModalKind::ObjectWidth
                     | InlineModalKind::ObjectHeight
                     | InlineModalKind::ObjectRotation => {
@@ -381,30 +282,7 @@ impl AppController {
                     return;
                 }
                 match kind {
-                    InlineModalKind::Equation => {
-                        let expr = MathExpr::parse_linear(&text);
-                        let head = self.doc.selection.head;
-                        let next_sel =
-                            Selection::caret(DocPos::body(head.paragraph, head.byte_offset + 1));
-                        self.commit_tx(
-                            Transaction::new(
-                                "Insert OMML Equation",
-                                vec![DocOp::InsertInline {
-                                    para: head.paragraph,
-                                    offset: head.byte_offset,
-                                    item: InlineKind::Math {
-                                        expr,
-                                        display: true,
-                                    },
-                                    props: RunProps::default(),
-                                }],
-                            )
-                            .with_selections(self.doc.selection, next_sel),
-                        );
-                        self.editing_equation = true;
-                        self.active_tab = RibbonTab::Equation;
-                        self.status_message = Some("Inserted OMML math equation".into());
-                    }
+                    InlineModalKind::Equation => self.set_equation_latex(&text),
                     InlineModalKind::NewComment => {
                         self.handle_ribbon_command(RibbonCommand::AddComment {
                             author: self.doc.track_author.clone(),
@@ -501,13 +379,6 @@ impl AppController {
                         }
                     }
                     InlineModalKind::Word(_) => {}
-                    InlineModalKind::MergeField => {
-                        self.dispatch_widget_action(
-                            WidgetAction::MailInsertField(text.trim().to_string()),
-                            click_x,
-                            click_y,
-                        );
-                    }
                 }
             }
             WidgetAction::ApplyDesignTheme(name) => {
@@ -610,8 +481,10 @@ impl AppController {
                 self.spellcheck_enabled = !self.spellcheck_enabled;
                 self.refresh_spellcheck();
             }
+            WidgetAction::Pane(action) => self.pane_action(*action),
             WidgetAction::ToggleCommentsPane => {
                 self.show_comments_pane = !self.show_comments_pane;
+                self.side_pane = None;
             }
             WidgetAction::ResolveComment(cid) => {
                 if let Some(mut cm) = self.doc.comments.get(&cid).cloned() {
@@ -627,129 +500,38 @@ impl AppController {
             WidgetAction::ToggleNavigationPane => {
                 self.show_navigation_pane = !self.show_navigation_pane;
             }
-            WidgetAction::SetTheme(th) => self.theme = th,
+            WidgetAction::SetTheme(th) => self.use_theme_look(th),
             WidgetAction::CycleTheme => {
-                self.theme = match self.theme {
+                self.use_theme_look(match self.theme {
                     UiTheme::Light => UiTheme::Dark,
                     UiTheme::Dark => UiTheme::DarkPage,
                     UiTheme::DarkPage => UiTheme::HighContrast,
                     UiTheme::HighContrast => UiTheme::Light,
-                };
+                });
             }
-            WidgetAction::SetViewMode(vm) => self.view_mode = vm,
+            WidgetAction::SetViewMode(vm) => self.set_view(vm),
             WidgetAction::SetZoom(z) => self.zoom_percent = z.clamp(50, 250),
             WidgetAction::ZoomDelta(d) => {
                 let next = (i32::from(self.zoom_percent) + i32::from(d)).clamp(50, 250) as u16;
                 self.zoom_percent = next;
             }
-            WidgetAction::ZoomFitWidth => {
-                if let Some(p) = self.layout.pages.first() {
-                    let base_w = p.width.to_px_f32(96.0).max(100.0);
-                    let avail = (self.viewport_width as f32 - 80.0).max(200.0);
-                    let pct = ((avail / base_w) * 100.0).round().clamp(50.0, 250.0) as u16;
-                    self.zoom_percent = pct;
-                }
-            }
+            WidgetAction::ZoomFitWidth => self.zoom_to_width(),
             WidgetAction::JumpToHeading(pid) => {
                 self.doc.selection = Selection::caret(DocPos::body(pid, 0));
                 self.pending_run_props = None;
                 self.ensure_caret_visible();
             }
-            WidgetAction::TableInsertRowBelow => {
-                if let Some((tid, ri, _)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                    && self.doc.table_insert_row(tid, ri + 1).is_ok()
-                {
-                    self.edited();
-                }
+            WidgetAction::TableInsertRowBelow => self.insert_table_rows(true),
+            WidgetAction::TableInsertRowAbove => self.insert_table_rows(false),
+            WidgetAction::TableDeleteRow => self.delete_cells(DeleteCells::Rows),
+            WidgetAction::TableDeleteCol => self.delete_cells(DeleteCells::Columns),
+            WidgetAction::TableShadeCell(color) => {
+                self.shade_cells(color.map(ColorValue::Rgb).as_ref());
             }
-            WidgetAction::TableInsertRowAbove => {
-                if let Some((tid, ri, _)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                    && self.doc.table_insert_row(tid, ri).is_ok()
-                {
-                    self.edited();
-                }
+            WidgetAction::TableSelectColumn { table_id, col } => {
+                self.select_table_column(table_id, col);
             }
-            WidgetAction::TableDeleteRow => {
-                if let Some((tid, ri, _)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                    && self.doc.table_delete_row(tid, ri).is_ok()
-                {
-                    let rows = &self.doc.tables[&tid].rows;
-                    if let Block::Paragraph(pid) = rows[ri.min(rows.len() - 1)].cells[0].blocks[0] {
-                        self.doc.selection = Selection::caret(DocPos::body(pid, 0));
-                    }
-                    self.edited();
-                }
-            }
-            WidgetAction::TableDeleteCol => {
-                if let Some((tid, _, ci)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                    && self.doc.table_delete_col(tid, ci).is_ok()
-                {
-                    if let Some(Block::Paragraph(pid)) = self
-                        .doc
-                        .tables
-                        .get(&tid)
-                        .and_then(|t| t.rows.first())
-                        .and_then(|r| r.cells.first())
-                        .and_then(|c| c.blocks.first())
-                        .copied()
-                    {
-                        self.doc.selection = Selection::caret(DocPos::body(pid, 0));
-                    }
-                    self.edited();
-                }
-            }
-            WidgetAction::TableMergeRow => {
-                if let Some((tid, ri, _)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                {
-                    let cols = self
-                        .doc
-                        .tables
-                        .get(&tid)
-                        .and_then(|t| t.rows.get(ri))
-                        .map_or(0, |r| r.cells.len());
-                    if cols > 1 && self.doc.table_merge_cells(tid, ri, 0, ri, cols - 1).is_ok() {
-                        self.edited();
-                    }
-                }
-            }
-            WidgetAction::TableShadeCell(col) => {
-                // Shade every table cell spanned by the current selection (multi-cell or single caret)!
-                let ids = self.doc.all_editable_paragraph_ids();
-                let sel = self.doc.selection;
-                let selected_pids: Vec<kata_primitives::NodeId> = if sel.is_collapsed() {
-                    vec![sel.head.paragraph]
-                } else if let (Some(ia), Some(ih)) = (
-                    ids.iter().position(|&id| id == sel.anchor.paragraph),
-                    ids.iter().position(|&id| id == sel.head.paragraph),
-                ) {
-                    let (lo, hi) = if ia <= ih { (ia, ih) } else { (ih, ia) };
-                    ids[lo..=hi].to_vec()
-                } else {
-                    vec![sel.head.paragraph]
-                };
-                let targets: Vec<_> = selected_pids
-                    .into_iter()
-                    .filter_map(|pid| self.find_containing_table(pid))
-                    .collect();
-                if !targets.is_empty() {
-                    let mut tables = std::collections::BTreeMap::new();
-                    for (tid, ri, ci) in targets {
-                        tables.entry(tid).or_insert_with(Vec::new).push((ri, ci));
-                    }
-                    for (tid, cells) in tables {
-                        self.edit_table("Shade Cells", tid, |tbl| {
-                            for (ri, ci) in cells {
-                                tbl.rows[ri].cells[ci].shading = col.map(ColorValue::Rgb);
-                            }
-                        });
-                    }
-                }
-            }
+            WidgetAction::TableSelectRow { table_id, row } => self.select_table_row(table_id, row),
             WidgetAction::OpenFind { with_replace } => {
                 self.find_open = true;
                 self.find_replace_mode = with_replace;
@@ -819,7 +601,7 @@ impl AppController {
                     if let Ok(n) = replace_all(
                         &mut self.doc,
                         &self.find_query,
-                        &self.replace_query,
+                        Some(&self.replace_query),
                         &opts,
                         None,
                     ) {
@@ -859,6 +641,28 @@ impl AppController {
                 self.drag_mode = DragMode::Scrollbar { canvas_top };
                 self.update_scroll_from_pointer_y(click_y, canvas_top);
             }
+            WidgetAction::NavTab(tab) => {
+                self.nav_tab = tab;
+                self.nav_scroll = 0.0;
+            }
+            WidgetAction::GoToPage(page) => self.go_to_page(page),
+            WidgetAction::GoToMatch(n) => self.go_to_match(n),
+            WidgetAction::TurnRibbon(by) => self.turn_ribbon(by as f32 * 240.0),
+            WidgetAction::SideScrollClick => {
+                self.drag_mode = DragMode::SideScroll;
+                self.update_scroll_from_pointer_x(click_x);
+            }
+            WidgetAction::SplitBar => {
+                if self.clicks == 2 {
+                    self.end_split();
+                } else {
+                    self.drag_mode = DragMode::SplitBar;
+                }
+            }
+            WidgetAction::RulerMargin(side) => {
+                self.margin_grab = self.grab_of_margin(side, click_x, click_y);
+                self.drag_mode = DragMode::Margin(side);
+            }
             WidgetAction::ZoomSliderClick(slider_x) => {
                 self.drag_mode = DragMode::ZoomSlider { slider_x };
                 self.update_zoom_from_slider_x(click_x, slider_x);
@@ -887,13 +691,6 @@ impl AppController {
                 self.show_mini_toolbar = false;
                 if matches!(dlg, ModalDialogKind::GoTo | ModalDialogKind::Bookmark) {
                     self.dialog_text_input.clear();
-                } else if dlg == ModalDialogKind::CustomWatermark {
-                    self.dialog_text_input = self
-                        .doc
-                        .sections
-                        .first()
-                        .and_then(|s| s.props.watermark.as_ref())
-                        .map_or_else(|| "CONFIDENTIAL".to_string(), |w| w.text.clone());
                 }
             }
             WidgetAction::CloseModalDialog => self.close_modal_dialog(),
@@ -930,8 +727,7 @@ impl AppController {
                 self.status_message = Some(format!("Replaced with \"{replacement}\""));
             }
             WidgetAction::AddWordToDictionary(word) => {
-                self.spell_checker.add_custom_word(&word);
-                self.refresh_spellcheck();
+                self.learn_word(&word);
                 self.status_message = Some(format!("Added \"{word}\" to dictionary"));
             }
             WidgetAction::ToggleAllCaps => {
@@ -1006,114 +802,7 @@ impl AppController {
                     }
                 });
             }
-            WidgetAction::MailLoadDataFile => {
-                self.open_builtin_file_browser(FilePanelMode::LoadMailData, "");
-            }
-            WidgetAction::MailLoadSampleData => {
-                let csv = "Name,Company,Date,Amount\n\
-                           Ada Lovelace,Analytical Engines Ltd,2026-12-29,$4200\n\
-                           Alan Turing,Bletchley Labs,2026-12-29,$5800\n\
-                           Grace Hopper,COBOL Systems,2026-12-29,$6400\n";
-                self.mail_merge_records = parse_csv_records(csv);
-                self.mail_merge_index = 0;
-                self.status_message = Some(format!(
-                    "Loaded {} sample recipients (Name, Company, Date, Amount)",
-                    self.mail_merge_records.len()
-                ));
-            }
-            WidgetAction::MailInsertField(field_name) => {
-                if !field_name.is_empty() {
-                    let head = self.doc.selection.head;
-                    let item = InlineKind::Field {
-                        code: format!("MERGEFIELD {field_name}"),
-                        cached_result: format!("«{field_name}»"),
-                    };
-                    let adv = item.logical_len();
-                    let next_sel =
-                        Selection::caret(DocPos::body(head.paragraph, head.byte_offset + adv));
-                    self.commit_tx(
-                        Transaction::new(
-                            "Insert Mail Merge Field",
-                            vec![DocOp::InsertInline {
-                                para: head.paragraph,
-                                offset: head.byte_offset,
-                                item,
-                                props: RunProps::default(),
-                            }],
-                        )
-                        .with_selections(self.doc.selection, next_sel),
-                    );
-                    self.status_message = Some(format!("Inserted MERGEFIELD «{field_name}»"));
-                }
-            }
-            WidgetAction::MailPrevRecord => {
-                if !self.mail_merge_records.is_empty() {
-                    self.mail_merge_index = if self.mail_merge_index == 0 {
-                        self.mail_merge_records.len() - 1
-                    } else {
-                        self.mail_merge_index - 1
-                    };
-                    if let Some(rec) = self.mail_merge_records.get(self.mail_merge_index) {
-                        let summary: Vec<String> = rec
-                            .iter()
-                            .take(2)
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect();
-                        self.status_message = Some(format!(
-                            "Record {}/{}: {}",
-                            self.mail_merge_index + 1,
-                            self.mail_merge_records.len(),
-                            summary.join(", ")
-                        ));
-                    }
-                }
-            }
-            WidgetAction::MailNextRecord => {
-                if !self.mail_merge_records.is_empty() {
-                    self.mail_merge_index =
-                        (self.mail_merge_index + 1) % self.mail_merge_records.len();
-                    if let Some(rec) = self.mail_merge_records.get(self.mail_merge_index) {
-                        let summary: Vec<String> = rec
-                            .iter()
-                            .take(2)
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect();
-                        self.status_message = Some(format!(
-                            "Record {}/{}: {}",
-                            self.mail_merge_index + 1,
-                            self.mail_merge_records.len(),
-                            summary.join(", ")
-                        ));
-                    }
-                }
-            }
-            WidgetAction::MailTogglePreview => {
-                self.mail_merge_preview = !self.mail_merge_preview;
-                if self.mail_merge_preview
-                    && let Some(rec) = self.mail_merge_records.get(self.mail_merge_index)
-                {
-                    let summary: Vec<String> =
-                        rec.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-                    self.status_message = Some(format!("Previewing: {}", summary.join(" | ")));
-                } else {
-                    self.status_message = Some("Mail Merge preview off".into());
-                }
-            }
-            WidgetAction::MailFinishMerge => {
-                if self.mail_merge_records.is_empty() {
-                    self.status_message =
-                        Some("Load CSV/JSON or Sample Data first before merging".into());
-                } else {
-                    let count = self.mail_merge_records.len();
-                    let merged = mail_merge_combined(&self.doc, &self.mail_merge_records);
-                    self.replace_document(merged);
-                    self.dirty_since_save = true;
-                    self.scroll_y_px = 0.0;
-                    self.relayout();
-                    self.status_message =
-                        Some(format!("Mail Merge complete ({count} records combined)"));
-                }
-            }
+            WidgetAction::MailInsertField(name) => self.insert_merge_field(&name),
             // =========================================================================
             // BUILT-IN FILE BROWSER DIALOG (Open / Save As / Insert Picture / Mail Data)
             // =========================================================================
@@ -1169,6 +858,8 @@ impl AppController {
                     self.confirm_file_browser();
                 }
             }
+            WidgetAction::OpenForm(kind) => self.open_form(kind),
+            WidgetAction::Form(action) => self.form_action(*action),
             WidgetAction::FileBrowserCancel => self.cancel_file_browser(),
             WidgetAction::FileBrowserConfirm => self.confirm_file_browser(),
             WidgetAction::FileBrowserReplace(yes) => self.answer_replace(yes),
@@ -1217,7 +908,13 @@ impl AppController {
                 });
             }
             WidgetAction::SortParagraphs { ascending } => {
-                self.sort_body_paragraphs(ascending);
+                let result = self.sort_paragraphs_by(0, |a, b| {
+                    let order = a.to_lowercase().cmp(&b.to_lowercase());
+                    if ascending { order } else { order.reverse() }
+                });
+                if let Err(why) = result {
+                    self.say(why);
+                }
             }
             // =========================================================================
             // GROUP 2: GO TO, TABS, BOOKMARK, SYMBOL, MODIFY STYLE, WATERMARK, SAVE CHANGES
@@ -1225,7 +922,7 @@ impl AppController {
             WidgetAction::GoToSubmitPage => {
                 if let Ok(page_num) = self.dialog_text_input.trim().parse::<usize>()
                     && page_num >= 1
-                    && let Some(page) = self.layout.pages.get(page_num - 1)
+                    && let Some(page) = self.print_pages().pages.get(page_num - 1)
                     && let Some(first_line) = page.lines.first()
                 {
                     self.doc.selection = Selection::caret(DocPos::body(first_line.line.para_id, 0));
@@ -1246,33 +943,6 @@ impl AppController {
                     self.status_message = Some(format!("Jumped to Paragraph {num}"));
                 }
             }
-            WidgetAction::TabsPosDelta(delta) => {
-                self.tabs_pos_twips = (self.tabs_pos_twips + delta.0).clamp(360, 9360);
-            }
-            WidgetAction::TabsSetAlign(al) => self.tabs_align = al,
-            WidgetAction::TabsSetLeader(ld) => self.tabs_leader = ld,
-            WidgetAction::TabsAdd => {
-                let tab = TabStop {
-                    position: Twip(self.tabs_pos_twips),
-                    alignment: self.tabs_align,
-                    leader: self.tabs_leader,
-                };
-                self.edit_paragraphs("Add Tab Stop", |props| {
-                    props.tabs.retain(|t| t.position != tab.position);
-                    props.tabs.push(tab);
-                    props.tabs.sort_by_key(|t| t.position);
-                });
-            }
-            WidgetAction::TabsRemove(pos) => {
-                self.edit_paragraphs("Remove Tab Stop", |props| {
-                    props.tabs.retain(|t| t.position != pos);
-                });
-            }
-            WidgetAction::TabsClearAll => {
-                self.edit_paragraphs("Clear Tab Stops", |props| {
-                    props.tabs.clear();
-                });
-            }
             WidgetAction::BookmarkAdd => {
                 let name = self.dialog_text_input.trim().replace(' ', "_");
                 if !name.is_empty() {
@@ -1282,6 +952,8 @@ impl AppController {
                         "Add Bookmark",
                         vec![DocOp::UpsertBookmark {
                             bookmark: BookmarkSpan {
+                                editors: None,
+                                control: None,
                                 id: next_id,
                                 name: name.clone(),
                                 start_para: sel.anchor.paragraph,
@@ -1312,6 +984,9 @@ impl AppController {
                     vec![DocOp::RemoveBookmark { id }],
                 ));
             }
+            WidgetAction::InsertSymbol(sym) if self.equation().is_some() => {
+                self.insert_in_equation("Insert Symbol", &kata_model::MathExpr::text(sym));
+            }
             WidgetAction::InsertSymbol(sym) => {
                 let sel = self.doc.selection;
                 let (mut ops, para, off) = self.delete_selection_ops(sel);
@@ -1332,58 +1007,9 @@ impl AppController {
                 );
                 self.status_message = Some(format!("Inserted symbol {sym}"));
             }
-            WidgetAction::StyleSelect(id) => {
-                self.style_editor_target = id;
-            }
-            WidgetAction::StyleSetSize(sz) => {
-                self.modify_active_style(|st| st.rpr.size = Some(sz));
-            }
-            WidgetAction::StyleToggleBold => {
-                self.modify_active_style(|st| {
-                    st.rpr.bold = if st.rpr.bold == ToggleProp::ToggleOn {
-                        ToggleProp::ForceOff
-                    } else {
-                        ToggleProp::ToggleOn
-                    };
-                });
-            }
-            WidgetAction::StyleToggleItalic => {
-                self.modify_active_style(|st| {
-                    st.rpr.italic = if st.rpr.italic == ToggleProp::ToggleOn {
-                        ToggleProp::ForceOff
-                    } else {
-                        ToggleProp::ToggleOn
-                    };
-                });
-            }
-            WidgetAction::StyleSetFont(fam) => {
-                self.modify_active_style(|st| st.rpr.font = Some(FontRef::Direct(fam)));
-            }
-            WidgetAction::StyleSetAlign(al) => {
-                self.modify_active_style(|st| st.ppr.alignment = Some(al));
-            }
-            WidgetAction::StyleSetColor(col) => {
-                self.modify_active_style(|st| st.rpr.color = Some(ColorValue::Rgb(col)));
-            }
-            WidgetAction::WatermarkSetPresetText(txt) => {
-                self.dialog_text_input = txt;
-            }
-            WidgetAction::WatermarkSetDiagonal(diag) => {
-                self.watermark_diagonal = diag;
-            }
-            WidgetAction::WatermarkApplyCustom => {
-                let txt = self.dialog_text_input.trim().to_string();
-                let wm = (!txt.is_empty()).then_some(Watermark {
-                    text: txt,
-                    color: Color::rgb(0xC8, 0xC8, 0xD0),
-                    font_family: "Liberation Sans".to_string(),
-                    diagonal: self.watermark_diagonal,
-                });
-                self.dispatch_widget_action(WidgetAction::SetWatermark(wm), click_x, click_y);
-                self.modal_dialog = None;
-            }
             WidgetAction::CloseWindow => {
-                self.request_close_window();
+                self.backstage_open = false;
+                self.run_window_command(WindowCommand::Close);
             }
             WidgetAction::SaveChangesConfirmSave => {
                 self.modal_dialog = None;
@@ -1411,41 +1037,6 @@ impl AppController {
             // =========================================================================
             // GROUP 3: SPLIT TABLE DESIGN/LAYOUT, PICTURE FORMAT, HEADER/FOOTER, EQUATION
             // =========================================================================
-            WidgetAction::TableApplyStyle(style_preset) => {
-                if let Some((tid, _, _)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                {
-                    let (hdr_bg, band_bg) = match style_preset {
-                        "AccentBlue" => (
-                            Some(ColorValue::Rgb(Color::rgb(0xD4, 0xE6, 0xFC))),
-                            Some(ColorValue::Rgb(Color::rgb(0xF5, 0xF9, 0xFF))),
-                        ),
-                        "ClassicGreen" => (
-                            Some(ColorValue::Rgb(Color::rgb(0xD7, 0xF0, 0xDD))),
-                            Some(ColorValue::Rgb(Color::rgb(0xF3, 0xFA, 0xF5))),
-                        ),
-                        "SlateBanded" => (
-                            Some(ColorValue::Rgb(Color::rgb(0xD9, 0xE2, 0xEC))),
-                            Some(ColorValue::Rgb(Color::rgb(0xF4, 0xF6, 0xF8))),
-                        ),
-                        _ => (None, None),
-                    };
-                    self.edit_table("Table Style", tid, |tbl| {
-                        for (ri, row) in tbl.rows.iter_mut().enumerate() {
-                            for cell in &mut row.cells {
-                                if ri == 0 && tbl.first_row {
-                                    cell.shading.clone_from(&hdr_bg);
-                                } else if tbl.band_rows && ri % 2 == 1 {
-                                    cell.shading.clone_from(&band_bg);
-                                } else {
-                                    cell.shading = None;
-                                }
-                            }
-                        }
-                    });
-                    self.status_message = Some(format!("Applied {style_preset} table style"));
-                }
-            }
             WidgetAction::TableToggleHeaderRow => {
                 if let Some((tid, _, _)) =
                     self.find_containing_table(self.doc.selection.head.paragraph)
@@ -1460,91 +1051,15 @@ impl AppController {
                     self.edit_table("Banded Rows", tid, |tbl| tbl.band_rows = !tbl.band_rows);
                 }
             }
-            WidgetAction::TableSetCellVAlign(va) => {
-                if let Some((tid, ri, ci)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                {
-                    self.edit_table("Cell Alignment", tid, |tbl| {
-                        tbl.rows[ri].cells[ci].v_align = va;
-                    });
-                }
-            }
-            WidgetAction::TableSetCellPadding(pad) => {
-                if let Some((tid, _, _)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                {
-                    self.edit_table("Cell Margins", tid, |tbl| tbl.cell_margins = pad);
-                }
-            }
-            WidgetAction::TableSplitCell => {
-                if let Some((tid, ri, ci)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                {
-                    let span = self
-                        .doc
-                        .tables
-                        .get(&tid)
-                        .and_then(|t| t.rows.get(ri))
-                        .and_then(|r| r.cells.get(ci))
-                        .map_or(1, |c| c.grid_span);
-                    if span > 1 {
-                        let new_pid = self.doc.alloc_node_id();
-                        let mut table = self.doc.tables[&tid].clone();
-                        let row = &mut table.rows[ri];
-                        row.cells[ci].grid_span = span - 1;
-                        row.cells.insert(ci + 1, TableCell::simple(new_pid));
-                        self.commit_tx(Transaction::new(
-                            "Split Cell",
-                            vec![DocOp::ReplaceTable {
-                                table_id: tid,
-                                table,
-                                upsert_paragraphs: vec![Paragraph::new(
-                                    new_pid,
-                                    ParagraphProps::default(),
-                                )],
-                                remove_paragraphs: Vec::new(),
-                            }],
-                        ));
-                        self.status_message = Some("Split merged table cell".into());
-                    }
-                }
-            }
-            WidgetAction::TableAutoFit => {
-                if let Some((tid, _, _)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                {
-                    self.edit_table("AutoFit Table", tid, |tbl| {
-                        tbl.auto_fit = TableAutoFit::Window;
-                        let n = tbl.grid_cols.len().max(1);
-                        let even = Twip(9360 / (n as i32));
-                        tbl.grid_cols = vec![even; n];
-                    });
-                    self.status_message = Some("Distributed table columns evenly".into());
-                }
-            }
-            WidgetAction::TableInsertColLeft | WidgetAction::TableInsertColRight => {
-                let insert_right = matches!(action, WidgetAction::TableInsertColRight);
-                if let Some((tid, ri, ci)) =
-                    self.find_containing_table(self.doc.selection.head.paragraph)
-                {
-                    // Position in the grid; merged cells cover several columns.
-                    let cells = &self.doc.tables[&tid].rows[ri].cells;
-                    let covered = if insert_right { ci + 1 } else { ci };
-                    let at: usize = cells[..covered]
-                        .iter()
-                        .map(|c| usize::from(c.grid_span.max(1)))
-                        .sum();
-                    if self.doc.table_insert_col(tid, at).is_ok() {
-                        self.edited();
-                        self.status_message = Some("Inserted table column".into());
-                    }
-                }
-            }
+            WidgetAction::TableSetCellVAlign(va) => self.align_cells(va),
+            WidgetAction::TableInsertColLeft => self.insert_table_columns(false),
+            WidgetAction::TableInsertColRight => self.insert_table_columns(true),
             WidgetAction::TableInsertSumFormula => {
                 let head = self.doc.selection.head;
                 let item = InlineKind::Field {
                     code: "=SUM(ABOVE)".into(),
                     cached_result: "0".into(),
+                    flags: kata_model::FieldFlags::default(),
                 };
                 let adv = item.logical_len();
                 let next_sel =
@@ -1567,10 +1082,24 @@ impl AppController {
                 self.context_menu = None;
                 self.active_popover = None;
                 self.show_mini_toolbar = false;
-                self.begin_object_drag(frame.object, DragKind::Move, click_x, click_y);
+                self.press_object(frame.object, click_x, click_y);
             }
             WidgetAction::ObjectResize { object, handle, .. } => {
                 self.begin_object_drag(object, DragKind::Resize(handle), click_x, click_y);
+            }
+            WidgetAction::ObjectCrop { object, handle, .. } => {
+                self.begin_crop_drag(object, handle, click_x, click_y);
+            }
+            WidgetAction::ShapeHandle { id, handle } => {
+                let shape = self.doc.floats.get(&id).and_then(|f| f.shape());
+                if let Some(shape) = shape {
+                    self.handle_drag = Some(crate::shape_edit::HandleDrag {
+                        id,
+                        handle,
+                        before: shape.geometry.clone(),
+                    });
+                    self.drag_mode = DragMode::ShapeHandle;
+                }
             }
             WidgetAction::ObjectRotate(object) => {
                 self.begin_object_drag(object, DragKind::Rotate, click_x, click_y);
@@ -1604,29 +1133,6 @@ impl AppController {
             WidgetAction::HeaderFooterClose => {
                 self.close_margin_text();
                 self.active_tab = RibbonTab::Home;
-            }
-            WidgetAction::EquationInsertSnippet(latex) => {
-                let expr = MathExpr::parse_linear(latex);
-                let head = self.doc.selection.head;
-                let next_sel = Selection::caret(DocPos::body(head.paragraph, head.byte_offset + 1));
-                self.commit_tx(
-                    Transaction::new(
-                        "Insert OMML Equation",
-                        vec![DocOp::InsertInline {
-                            para: head.paragraph,
-                            offset: head.byte_offset,
-                            item: InlineKind::Math {
-                                expr,
-                                display: true,
-                            },
-                            props: RunProps::default(),
-                        }],
-                    )
-                    .with_selections(self.doc.selection, next_sel),
-                );
-                self.editing_equation = true;
-                self.active_tab = RibbonTab::Equation;
-                self.status_message = Some(format!("Inserted equation: {latex}"));
             }
             WidgetAction::FontDownloadOne(id) => {
                 if let Some(entry) = kata_layout::catalog_font_by_id(&id) {
@@ -1680,7 +1186,7 @@ impl AppController {
         self.select_active_find_match();
     }
 
-    fn select_active_find_match(&mut self) {
+    pub(crate) fn select_active_find_match(&mut self) {
         if let Some(m) = self.find_matches.get(self.find_active_idx) {
             self.doc.selection = Selection {
                 anchor: DocPos::body(m.paragraph, m.start),
@@ -1734,7 +1240,9 @@ impl AppController {
     }
 
     fn load_new_template_now(&mut self, kind: crate::templates::StarterTemplate) {
-        self.replace_document(build_template_document(kind));
+        let mut doc = build_template_document(kind);
+        self.settings.apply_to(&mut doc);
+        self.replace_document(doc);
         self.current_file = None;
         self.suggested_file = None;
         self.dirty_since_save = false;
@@ -1748,38 +1256,20 @@ impl AppController {
     pub(crate) fn execute_pending_confirm(&mut self, pending: PendingConfirmAction) {
         match pending {
             PendingConfirmAction::CloseWindow => self.should_exit = true,
+            PendingConfirmAction::CloseDocument => {
+                self.load_new_template_now(crate::templates::StarterTemplate::Blank);
+                self.say("Closed the document");
+            }
             PendingConfirmAction::NewTemplate(kind) => self.load_new_template_now(kind),
             PendingConfirmAction::Open(path) => {
                 self.open_file_path(&path);
             }
+            PendingConfirmAction::UseTemplate(path) => self.new_from_template(path),
         }
     }
 
-    fn capture_current_run_props(&self) -> RunProps {
-        let rpr = self.active_resolved_run_props();
-        RunProps {
-            font: Some(FontRef::Direct(rpr.font_family)),
-            size: Some(rpr.size),
-            bold: if rpr.bold {
-                ToggleProp::ToggleOn
-            } else {
-                ToggleProp::ForceOff
-            },
-            italic: if rpr.italic {
-                ToggleProp::ToggleOn
-            } else {
-                ToggleProp::ForceOff
-            },
-            underline: Some(rpr.underline),
-            strike: if rpr.strike {
-                ToggleProp::ToggleOn
-            } else {
-                ToggleProp::ForceOff
-            },
-            color: Some(ColorValue::Rgb(rpr.color)),
-            highlight: rpr.highlight,
-            ..RunProps::default()
-        }
+    pub(crate) fn capture_current_run_props(&self) -> RunProps {
+        crate::forms::plain_props(&self.active_resolved_run_props())
     }
 
     /// Changes capital letters and leaves formatting, pictures and fields alone.
@@ -1899,35 +1389,30 @@ impl AppController {
         });
     }
 
-    fn sort_body_paragraphs(&mut self, ascending: bool) {
-        // Sort consecutive top-level paragraphs in section 0 (preserving any tables in place)
-        let mut run_indices: Vec<usize> = Vec::new();
-        for (i, blk) in self.doc.sections[0].blocks.iter().enumerate() {
-            if matches!(blk, Block::Paragraph(_)) {
-                run_indices.push(i);
-            }
-        }
+    /// Sorts the selected paragraphs, or all of the section if only one is selected. Tables
+    /// stay where they are.
+    pub(crate) fn sort_paragraphs_by(
+        &mut self,
+        headers: usize,
+        compare: impl Fn(&str, &str) -> std::cmp::Ordering,
+    ) -> Result<(), String> {
+        let Some((section_idx, mut run_indices)) = self.sort_range() else {
+            return Err("Paragraphs in notes and headers cannot be sorted".into());
+        };
+        run_indices.drain(..headers.min(run_indices.len()));
         if run_indices.len() < 2 {
-            return;
+            return Err("There is nothing to sort".into());
         }
-        let mut pids: Vec<kata_primitives::NodeId> = run_indices
+        let blocks = &self.doc.sections[section_idx].blocks;
+        let mut pids: Vec<(kata_primitives::NodeId, String)> = run_indices
             .iter()
-            .filter_map(|&i| match self.doc.sections[0].blocks[i] {
-                Block::Paragraph(pid) => Some(pid),
+            .filter_map(|&i| match blocks[i] {
+                Block::Paragraph(id) => Some((id, self.text_of_paragraph(id))),
                 Block::Table(_) => None,
             })
             .collect();
-        pids.sort_by(|a, b| {
-            let ta = self
-                .doc
-                .paragraph(*a)
-                .map_or_else(String::new, |p| p.plain_text().to_lowercase());
-            let tb = self
-                .doc
-                .paragraph(*b)
-                .map_or_else(String::new, |p| p.plain_text().to_lowercase());
-            if ascending { ta.cmp(&tb) } else { tb.cmp(&ta) }
-        });
+        pids.sort_by(|a, b| compare(&a.1, &b.1));
+        let pids: Vec<_> = pids.into_iter().map(|p| p.0).collect();
         // Bookmarks are dropped with the paragraph they are in, so they are set aside meanwhile.
         let bookmarks: Vec<_> = self
             .doc
@@ -1940,7 +1425,7 @@ impl AppController {
             .iter()
             .map(|b| DocOp::RemoveBookmark { id: b.id })
             .collect();
-        let mut order = self.doc.sections[0].blocks.clone();
+        let mut order = self.doc.sections[section_idx].blocks.clone();
         for (at, wanted) in run_indices.into_iter().zip(pids) {
             let from = order.iter().position(|b| *b == Block::Paragraph(wanted));
             let (Some(from), Block::Paragraph(current)) = (from, order[at]) else {
@@ -1956,11 +1441,11 @@ impl AppController {
             // Swap the two, never leaving the section empty in between.
             let (a, b) = (a.clone(), b.clone());
             let delete = |block_idx| DocOp::DeleteParagraph {
-                section_idx: 0,
+                section_idx,
                 block_idx,
             };
             let insert = |block_idx, paragraph| DocOp::InsertParagraph {
-                section_idx: 0,
+                section_idx,
                 block_idx,
                 paragraph,
             };
@@ -1977,33 +1462,9 @@ impl AppController {
                 .into_iter()
                 .map(|bookmark| DocOp::UpsertBookmark { bookmark }),
         );
-        self.commit_tx(Transaction::new("Sort Paragraphs", ops));
-        self.status_message = Some(
-            if ascending {
-                "Sorted paragraphs A -> Z"
-            } else {
-                "Sorted paragraphs Z -> A"
-            }
-            .into(),
-        );
-    }
-
-    fn modify_active_style(&mut self, f: impl FnOnce(&mut kata_model::StyleDef)) {
-        if let Some(mut st) = self
-            .doc
-            .styles
-            .styles
-            .get(&self.style_editor_target)
-            .cloned()
-        {
-            f(&mut st);
-            self.doc
-                .styles
-                .styles
-                .insert(self.style_editor_target.clone(), st);
-            self.edited();
-            self.status_message = Some(format!("Updated style \"{}\"", self.style_editor_target));
-        }
+        self.commit_tx(Transaction::new("Sort Paragraphs", ops).untracked());
+        self.say("Sorted");
+        Ok(())
     }
 
     /// Spawns a non-blocking background thread to download & validate an open-source `CatalogFont`.

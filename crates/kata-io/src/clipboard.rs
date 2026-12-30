@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
-use kata_model::{DocOp, Document, InlineKind, Paragraph, Run, RunProps, Selection, Transaction};
+use kata_model::{Block, DocOp, DocPos, Document, InlineKind, Run, RunProps, Selection};
 use kata_primitives::NodeId;
 use serde::{Deserialize, Serialize};
 
-use crate::html::{export_html, import_html};
+use crate::html::{export_fragment, import_html};
 
 /// Microsoft Word's three core Paste modes (`TC-IO-003`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,8 +18,29 @@ pub enum PasteMode {
     KeepTextOnly,
 }
 
+impl PasteMode {
+    /// How text that was copied with `props` looks between text with those of `around`.
+    pub fn props(self, props: &RunProps, around: &RunProps) -> RunProps {
+        let mut out = match self {
+            Self::KeepSource => return props.clone(),
+            Self::KeepTextOnly => return around.clone(),
+            Self::MergeFormatting => around.clone(),
+        };
+        if props.bold != kata_model::ToggleProp::Inherit {
+            out.bold = props.bold;
+        }
+        if props.italic != kata_model::ToggleProp::Inherit {
+            out.italic = props.italic;
+        }
+        if props.underline.is_some() {
+            out.underline = props.underline;
+        }
+        out
+    }
+}
+
 /// Multi-format clipboard payload produced by Copy/Cut.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardBundle {
     pub internal_runs: Vec<Run>,
     pub html: String,
@@ -26,6 +48,9 @@ pub struct ClipboardBundle {
     /// Bytes of the pictures in `internal_runs`, so they can be pasted into another document.
     #[serde(default)]
     pub media: BTreeMap<String, Vec<u8>>,
+    /// What was copied as a document of its own, with paragraphs, tables, lists and notes.
+    #[serde(default)]
+    pub blocks: Option<Box<Document>>,
 }
 
 fn media_of(doc: &Document, runs: &[Run]) -> BTreeMap<String, Vec<u8>> {
@@ -51,34 +76,37 @@ impl ClipboardBundle {
             html: String::new(),
             plain_text: String::new(),
             media,
+            blocks: None,
         }
     }
 
     pub fn from_document_paragraph(doc: &Document, para: NodeId) -> Option<Self> {
-        let p = doc.paragraph(para)?;
-        let media = media_of(doc, &p.runs);
-        let mut mini = Document::new_empty();
-        mini.media.clone_from(&media);
-        let p0 = mini.first_paragraph_id();
-        let _ = mini.apply(Transaction::new(
-            "copy",
-            vec![
-                DocOp::SetParagraphProps {
-                    para: p0,
-                    props: p.props.clone(),
-                },
-                DocOp::ReplaceRuns {
-                    para: p0,
-                    runs: p.runs.clone(),
-                },
-            ],
-        ));
-        Some(Self {
-            internal_runs: p.runs.clone(),
-            html: export_html(&mini),
-            plain_text: p.plain_text(),
-            media,
-        })
+        let len = doc.paragraph(para)?.logical_len();
+        let excerpt = doc.excerpt(DocPos::body(para, 0), DocPos::body(para, len))?;
+        Some(Self::from_excerpt(excerpt))
+    }
+
+    /// What `excerpt` holds; it is what [`Document::excerpt`] makes.
+    pub fn from_excerpt(excerpt: Document) -> Self {
+        let mut runs = Vec::new();
+        let ids = excerpt.all_editable_paragraph_ids();
+        for (n, p) in ids
+            .iter()
+            .filter_map(|id| excerpt.paragraph(*id))
+            .enumerate()
+        {
+            if n > 0 {
+                runs.push(Run::soft_break(RunProps::default()));
+            }
+            runs.extend(p.runs.iter().cloned());
+        }
+        Self {
+            media: media_of(&excerpt, &runs),
+            internal_runs: runs,
+            html: export_fragment(&excerpt),
+            plain_text: plain_text(&excerpt),
+            blocks: Some(Box::new(excerpt)),
+        }
     }
 
     /// Extracts an exact single-paragraph or multi-paragraph selection into a multi-format clipboard bundle.
@@ -86,70 +114,18 @@ impl ClipboardBundle {
         if sel.is_collapsed() {
             return Self::from_document_paragraph(doc, sel.head.paragraph);
         }
-        let ids = doc.all_editable_paragraph_ids();
-        let ia = ids.iter().position(|&id| id == sel.anchor.paragraph)?;
-        let ih = ids.iter().position(|&id| id == sel.head.paragraph)?;
-        let (s_idx, s_off, e_idx, e_off) =
-            if ia < ih || (ia == ih && sel.anchor.byte_offset <= sel.head.byte_offset) {
-                (ia, sel.anchor.byte_offset, ih, sel.head.byte_offset)
-            } else {
-                (ih, sel.head.byte_offset, ia, sel.anchor.byte_offset)
-            };
+        doc.excerpt(sel.anchor, sel.head).map(Self::from_excerpt)
+    }
 
-        let mut runs = Vec::new();
-        let mut plain = String::new();
-        for (k, &pid) in ids[s_idx..=e_idx].iter().enumerate() {
-            let abs = s_idx + k;
-            let Some(p) = doc.paragraph(pid) else {
-                continue;
-            };
-            if k > 0 {
-                plain.push('\n');
-                runs.push(Run::soft_break(RunProps::default()));
-            }
-            let plen = p.logical_len();
-            let lo = if abs == s_idx { s_off.min(plen) } else { 0 };
-            let hi = if abs == e_idx { e_off.min(plen) } else { plen };
-            let sliced = slice_paragraph_runs(p, lo, hi);
-            for r in &sliced {
-                match &r.content {
-                    InlineKind::Text(s) => plain.push_str(s),
-                    InlineKind::Tab => plain.push('\t'),
-                    InlineKind::SoftBreak => plain.push('\n'),
-                    _ => {}
-                }
-            }
-            runs.extend(sliced);
-        }
-
-        let html = format!("<p>{}</p>", plain.replace('\n', "<br/>"));
-        Some(Self {
-            media: media_of(doc, &runs),
-            internal_runs: runs,
-            html,
-            plain_text: plain,
-        })
+    /// Pieces of text, each in a line of its own.
+    pub fn from_ranges(doc: &Document, ranges: &[(NodeId, usize, usize)]) -> Self {
+        Self::from_excerpt(doc.excerpt_of(ranges))
     }
 
     pub fn from_external_html(html: &str) -> Self {
-        let imported = import_html(html);
-        let mut runs = Vec::new();
-        let mut plain = String::new();
-        for (idx, pid) in imported.ordered_paragraph_ids().into_iter().enumerate() {
-            if let Some(p) = imported.paragraph(pid) {
-                if idx > 0 {
-                    plain.push('\n');
-                    runs.push(Run::soft_break(RunProps::default()));
-                }
-                plain.push_str(&p.plain_text());
-                runs.extend(p.runs.clone());
-            }
-        }
         Self {
-            internal_runs: runs,
             html: html.to_string(),
-            plain_text: plain,
-            media: BTreeMap::new(),
+            ..Self::from_excerpt(import_html(html))
         }
     }
 
@@ -157,9 +133,10 @@ impl ClipboardBundle {
         let normalized = text.replace("\r\n", "\n");
         Self {
             internal_runs: vec![Run::text(normalized.clone(), RunProps::default())],
-            html: format!("<p>{normalized}</p>"),
+            html: String::new(),
             plain_text: normalized,
             media: BTreeMap::new(),
+            blocks: None,
         }
     }
 
@@ -194,23 +171,7 @@ impl ClipboardBundle {
                 let mut cur_offset = offset;
                 let media_ids = self.media_ops(doc, &mut ops);
                 for run in &self.internal_runs {
-                    let effective_props = match mode {
-                        PasteMode::KeepSource => run.props.clone(),
-                        PasteMode::MergeFormatting => {
-                            let mut merged = dest_props.clone();
-                            if run.props.bold != kata_model::ToggleProp::Inherit {
-                                merged.bold = run.props.bold;
-                            }
-                            if run.props.italic != kata_model::ToggleProp::Inherit {
-                                merged.italic = run.props.italic;
-                            }
-                            if run.props.underline.is_some() {
-                                merged.underline = run.props.underline;
-                            }
-                            merged
-                        }
-                        PasteMode::KeepTextOnly => dest_props.clone(),
-                    };
+                    let effective_props = mode.props(&run.props, &dest_props);
                     match &run.content {
                         InlineKind::Text(s) if !s.is_empty() => {
                             ops.push(DocOp::InsertText {
@@ -226,12 +187,14 @@ impl ClipboardBundle {
                         InlineKind::Text(_)
                         | InlineKind::FootnoteRef(_)
                         | InlineKind::EndnoteRef(_) => {}
-                        InlineKind::InlineImage { media_id, .. }
-                            if !media_ids.contains_key(media_id) => {}
+                        InlineKind::InlineImage {
+                            media_id, format, ..
+                        } if !media_ids.contains_key(media_id) && format.graphic.is_none() => {}
                         _ => {
                             let mut item = run.content.clone();
                             if let InlineKind::InlineImage { media_id, .. } = &mut item {
-                                media_id.clone_from(&media_ids[media_id]);
+                                // Drawings may come without a picture of them.
+                                *media_id = media_ids.get(media_id).cloned().unwrap_or_default();
                             }
                             cur_offset += item.logical_len();
                             ops.push(DocOp::InsertInline {
@@ -311,62 +274,113 @@ pub fn read_system_clipboard_picture() -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// Writes plain text to the OS system clipboard (best-effort; headless CI skips OS daemon).
-pub fn write_system_clipboard(bundle: &ClipboardBundle) -> Result<(), String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    cb.set_text(bundle.plain_text.clone())
-        .map_err(|e| e.to_string())
-}
+/// On Linux what was copied is gone as soon as the last clipboard is closed, so one stays open.
+static OPEN: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
 
-/// Reads plain text from the OS system clipboard.
-pub fn read_system_clipboard() -> Result<ClipboardBundle, String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    let txt = cb.get_text().map_err(|e| e.to_string())?;
-    Ok(ClipboardBundle::from_plain_text(&txt))
-}
-
-fn slice_paragraph_runs(p: &Paragraph, lo: usize, hi: usize) -> Vec<Run> {
-    if lo >= hi {
-        return Vec::new();
+fn with_clipboard<T>(
+    work: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+) -> Result<T, String> {
+    let mut open = OPEN.lock().map_err(|e| e.to_string())?;
+    if open.is_none() {
+        *open = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
     }
-    let mut out = Vec::new();
-    let mut cur = 0_usize;
-    for run in &p.runs {
-        let rlen = run.logical_len();
-        let r_end = cur + rlen;
-        if r_end <= lo || cur >= hi {
-            cur = r_end;
-            continue;
+    let clipboard = open.as_mut().ok_or("no clipboard")?;
+    work(clipboard).map_err(|e| e.to_string())
+}
+
+/// To be called before the program ends, so that other programs can still paste.
+pub fn close_system_clipboard() {
+    // Dropping hands the contents to the clipboard manager.
+    if let Ok(mut open) = OPEN.lock() {
+        *open = None;
+    }
+}
+
+/// Puts text on the clipboard of the system, also with its formatting.
+pub fn write_system_clipboard(bundle: &ClipboardBundle) -> Result<(), String> {
+    with_clipboard(|open| {
+        if bundle.html.is_empty() {
+            open.set_text(bundle.plain_text.as_str())
+        } else {
+            open.set_html(bundle.html.as_str(), Some(bundle.plain_text.as_str()))
         }
-        match &run.content {
-            InlineKind::Text(s) => {
-                let s_lo = lo.saturating_sub(cur).min(s.len());
-                let s_hi = hi.saturating_sub(cur).min(s.len());
-                let s_lo = floor_char_boundary(s, s_lo);
-                let s_hi = ceil_char_boundary(s, s_hi);
-                if s_lo < s_hi {
-                    out.push(Run::text(s[s_lo..s_hi].to_string(), run.props.clone()));
+    })
+}
+
+/// Reads what another program copied: formatted text if there is any, or plain text.
+pub fn read_system_clipboard() -> Result<ClipboardBundle, String> {
+    let text = with_clipboard(arboard::Clipboard::get_text).unwrap_or_default();
+    let html = with_clipboard(|open| open.get().html()).unwrap_or_default();
+    if text.is_empty() && html.is_empty() {
+        return Err("nothing to paste".into());
+    }
+    if html.trim().is_empty() {
+        return Ok(ClipboardBundle::from_plain_text(&text));
+    }
+    let mut bundle = ClipboardBundle::from_external_html(&html);
+    // Pages that only show a picture have no text; what else there is may be better then.
+    if bundle.media.is_empty() {
+        if text.trim().is_empty() {
+            return Err("only a picture".into());
+        }
+        if bundle.plain_text.trim().is_empty() {
+            return Ok(ClipboardBundle::from_plain_text(&text));
+        }
+    }
+    if !text.is_empty() {
+        bundle.plain_text = text.replace("\r\n", "\n");
+    }
+    Ok(bundle)
+}
+
+/// The selected text without its formatting.
+pub fn selected_text(doc: &Document, sel: Selection) -> String {
+    if sel.is_collapsed() {
+        return String::new();
+    }
+    let excerpt = doc.excerpt(sel.anchor, sel.head);
+    excerpt.map(|e| plain_text(&e)).unwrap_or_default()
+}
+
+/// Lines, with the cells of a row between tabs.
+fn plain_text(doc: &Document) -> String {
+    fn text_of(doc: &Document, blocks: &[Block], between: &str) -> String {
+        let mut lines = Vec::new();
+        for block in blocks {
+            match block {
+                Block::Paragraph(id) => {
+                    let runs = doc.paragraph(*id).map_or(&[][..], |p| &p.runs);
+                    let mut line = String::new();
+                    for run in runs {
+                        match &run.content {
+                            InlineKind::Text(text) => line.push_str(text),
+                            InlineKind::Field { cached_result, .. } => line.push_str(cached_result),
+                            InlineKind::Tab => line.push('\t'),
+                            InlineKind::SoftBreak => line.push('\n'),
+                            InlineKind::Math { expr, .. } => line.push_str(&expr.to_linear()),
+                            _ => {}
+                        }
+                    }
+                    lines.push(line);
+                }
+                Block::Table(id) => {
+                    let rows = doc.tables.get(id).map_or(&[][..], |t| &t.rows);
+                    lines.extend(rows.iter().map(|row| {
+                        let cells = row.cells.iter();
+                        let cells = cells.map(|c| text_of(doc, &c.blocks, " "));
+                        cells.collect::<Vec<_>>().join("\t")
+                    }));
                 }
             }
-            _ => out.push(run.clone()),
         }
-        cur = r_end;
+        lines.join(between)
     }
-    out
-}
-
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
+    let mut blocks: Vec<Block> = doc.sections.iter().flat_map(|s| s.blocks.clone()).collect();
+    // The empty paragraph that follows every table is no text.
+    if let [.., Block::Table(_), Block::Paragraph(last)] = blocks.as_slice()
+        && doc.paragraph(*last).is_none_or(|p| p.runs.is_empty())
+    {
+        blocks.pop();
     }
-    idx
-}
-
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
+    text_of(doc, &blocks, "\n")
 }

@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use kata_model::{
-    AnchorRelH, AnchorRelV, Block, DocPos, Document, FloatContent, InlineKind, LineNumberRestart,
-    ListCounterEvaluator, MarkupDisplayMode, SectionBreakType, TabAlignment, UnderlineStyle,
-    WrapMode,
+    AnchorRelH, AnchorRelV, Block, ChangeBar, DocPos, Document, FieldCode, FloatingObject,
+    InlineKind, LineNumberRestart, ListCounterEvaluator, MarkupDisplayMode, NotePlace, NoteRestart,
+    NumFmt, Paragraph, SectionBreakType, TabAlignment, WrapMode, format_number,
 };
 use kata_primitives::{
     CaretAffinity, Color, HalfPt, NodeId, PointTwip, RectTwip, RevisionId, StoryId, Twip,
@@ -14,10 +14,15 @@ use thiserror::Error;
 
 use crate::display::{DrawCommand, PageDisplayList, PositionedGlyph};
 use crate::fonts::FontDatabase;
+pub use crate::objects::PlacedText;
+use crate::objects::{
+    ObjectOnPage, emit_object, emit_picture, emit_span_effects, place_object, shown_size,
+};
 use crate::paragraph::{
     ExclusionZone, FieldEvalContext, LaidOutParagraph, LineBox, LineImage, ParagraphLayouter,
 };
 use crate::table::{LaidOutTable, PlacedTableSlice, TableLayouter, emit_border_line};
+use crate::text_marks::{draw_box, draw_emphasis, draw_strike, draw_underline};
 
 #[derive(Debug, Error)]
 pub enum LayoutError {
@@ -79,6 +84,12 @@ pub struct LayoutPage {
     pub footer_lines: Vec<PlacedLine>,
     pub tables: Vec<PlacedTableSlice>,
     pub floats: Vec<PlacedFloat>,
+    /// Text in the objects, from the back to the front.
+    #[serde(default)]
+    pub texts: Vec<PlacedText>,
+    /// Text in turned cells of tables.
+    #[serde(default)]
+    pub turned: Vec<PlacedText>,
     pub display_list: PageDisplayList,
     pub checkpoint: PageStartCheckpoint,
 }
@@ -93,13 +104,36 @@ impl LayoutPage {
         self.lines.iter().chain(&self.table_lines)
     }
 
+    /// Equations: paragraph, place in it, the start of the baseline on the page, and the layout.
+    /// Those in turned text are not among them.
+    pub fn equations(
+        &self,
+    ) -> impl Iterator<Item = (NodeId, usize, PointTwip, &crate::math::LaidOutMathBox)> {
+        let in_objects = self.texts.iter().flat_map(|text| &text.lines);
+        let lines = self.editable_lines().chain(self.margin_lines());
+        lines.chain(in_objects).flat_map(|pl| {
+            pl.line.math_boxes.iter().map(move |mb| {
+                let origin = PointTwip {
+                    x: pl.x + mb.x,
+                    y: pl.y + pl.line.baseline,
+                };
+                (pl.line.para_id, mb.byte_start, origin, &mb.math)
+            })
+        })
+    }
+
     /// Header and footer.
     pub fn margin_lines(&self) -> impl Iterator<Item = &PlacedLine> {
         self.header_lines.iter().chain(&self.footer_lines)
     }
 
-    fn all_lines(&self) -> impl Iterator<Item = &PlacedLine> {
-        self.editable_lines().chain(self.margin_lines())
+    /// Every line, with the text of the object it is in.
+    fn all_lines(&self) -> impl Iterator<Item = (&PlacedLine, Option<&PlacedText>)> {
+        let in_objects = self.texts.iter().chain(&self.turned);
+        let in_objects =
+            in_objects.flat_map(|text| text.lines.iter().map(move |l| (l, Some(text))));
+        let others = self.editable_lines().chain(self.margin_lines());
+        others.map(|l| (l, None)).chain(in_objects)
     }
 }
 
@@ -108,8 +142,8 @@ impl PlacedLine {
     pub fn text_span(&self) -> (Twip, Twip) {
         let line = &self.line;
         (
-            self.y + line.space_above,
-            line.height - line.space_above - line.space_below,
+            self.y + line.gap_above + line.space_above,
+            line.height - line.gap_above - line.space_above - line.space_below,
         )
     }
 
@@ -195,41 +229,28 @@ impl LayoutSnapshot {
 
     /// As [`Self::caret_rect`]. A header shows on many pages; `page` picks one of them.
     pub fn caret_rect_on(&self, pos: DocPos, page: Option<usize>) -> Option<(usize, RectTwip)> {
-        let mut candidates: Vec<(usize, &PlacedLine)> = Vec::new();
         let shown = |p: &&LayoutPage| page.is_none_or(|index| p.page_index == index);
-        for page in self.pages.iter().filter(shown) {
-            for pl in page.all_lines() {
-                if pl.line.para_id == pos.paragraph
-                    && pos.byte_offset >= pl.line.byte_start
-                    && pos.byte_offset <= pl.line.byte_end
-                {
-                    candidates.push((page.page_index, pl));
-                }
-            }
-        }
-        if candidates.is_empty() {
-            for page in self.pages.iter().filter(shown) {
-                for pl in page.all_lines() {
-                    if pl.line.para_id == pos.paragraph {
-                        let (top, height) = pl.text_span();
-                        return Some((
-                            page.page_index,
-                            RectTwip::new(pl.x + pl.line.x_start, top, Twip(20), height),
-                        ));
-                    }
-                }
-            }
-            return None;
-        }
-
-        let (page_idx, chosen) = match pos.affinity {
-            CaretAffinity::Upstream => candidates[0],
-            CaretAffinity::Downstream => *candidates.last().unwrap(),
+        let of_paragraph = || {
+            let pages = self.pages.iter().filter(shown);
+            let lines = pages.flat_map(|p| p.all_lines().map(move |(l, t)| (p.page_index, l, t)));
+            lines.filter(|(_, l, _)| l.line.para_id == pos.paragraph)
         };
-
-        let x = line_x_for_offset(chosen, pos.byte_offset);
-        let (top, height) = chosen.text_span();
-        Some((page_idx, RectTwip::new(x, top, Twip(20), height)))
+        let caret = |(page, pl, text): (usize, &PlacedLine, Option<&PlacedText>), x: Twip| {
+            let (top, height) = pl.text_span();
+            let rect = RectTwip::new(x, top, Twip(20), height);
+            Some((page, text.map_or(rect, |t| t.to_page(rect))))
+        };
+        let mut candidates = of_paragraph()
+            .filter(|(_, l, _)| (l.line.byte_start..=l.line.byte_end).contains(&pos.byte_offset));
+        let chosen = match pos.affinity {
+            CaretAffinity::Upstream => candidates.next(),
+            CaretAffinity::Downstream => candidates.last(),
+        };
+        if let Some(chosen) = chosen {
+            return caret(chosen, line_x_for_offset(chosen.1, pos.byte_offset));
+        }
+        let first = of_paragraph().next()?;
+        caret(first, first.1.x + first.1.line.x_start)
     }
 
     /// Computes page-space highlight rectangles for byte range `[start, end)` within `para`
@@ -240,7 +261,7 @@ impl LayoutSnapshot {
         }
         let mut rects = Vec::new();
         for page in &self.pages {
-            for pl in page.all_lines() {
+            for (pl, text) in page.all_lines() {
                 if pl.line.para_id != para {
                     continue;
                 }
@@ -253,7 +274,9 @@ impl LayoutSnapshot {
                 let x1 = line_x_for_offset(pl, hi);
                 let w = (x1 - x0).max(Twip(40));
                 let (top, height) = pl.text_span();
-                rects.push((page.page_index, RectTwip::new(x0, top, w, height)));
+                let rect = RectTwip::new(x0, top, w, height);
+                let rect = text.map_or(rect, |t| t.to_page(rect));
+                rects.push((page.page_index, rect));
             }
         }
         rects
@@ -277,7 +300,7 @@ impl LayoutSnapshot {
         // Collect all editable paragraph IDs in visual document order (body + tables)
         let mut order: Vec<NodeId> = Vec::new();
         for page in &self.pages {
-            for pl in page.editable_lines() {
+            for (pl, _) in page.all_lines() {
                 if order.last().copied() != Some(pl.line.para_id)
                     && !order.contains(&pl.line.para_id)
                 {
@@ -309,12 +332,12 @@ impl LayoutSnapshot {
                 rects.extend(self.range_rects(pid, lo, hi));
             } else if abs_idx != end_idx {
                 for page in &self.pages {
-                    if let Some(pl) = page.editable_lines().find(|l| l.line.para_id == pid) {
+                    if let Some((pl, text)) = page.all_lines().find(|l| l.0.line.para_id == pid) {
                         let (top, height) = pl.text_span();
-                        rects.push((
-                            page.page_index,
-                            RectTwip::new(pl.x + pl.line.x_start, top, Twip(120), height),
-                        ));
+                        let x = pl.x + pl.line.x_start;
+                        let rect = RectTwip::new(x, top, Twip(120), height);
+                        let rect = text.map_or(rect, |t| t.to_page(rect));
+                        rects.push((page.page_index, rect));
                         break;
                     }
                 }
@@ -326,7 +349,57 @@ impl LayoutSnapshot {
     /// Maps a point on `page_index` (in page-space Twips) back to the nearest `DocPos` (`INV-15`, `TC-LAY-017`),
     /// searching both body paragraphs and table cells.
     pub fn hit_test(&self, page_index: usize, pt: PointTwip) -> Option<DocPos> {
-        nearest_position(self.pages.get(page_index)?.editable_lines(), pt)
+        let page = self.pages.get(page_index)?;
+        if let Some(cell) = page.turned.iter().find(|t| t.contains(pt)) {
+            return nearest_position(cell.lines.iter(), cell.from_page(pt));
+        }
+        nearest_position(page.editable_lines(), pt)
+    }
+
+    /// The text of the topmost object at this point.
+    pub fn text_at(&self, page_index: usize, pt: PointTwip) -> Option<&PlacedText> {
+        let page = self.pages.get(page_index)?;
+        page.texts.iter().rev().find(|t| t.contains(pt))
+    }
+
+    /// As [`Self::hit_test`], for the text of one object. The point may be outside of it.
+    pub fn hit_test_object(&self, page_index: usize, float: u32, pt: PointTwip) -> Option<DocPos> {
+        let page = self.pages.get(page_index)?;
+        let text = page.texts.iter().find(|t| t.float_id == float)?;
+        nearest_position(text.lines.iter(), text.from_page(pt))
+    }
+
+    /// One line up or down within the text of an object. `x` is where the cursor would like to be
+    /// and is counted like the lines of the object.
+    pub fn step_in_object(
+        &self,
+        pos: DocPos,
+        down: bool,
+        x: Option<Twip>,
+    ) -> Option<(DocPos, Twip)> {
+        let (_, text) = self.object_of(pos.paragraph)?;
+        let holds = |l: &PlacedLine| {
+            l.line.para_id == pos.paragraph
+                && (l.line.byte_start..=l.line.byte_end).contains(&pos.byte_offset)
+        };
+        let at = text.lines.iter().position(holds)?;
+        let x = x.unwrap_or_else(|| line_x_for_offset(&text.lines[at], pos.byte_offset));
+        let to = if down { at + 1 } else { at.checked_sub(1)? };
+        let line = text.lines.get(to)?;
+        let (top, height) = line.text_span();
+        let point = PointTwip {
+            x,
+            y: top + Twip(height.0 / 2),
+        };
+        Some((nearest_position(std::iter::once(line), point)?, x))
+    }
+
+    /// The object that holds this paragraph.
+    pub fn object_of(&self, para: NodeId) -> Option<(usize, &PlacedText)> {
+        self.pages.iter().find_map(|page| {
+            let holds = |t: &&PlacedText| t.lines.iter().any(|l| l.line.para_id == para);
+            Some((page.page_index, page.texts.iter().find(holds)?))
+        })
     }
 
     /// As [`Self::hit_test`], for the header and footer.
@@ -428,6 +501,9 @@ pub struct LayoutEngine {
     config: LayoutConfig,
     para_cache: BTreeMap<(NodeId, u64, Twip), Arc<LaidOutParagraph>>,
     last_snapshot: Option<LayoutSnapshot>,
+    /// Results of the fields in headers and footers that depend on the page, by their code.
+    margins: Vec<BTreeMap<String, String>>,
+    page_notes: BTreeMap<u32, String>,
 }
 
 impl LayoutEngine {
@@ -437,6 +513,8 @@ impl LayoutEngine {
             config,
             para_cache: BTreeMap::new(),
             last_snapshot: None,
+            margins: Vec::new(),
+            page_notes: BTreeMap::new(),
         }
     }
 
@@ -497,12 +575,10 @@ impl LayoutEngine {
         para_id: NodeId,
         available_width: Twip,
         list_marker: Option<(String, Twip, Twip)>,
-        exclusions: &[ExclusionZone],
-        start_y_rel: Twip,
     ) -> Arc<LaidOutParagraph> {
         let para = doc.paragraph(para_id).expect("INV-01: valid paragraph");
         let default_tab = doc.settings.default_tab_stop;
-        if list_marker.is_none() && exclusions.is_empty() {
+        if list_marker.is_none() {
             let hash = ParagraphLayouter::compute_hash(doc, para, available_width, default_tab);
             let key = (para_id, hash, available_width);
             if let Some(cached) = self.para_cache.get(&key) {
@@ -515,6 +591,10 @@ impl LayoutEngine {
                 available_width,
                 default_tab,
             ));
+            // Every edit leaves a paragraph behind that nobody asks for again.
+            if self.para_cache.len() > 2 * doc.paragraphs.len() + 2_000 {
+                self.para_cache.clear();
+            }
             self.para_cache.insert(key, Arc::clone(&laid));
             return laid;
         }
@@ -525,31 +605,29 @@ impl LayoutEngine {
             available_width,
             default_tab,
             list_marker,
-            exclusions,
-            start_y_rel,
+            &[],
+            Twip::ZERO,
             FieldEvalContext::default(),
         ))
     }
 
-    /// Endnotes come after the last text of the document. Returns the first paragraph of them.
+    /// Endnotes come after the last text of the document or of their section. Returns the first
+    /// paragraph of each group.
     fn append_endnotes(
         &self,
         doc: &Document,
         section_blocks: &mut [Vec<LaidOutBlock>],
-    ) -> Option<NodeId> {
-        if doc.endnotes.is_empty() {
-            return None;
+    ) -> Vec<NodeId> {
+        let mut first = Vec::new();
+        if doc.endnotes.is_empty() || section_blocks.is_empty() {
+            return first;
         }
-        let width = column_width(&doc.sections.last()?.props);
-        let list = section_blocks.last_mut()?;
-        let mut first = None;
-        let mut shown = Vec::new();
-        for (_, _, id) in doc.note_refs(true) {
-            if shown.contains(&id) {
-                continue;
-            }
-            shown.push(id);
-            let number = doc.note_label(id, true);
+        let last = section_blocks.len() - 1;
+        let by_section = doc.settings.endnotes.place == NotePlace::Closer;
+        let mut group = None;
+        for (id, number, section) in doc.note_labels(true) {
+            let at = if by_section { section.min(last) } else { last };
+            let width = column_width(&doc.sections[at].props);
             let mut label = Some(number.as_str());
             for block in doc.endnotes.get(&id).map_or(&[][..], |note| &note.blocks) {
                 let Block::Paragraph(para_id) = block else {
@@ -565,12 +643,13 @@ impl LayoutEngine {
                     width,
                     label.take(),
                 );
-                if first.is_none() {
-                    first = Some(*para_id);
+                if group != Some(at) {
+                    group = Some(at);
+                    first.push(*para_id);
                     laid.resolved_ppr.space_before = Twip(280);
                     laid.resolved_ppr.contextual_spacing = false;
                 }
-                list.push(LaidOutBlock::Paragraph(Arc::new(laid)));
+                section_blocks[at].push(LaidOutBlock::Paragraph(Arc::new(laid)));
             }
         }
         first
@@ -581,14 +660,51 @@ impl LayoutEngine {
         doc: &Document,
         prev_snapshot: Option<&LayoutSnapshot>,
     ) -> Result<LayoutSnapshot, LayoutError> {
-        let expected = prev_snapshot.map_or(0, |s| s.pages.len()) as u32;
-        let snapshot = self.paginate_once(doc, prev_snapshot, expected)?;
-        let total = snapshot.pages.len() as u32;
-        // Headers that say "of 12" need the number of pages, which is known only at the end.
-        if total != expected && shows_page_count(doc) {
-            return self.paginate_once(doc, None, total);
+        let shown = doc.as_shown();
+        let doc = shown.as_ref().unwrap_or(doc);
+        let by_page = !doc.footnotes.is_empty()
+            && (0..doc.sections.len())
+                .any(|s| doc.note_numbering(s, false).restart == NoteRestart::Page);
+        let codes = margin_codes(doc);
+        if !by_page && codes.is_empty() {
+            self.margins.clear();
+            let pages = prev_snapshot.map_or(0, |s| s.pages.len()) as u32;
+            return self.paginate_once(doc, prev_snapshot, pages);
         }
-        Ok(snapshot)
+        // What only the finished pages tell: how many there are, which headings are on them, and
+        // which notes. It is seldom different from the time before.
+        let mut numbered = by_page.then(|| {
+            let mut copy = doc.clone();
+            copy.page_notes = std::mem::take(&mut self.page_notes);
+            copy
+        });
+        let mut expected = prev_snapshot.map_or(0, |s| s.pages.len()) as u32;
+        let mut prev = prev_snapshot;
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            let shown = numbered.as_ref().unwrap_or(doc);
+            let snapshot = self.paginate_once(shown, prev, expected)?;
+            let total = snapshot.pages.len() as u32;
+            let margins = margin_texts(doc, &snapshot, &codes);
+            let notes = if by_page {
+                notes_by_page(doc, &snapshot)
+            } else {
+                BTreeMap::new()
+            };
+            let same_notes = numbered.as_ref().is_none_or(|d| d.page_notes == notes);
+            let done = total == expected && margins == self.margins && same_notes;
+            self.margins = margins;
+            self.page_notes.clone_from(&notes);
+            if done || rounds == 4 {
+                return Ok(snapshot);
+            }
+            if let Some(copy) = &mut numbered {
+                copy.page_notes = notes;
+            }
+            expected = total;
+            prev = None;
+        }
     }
 
     fn paginate_once(
@@ -620,6 +736,7 @@ impl LayoutEngine {
         // Pre-compute list markers in exact document order (`TC-STY-006`)
         let mut list_eval = ListCounterEvaluator::new();
         let mut section_blocks: Vec<Vec<LaidOutBlock>> = Vec::with_capacity(doc.sections.len());
+        let mut markers: BTreeMap<NodeId, (String, Twip, Twip)> = BTreeMap::new();
 
         for sec in &doc.sections {
             let cols = sec.props.columns.max(1);
@@ -636,6 +753,7 @@ impl LayoutEngine {
                 content_w
             };
 
+            let grid = sec.props.grid;
             let mut list = Vec::with_capacity(sec.blocks.len());
             for blk in &sec.blocks {
                 match blk {
@@ -644,34 +762,11 @@ impl LayoutEngine {
                             .resolve_paragraph_props(*pid)
                             .and_then(|rp| rp.list_ref)
                             .and_then(|lr| list_eval.next_marker(&doc.numbering, lr));
-                        // Collect any floating exclusions anchored to this paragraph (`TC-OBJ-002`)
-                        let mut ex_zones = Vec::new();
-                        for fl in doc.floats.values() {
-                            if fl.anchor_para == *pid
-                                && matches!(
-                                    fl.wrap_mode,
-                                    WrapMode::Square | WrapMode::Tight | WrapMode::TopAndBottom
-                                )
-                            {
-                                ex_zones.push(ExclusionZone {
-                                    rect: fl.transform().bounding_rect(RectTwip::new(
-                                        fl.x_offset,
-                                        fl.y_offset,
-                                        fl.width,
-                                        fl.height,
-                                    )),
-                                    top_and_bottom_only: fl.wrap_mode == WrapMode::TopAndBottom,
-                                });
-                            }
+                        if let Some(marker) = &marker {
+                            markers.insert(*pid, marker.clone());
                         }
-                        list.push(LaidOutBlock::Paragraph(self.get_or_layout_paragraph(
-                            doc,
-                            *pid,
-                            col_w,
-                            marker,
-                            &ex_zones,
-                            Twip::ZERO,
-                        )));
+                        let laid = self.get_or_layout_paragraph(doc, *pid, col_w, marker);
+                        list.push(LaidOutBlock::Paragraph(on_grid(doc, laid, grid)));
                     }
                     Block::Table(tid) => {
                         if let Some(tbl) = doc.tables.get(tid) {
@@ -690,7 +785,7 @@ impl LayoutEngine {
             }
             section_blocks.push(list);
         }
-        let first_endnote = self.append_endnotes(doc, &mut section_blocks);
+        let first_endnotes = self.append_endnotes(doc, &mut section_blocks);
 
         // Incremental prefix page reuse (when no cross-page footnotes/continuous columns invalidate checkpoints)
         let mut pages: Vec<LayoutPage> = Vec::new();
@@ -698,6 +793,8 @@ impl LayoutEngine {
         let mut start_blk = 0_usize;
         let mut start_line = 0_usize;
         let mut prev_style_id: Option<String> = None;
+        // Whether the paragraph before ended with a break.
+        let mut broken = false;
         let mut prev_space_after = Twip::ZERO;
 
         if !has_complex_features
@@ -771,6 +868,8 @@ impl LayoutEngine {
         let mut first_section_entered = !pages.is_empty();
         // The page being filled. The next section may go on in it.
         let mut open: Option<OpenPage> = None;
+        // The paragraph being placed, if objects make its lines shorter
+        let mut narrowed: Option<Arc<LaidOutParagraph>> = None;
 
         while sec_idx < doc.sections.len() {
             let sec_props = &doc.sections[sec_idx].props;
@@ -827,6 +926,7 @@ impl LayoutEngine {
                         None,
                         false,
                         &[],
+                        true,
                     );
                     pages.push(LayoutPage {
                         page_index: p_idx,
@@ -846,6 +946,8 @@ impl LayoutEngine {
                         footer_lines: Vec::new(),
                         tables: Vec::new(),
                         floats: Vec::new(),
+                        texts: Vec::new(),
+                        turned: Vec::new(),
                         display_list: dl,
                         checkpoint: PageStartCheckpoint {
                             section_idx: sec_idx,
@@ -907,6 +1009,7 @@ impl LayoutEngine {
                         doc,
                         sec_props,
                         &self.fonts,
+                        self.margins.get(page_index),
                         sec_page_offset,
                         page_number,
                         field_ctx,
@@ -915,6 +1018,7 @@ impl LayoutEngine {
                         doc,
                         sec_props,
                         &self.fonts,
+                        self.margins.get(page_index),
                         sec_page_offset,
                         page_number,
                         field_ctx,
@@ -947,6 +1051,7 @@ impl LayoutEngine {
                             is_blank_filler: false,
                         },
                         bottom: body_rect.y,
+                        field_ctx,
                         ..OpenPage::default()
                     });
                 }
@@ -955,6 +1060,7 @@ impl LayoutEngine {
                     break;
                 };
                 let page_index = page.page_index;
+                let field_ctx = page.field_ctx;
                 let body_rect = page.body_rect;
 
                 // Drain continuation footnotes carried over from the previous page (`TC-LAY-012`)
@@ -994,7 +1100,12 @@ impl LayoutEngine {
                 let mut used_cols = 0;
 
                 for col in 0..cols {
-                    let col_x = section_x + Twip(col_step.0 * col as i32);
+                    let nth = if sec_props.right_to_left {
+                        cols - 1 - col
+                    } else {
+                        col
+                    };
+                    let col_x = section_x + Twip(col_step.0 * nth as i32);
                     let mut cursor_y = region_top;
                     // Whether going on elsewhere gives more room than there is here.
                     let mut page_has_content = !full_height;
@@ -1088,6 +1199,8 @@ impl LayoutEngine {
                                         row_heights: slice_row_heights,
                                         repeated_header_rows: repeated_headers,
                                         is_continuation,
+                                        cells: Vec::new(),
+                                        bare: Vec::new(),
                                     },
                                     Arc::clone(laid_tbl),
                                 ));
@@ -1104,8 +1217,40 @@ impl LayoutEngine {
                                     break; // Continue remaining table rows on next page
                                 }
                             }
-                            LaidOutBlock::Paragraph(para) => {
-                                let ppr = &para.resolved_ppr;
+                            LaidOutBlock::Paragraph(usual) => {
+                                // A paragraph that goes on keeps the lines it began with.
+                                let begun = narrowed
+                                    .take()
+                                    .filter(|p| line_idx > 0 && p.para_id == usual.para_id);
+                                let mut para = begun.unwrap_or_else(|| Arc::clone(usual));
+                                let ppr = &usual.resolved_ppr;
+
+                                if let Some(cap) = ppr.drop_cap
+                                    && line_idx == 0
+                                    && matches!(
+                                        blocks.get(blk_idx + 1),
+                                        Some(LaidOutBlock::Paragraph(_))
+                                    )
+                                {
+                                    let high = usual
+                                        .lines
+                                        .iter()
+                                        .fold(Twip::ZERO, |sum, l| sum + l.height);
+                                    let above = if page_has_content {
+                                        prev_space_after.max(ppr.space_before)
+                                    } else if blk_idx == 0 || broken || ppr.page_break_before {
+                                        ppr.space_before
+                                    } else {
+                                        Twip::ZERO
+                                    };
+                                    let top = cursor_y + above;
+                                    if page_has_content && top + high > max_y {
+                                        break;
+                                    }
+                                    place_drop_cap(page, usual, cap, (col_x, top), high);
+                                    blk_idx += 1;
+                                    continue;
+                                }
 
                                 let begins = page_has_content || col > 0;
                                 if line_idx == 0 && ppr.page_break_before && begins {
@@ -1113,16 +1258,70 @@ impl LayoutEngine {
                                     break;
                                 }
 
+                                // At the top of a page only a paragraph after a break has it.
+                                let at_top =
+                                    !page_has_content || (col > 0 && cursor_y == region_top);
+                                let after_break = blk_idx == 0 || broken || ppr.page_break_before;
                                 let space_before = if line_idx > 0
-                                    || !page_has_content
-                                    || (col > 0 && cursor_y == region_top)
+                                    || (at_top && !after_break)
                                     || (ppr.contextual_spacing
                                         && prev_style_id.as_deref() == Some(ppr.style_id.as_str()))
                                 {
                                     Twip::ZERO
                                 } else {
-                                    prev_space_after.max(ppr.space_before)
+                                    let above = if at_top { Twip::ZERO } else { prev_space_after };
+                                    above.max(ppr.space_before)
                                 };
+
+                                let place = AnchorPlace {
+                                    page: (page.width, page.height),
+                                    margin: (section_x, body_rect.y),
+                                    left: col_x,
+                                    top: cursor_y + space_before,
+                                };
+                                let anchored = if line_idx == 0 {
+                                    anchored_objects(
+                                        doc,
+                                        &self.fonts,
+                                        para.para_id,
+                                        place,
+                                        field_ctx,
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
+                                if line_idx == 0 {
+                                    let own = anchored.iter().filter_map(|(_, _, zone)| *zone);
+                                    let own: Vec<ExclusionZone> = own.collect();
+                                    let around = page.zones.iter().chain(&own);
+                                    let near: Vec<ExclusionZone> = around
+                                        .filter(|z| {
+                                            z.rect.bottom() > place.top
+                                                && z.rect.x < col_x + usual.available_width
+                                                && z.rect.right() > col_x
+                                        })
+                                        .map(|z| ExclusionZone {
+                                            rect: z.rect.translate(-col_x, -place.top),
+                                            ..*z
+                                        })
+                                        .collect();
+                                    if !near.is_empty()
+                                        && let Some(p) = doc.paragraph(para.para_id)
+                                    {
+                                        para = Arc::new(ParagraphLayouter::layout_paragraph_full(
+                                            doc,
+                                            p,
+                                            &self.fonts,
+                                            usual.available_width,
+                                            doc.settings.default_tab_stop,
+                                            markers.get(&para.para_id).cloned(),
+                                            &near,
+                                            Twip::ZERO,
+                                            FieldEvalContext::default(),
+                                        ));
+                                        para = on_grid(doc, para, sec_props.grid);
+                                    }
+                                }
 
                                 let total_lines = para.lines.len();
                                 let rem_lines = total_lines.saturating_sub(line_idx);
@@ -1160,23 +1359,8 @@ impl LayoutEngine {
                                     break;
                                 }
 
-                                // Check TopAndBottom float vertical skip on this paragraph (`TC-OBJ-002`)
-                                let mut top_bottom_skip = Twip::ZERO;
-                                if line_idx == 0 {
-                                    for fl in doc.floats.values() {
-                                        if fl.anchor_para == para.para_id
-                                            && fl.wrap_mode == WrapMode::TopAndBottom
-                                            && fl.y_offset == Twip::ZERO
-                                        {
-                                            let (_, bounds_h) =
-                                                fl.transform().bounds(fl.width, fl.height);
-                                            top_bottom_skip = top_bottom_skip.max(bounds_h);
-                                        }
-                                    }
-                                }
-
                                 let mut fit_count = 0_usize;
-                                let mut acc_h = space_before + top_bottom_skip;
+                                let mut acc_h = space_before;
                                 for l in &para.lines[line_idx..] {
                                     // Check Footnote Oscillation Trap (`TC-LAY-011`) BEFORE placing line!
                                     let mut needed_fn_h = Twip::ZERO;
@@ -1233,86 +1417,21 @@ impl LayoutEngine {
                                     fit_count = 1;
                                 }
 
-                                // Place floating objects anchored to this paragraph onto THIS page (`TC-OBJ-003`)
-                                if line_idx == 0 {
-                                    let anchor_y = cursor_y + space_before;
-                                    for fl in doc.floats.values() {
-                                        if fl.anchor_para == para.para_id {
-                                            let fx = match fl.rel_h {
-                                                AnchorRelH::Page => fl.x_offset,
-                                                AnchorRelH::Margin => section_x + fl.x_offset,
-                                                AnchorRelH::Column => col_x + fl.x_offset,
-                                            };
-                                            let fy = match fl.rel_v {
-                                                AnchorRelV::Page => fl.y_offset,
-                                                AnchorRelV::Margin => body_rect.y + fl.y_offset,
-                                                AnchorRelV::Paragraph => anchor_y + fl.y_offset,
-                                            };
-                                            // Clamp cleanly within page bounds
-                                            let bounds = fl.transform().bounding_rect(
-                                                RectTwip::new(fx, fy, fl.width, fl.height),
-                                            );
-                                            let clamped_x = fx - bounds.x
-                                                + bounds.x.clamp_range(
-                                                    Twip::ZERO,
-                                                    (sec_props.page_width - bounds.width)
-                                                        .max_zero(),
-                                                );
-                                            let clamped_y = fy - bounds.y
-                                                + bounds.y.clamp_range(
-                                                    Twip::ZERO,
-                                                    (sec_props.page_height - bounds.height)
-                                                        .max_zero(),
-                                                );
-                                            let rect = RectTwip::new(
-                                                clamped_x, clamped_y, fl.width, fl.height,
-                                            );
-                                            let mut tb_lines = Vec::new();
-                                            if let FloatContent::TextBox {
-                                                blocks: tb_blks, ..
-                                            } = &fl.content
-                                            {
-                                                let pad = Twip(72);
-                                                let inner_w = (fl.width - pad - pad).max(Twip(60));
-                                                let mut ty = clamped_y + pad;
-                                                for tblk in tb_blks {
-                                                    if let Block::Paragraph(tpid) = tblk
-                                                        && let Some(tp) = doc.paragraph(*tpid)
-                                                    {
-                                                        let laid =
-                                                            ParagraphLayouter::layout_paragraph(
-                                                                doc,
-                                                                tp,
-                                                                &self.fonts,
-                                                                inner_w,
-                                                                doc.settings.default_tab_stop,
-                                                            );
-                                                        for tl in laid.lines {
-                                                            let h = tl.height;
-                                                            tb_lines.push(PlacedLine {
-                                                                x: clamped_x + pad,
-                                                                y: ty,
-                                                                line: tl,
-                                                            });
-                                                            ty += h;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            page.floats.push((
-                                                PlacedFloat {
-                                                    float_id: fl.id,
-                                                    page_index,
-                                                    rect,
-                                                    wrap_mode: fl.wrap_mode,
-                                                },
-                                                tb_lines,
-                                            ));
-                                        }
-                                    }
+                                // Objects are on the page their paragraph starts on (`TC-OBJ-003`)
+                                for (fl, rect, zone) in anchored {
+                                    let placed = PlacedFloat {
+                                        float_id: fl.id,
+                                        page_index,
+                                        rect,
+                                        wrap_mode: fl.wrap_mode,
+                                    };
+                                    page.zones.extend(zone);
+                                    let object =
+                                        place_object(doc, &self.fonts, fl, placed, field_ctx);
+                                    page.objects.push(object);
                                 }
 
-                                cursor_y += space_before + top_bottom_skip;
+                                cursor_y += space_before;
                                 let mut hit_explicit_page_break = false;
                                 for _ in 0..fit_count {
                                     let l = para.lines[line_idx].clone();
@@ -1363,7 +1482,12 @@ impl LayoutEngine {
                                     }
                                 }
 
+                                if line_idx < total_lines {
+                                    narrowed = Some(Arc::clone(&para));
+                                }
+                                broken = false;
                                 if line_idx >= total_lines {
+                                    broken = hit_explicit_page_break;
                                     prev_style_id = Some(ppr.style_id.clone());
                                     prev_space_after = ppr.space_after;
                                     blk_idx += 1;
@@ -1387,11 +1511,17 @@ impl LayoutEngine {
                     // Vertical rules between the columns in use (`TC-LAY-013`)
                     let half_gap = Twip(sec_props.column_spacing.0 / 2);
                     for col in 1..used_cols {
-                        let x = section_x + Twip(col_step.0 * col as i32) - half_gap;
+                        let nth = if sec_props.right_to_left {
+                            cols - col
+                        } else {
+                            col
+                        };
+                        let x = section_x + Twip(col_step.0 * nth as i32) - half_gap;
                         page.separators.push((x, region_top, region_bottom));
                     }
                 }
                 page.bottom = region_bottom;
+                page.ends_section = blk_idx >= blocks.len();
             }
 
             sec_idx += 1;
@@ -1401,7 +1531,7 @@ impl LayoutEngine {
         if let Some(page) = open.take() {
             pages.push(page.finish(doc, &self.fonts));
         }
-        if let Some(first) = first_endnote {
+        for first in first_endnotes {
             draw_endnote_rule(&mut pages, first);
         }
         if doc.sections.iter().any(|s| s.props.line_numbers.is_some()) {
@@ -1433,6 +1563,7 @@ impl LayoutEngine {
                 None,
                 false,
                 &[],
+                true,
             );
             pages.push(LayoutPage {
                 page_index: 0,
@@ -1452,6 +1583,8 @@ impl LayoutEngine {
                 footer_lines: Vec::new(),
                 tables: Vec::new(),
                 floats: Vec::new(),
+                texts: Vec::new(),
+                turned: Vec::new(),
                 display_list: dl,
                 checkpoint: PageStartCheckpoint {
                     section_idx: 0,
@@ -1488,7 +1621,10 @@ struct OpenPage {
     checkpoint: PageStartCheckpoint,
     lines: Vec<PlacedLine>,
     tables: Vec<(PlacedTableSlice, Arc<LaidOutTable>)>,
-    floats: Vec<(PlacedFloat, Vec<PlacedLine>)>,
+    objects: Vec<ObjectOnPage>,
+    /// Where objects keep text away.
+    zones: Vec<ExclusionZone>,
+    field_ctx: FieldEvalContext,
     bar_tabs: Vec<(Twip, Twip, Twip)>,
     footnote_lines: Vec<PlacedLine>,
     footnote_reserved: Twip,
@@ -1497,16 +1633,141 @@ struct OpenPage {
     separators: Vec<(Twip, Twip, Twip)>,
     /// Where the contents end so far.
     bottom: Twip,
+    /// The last page of its section.
+    ends_section: bool,
 }
 
 impl OpenPage {
+    fn table_lines(&self) -> (Vec<PlacedLine>, Vec<PlacedText>) {
+        let mut lines = Vec::new();
+        let mut turned = Vec::new();
+        for (slice, laid) in &self.tables {
+            let rows = &slice.row_indices;
+            TableLayouter::collect_rows_placed_lines(
+                laid,
+                rows,
+                slice.x,
+                slice.y,
+                &mut lines,
+                &mut turned,
+            );
+        }
+        let placed = lines.into_iter();
+        let placed = placed.map(|(x, y, line)| PlacedLine { x, y, line });
+        (placed.collect(), turned)
+    }
+
+    /// Adds the objects anchored in the header, the footer, tables and notes, and brings all
+    /// objects into the order they are drawn in.
+    fn place_other_objects(&mut self, doc: &Document, fonts: &FontDatabase) {
+        if doc.floats.is_empty() {
+            return;
+        }
+        let margins = self.header_lines.iter().chain(&self.footer_lines);
+        let margins = margins.map(|l| (true, l.clone()));
+        let inside = self
+            .table_lines()
+            .0
+            .into_iter()
+            .chain(self.footnote_lines.clone());
+        let lines: Vec<_> = margins.chain(inside.map(|l| (false, l))).collect();
+        for (in_margin, line) in lines.iter().filter(|(_, l)| l.line.line_index == 0) {
+            let place = AnchorPlace {
+                page: (self.width, self.height),
+                margin: (self.body_rect.x, self.body_rect.y),
+                left: line.x,
+                top: line.y,
+            };
+            let para = line.line.para_id;
+            for (fl, rect, _) in anchored_objects(doc, fonts, para, place, self.field_ctx) {
+                let placed = PlacedFloat {
+                    float_id: fl.id,
+                    page_index: self.page_index,
+                    rect,
+                    wrap_mode: fl.wrap_mode,
+                };
+                let mut object = place_object(doc, fonts, fl, placed, self.field_ctx);
+                object.in_margin = *in_margin;
+                self.objects.push(object);
+            }
+        }
+        let layer = |o: &ObjectOnPage| {
+            let z = doc.floats.get(&o.placed.float_id).map_or(0, |f| f.z);
+            let in_front = o.placed.wrap_mode != WrapMode::BehindText;
+            (in_front, z, o.placed.float_id)
+        };
+        self.objects.sort_by_key(layer);
+    }
+
+    /// Moves the text down on pages that are not aligned at the top.
+    fn align_vertically(&mut self, doc: &Document, fonts: &FontDatabase) {
+        use kata_model::PageVerticalAlign as A;
+        let align = doc.sections[self.section_idx].props.vertical_align;
+        let free = self.body_rect.bottom() - self.footnote_reserved - self.bottom;
+        if align == A::Top || free <= Twip::ZERO {
+            return;
+        }
+        // Tops of paragraphs and tables. The room between them grows when they fill the page.
+        let mut starts: Vec<Twip> = self
+            .lines
+            .iter()
+            .filter(|l| l.line.line_index == 0)
+            .map(|l| l.y)
+            .chain(self.tables.iter().map(|(slice, _)| slice.y))
+            .filter(|y| *y > self.body_rect.y)
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let count = starts.len() as i32;
+        let shift = |y: Twip| match align {
+            A::Top => Twip::ZERO,
+            A::Center => Twip(free.0 / 2),
+            A::Bottom => free,
+            A::Justified if self.ends_section || count == 0 => Twip::ZERO,
+            A::Justified => {
+                let before = starts.partition_point(|s| *s <= y) as i32;
+                Twip((i64::from(free.0) * i64::from(before) / i64::from(count)) as i32)
+            }
+        };
+        for line in &mut self.lines {
+            line.y += shift(line.y);
+        }
+        for (slice, _) in &mut self.tables {
+            slice.y += shift(slice.y);
+        }
+        for (_, y, _) in &mut self.bar_tabs {
+            *y += shift(*y);
+        }
+        for (_, top, bottom) in &mut self.separators {
+            (*top, *bottom) = (*top + shift(*top), *bottom + shift(*top));
+        }
+        for object in &mut self.objects {
+            let float = doc.floats.get(&object.placed.float_id);
+            let follows =
+                |f: &&kata_model::FloatingObject| f.rel_v == kata_model::AnchorRelV::Paragraph;
+            if let Some(float) = float.filter(follows) {
+                let mut placed = object.placed.clone();
+                placed.rect.y += shift(placed.rect.y);
+                *object = place_object(doc, fonts, float, placed, self.field_ctx);
+            }
+        }
+    }
+
     fn finish(mut self, doc: &Document, fonts: &FontDatabase) -> LayoutPage {
+        self.align_vertically(doc, fonts);
+        let start = &self.checkpoint;
+        let first = start.block_idx == 0 && start.line_idx == 0;
         let body_rect = self.body_rect;
         // Position footnote lines cleanly at the bottom of `body_rect`
         let footnote_rect = if self.footnote_lines.is_empty() {
             None
         } else {
-            let fn_top = (body_rect.bottom() - self.footnote_reserved).max(body_rect.y);
+            let lowest = (body_rect.bottom() - self.footnote_reserved).max(body_rect.y);
+            let numbering = doc.note_numbering(self.section_idx, false);
+            let fn_top = match numbering.place {
+                NotePlace::Usual => lowest,
+                NotePlace::Closer => lowest.min(self.bottom + Twip(120)),
+            };
             let mut fy = fn_top + Twip(140); // space for separator line
             for fl in &mut self.footnote_lines {
                 fl.y = fy;
@@ -1519,6 +1780,7 @@ impl OpenPage {
                 self.footnote_reserved,
             ))
         };
+        self.place_other_objects(doc, fonts);
         let mut display_list = build_page_display_list(
             doc,
             &doc.sections[self.section_idx].props,
@@ -1531,13 +1793,14 @@ impl OpenPage {
             &self.footer_lines,
             &self.lines,
             &self.tables,
-            &self.floats,
+            &self.objects,
             &self.footnote_lines,
             footnote_rect,
             self.is_fn_continuation,
             &self.bar_tabs,
+            first,
         );
-        for (x, y0, y1) in self.separators {
+        for (x, y0, y1) in std::mem::take(&mut self.separators) {
             display_list.commands.push(DrawCommand::StrokeLine {
                 x0: x,
                 y0,
@@ -1549,20 +1812,13 @@ impl OpenPage {
                 color: Color::rgb(0x88, 0x88, 0x88),
             });
         }
-        let mut table_lines = Vec::new();
-        for (slice, laid) in &self.tables {
-            let mut raw = Vec::new();
-            TableLayouter::collect_rows_placed_lines(
-                laid,
-                &slice.row_indices,
-                slice.x,
-                slice.y,
-                &mut raw,
-            );
-            let placed = raw
-                .into_iter()
-                .map(|(x, y, line)| PlacedLine { x, y, line });
-            table_lines.extend(placed);
+        let (table_lines, turned) = self.table_lines();
+        for (slice, laid) in &mut self.tables {
+            slice.cells = laid.placed_cells(&slice.row_indices, slice.x, slice.y);
+            let edges = laid.edges(&slice.row_indices, slice.x, slice.y, &doc.theme);
+            let hidden = |b: &kata_model::BorderSpec| b.style == kata_model::BorderStyle::None;
+            slice.bare = edges;
+            slice.bare.retain(|e| e.border.as_ref().is_none_or(hidden));
         }
         LayoutPage {
             page_index: self.page_index,
@@ -1581,11 +1837,72 @@ impl OpenPage {
             header_lines: self.header_lines,
             footer_lines: self.footer_lines,
             tables: self.tables.into_iter().map(|(s, _)| s).collect(),
-            floats: self.floats.into_iter().map(|(f, _)| f).collect(),
+            floats: self.objects.iter().map(|o| o.placed.clone()).collect(),
+            texts: self.objects.into_iter().filter_map(|o| o.text).collect(),
+            turned,
             display_list,
             checkpoint: self.checkpoint,
         }
     }
+}
+
+/// Brings the lines of a paragraph to the lines of the document grid.
+fn on_grid(
+    doc: &Document,
+    laid: Arc<LaidOutParagraph>,
+    grid: Option<kata_model::DocGrid>,
+) -> Arc<LaidOutParagraph> {
+    let Some(pitch) = grid.map(|g| g.line_pitch.0).filter(|p| *p > 0) else {
+        return laid;
+    };
+    let exact = matches!(
+        laid.resolved_ppr.line_spacing,
+        kata_model::LineSpacing::Exact(_)
+    );
+    let props = doc.paragraph(laid.para_id).map(|p| &p.props.extras);
+    let off = props.and_then(|e| e.get("w:snapToGrid"));
+    if exact || off.is_some_and(|v| v.contains("\"0\"") || v.contains("false")) {
+        return laid;
+    }
+    let mut laid = (*laid).clone();
+    for line in &mut laid.lines {
+        let high = line.height - line.gap_above;
+        let more = Twip((high.0 + pitch - 1).div_euclid(pitch) * pitch - high.0);
+        line.height += more;
+        line.baseline += Twip(more.0 / 2);
+    }
+    Arc::new(laid)
+}
+
+/// Puts a large first letter next to the paragraph after it.
+fn place_drop_cap(
+    page: &mut OpenPage,
+    cap: &LaidOutParagraph,
+    setting: kata_model::DropCap,
+    (left, top): (Twip, Twip),
+    high: Twip,
+) {
+    let wide = cap.lines.iter().map(|l| l.content_width).max();
+    let wide = wide.unwrap_or(Twip::ZERO) + setting.distance;
+    let x = if setting.in_margin {
+        (left - wide).max(Twip::ZERO)
+    } else {
+        page.zones.push(ExclusionZone {
+            rect: RectTwip::new(left - Twip(20), top, wide + Twip(20), high - Twip(10)),
+            top_and_bottom_only: false,
+        });
+        left
+    };
+    let mut y = top;
+    for line in &cap.lines {
+        page.lines.push(PlacedLine {
+            x,
+            y,
+            line: line.clone(),
+        });
+        y += line.height;
+    }
+    page.bottom = page.bottom.max(y);
 }
 
 fn column_width(section: &kata_model::SectionProps) -> Twip {
@@ -1696,6 +2013,134 @@ fn draw_endnote_rule(pages: &mut [LayoutPage], first: NodeId) {
     }
 }
 
+fn draw_watermark(
+    mark: &kata_model::Watermark,
+    fonts: &FontDatabase,
+    (width, height): (Twip, Twip),
+    commands: &mut Vec<DrawCommand>,
+) {
+    let centered = |w: Twip, h: Twip| {
+        RectTwip::new(Twip((width.0 - w.0) / 2), Twip((height.0 - h.0) / 2), w, h)
+    };
+    if let Some(media_id) = &mark.media_id {
+        let (w, h) = mark.frame.unwrap_or((Twip(7200), Twip(7200)));
+        let mut tint = crate::PictureTint::default();
+        if mark.washout {
+            (tint.brightness, tint.contrast) = (700, -700);
+        }
+        commands.push(DrawCommand::DrawImage {
+            media_id: media_id.clone(),
+            dest: centered(w, h),
+            crop: kata_model::ImageCrop::default(),
+            transform: kata_model::ObjectTransform::default(),
+            tint,
+        });
+        return;
+    }
+    if mark.text.is_empty() {
+        return;
+    }
+    let font_id = fonts.resolve_font(&mark.font_family, true, false);
+    let size = HalfPt(96);
+    let mut x_offset = Twip::ZERO;
+    let mut glyphs = Vec::new();
+    for (i, ch) in mark.text.char_indices() {
+        let (glyph_id, advance) = fonts.measure_char(font_id, size, ch);
+        glyphs.push(PositionedGlyph {
+            glyph_id,
+            x_offset,
+            y_offset: Twip::ZERO,
+            advance,
+            byte_start: i,
+            byte_end: i + ch.len_utf8(),
+        });
+        x_offset += advance;
+    }
+    let turned = mark.diagonal;
+    if turned {
+        commands.push(DrawCommand::PushTransform {
+            frame: RectTwip::new(Twip::ZERO, Twip::ZERO, width, height),
+            transform: kata_model::ObjectTransform::default().with_degrees(-45.0),
+        });
+    }
+    let mut color = mark.color;
+    if mark.see_through {
+        color.a = 128;
+    }
+    let mut baseline_y = Twip(height.0 / 2);
+    let mut run_color = color;
+    if let Some((w, h)) = mark.frame {
+        // The letters fill the frame, whatever their own proportions are.
+        let frame = centered(w, h);
+        let (ascent, _, high) = fonts.line_metrics_twips(font_id, size);
+        let emu = |t: Twip| f64::from(t.0) * 635.0;
+        let across = f64::from(w.0) / f64::from(x_offset.0.max(1));
+        let down = f64::from(h.0) / f64::from(high.0.max(1));
+        baseline_y = frame.y + Twip((f64::from(ascent.0) * down) as i32);
+        let (left, base) = (emu(frame.x), emu(baseline_y));
+        let mut path = Vec::new();
+        for glyph in &glyphs {
+            let x = emu(glyph.x_offset);
+            let steps = fonts.glyph_outline(font_id, glyph.glyph_id, emu(size.to_twip()));
+            path.extend(steps.iter().map(|s| {
+                crate::objects::to_op(s.map(|a, b| (left + (a + x) * across, base + b * down)))
+            }));
+        }
+        if !path.is_empty() {
+            commands.push(DrawCommand::DrawPath {
+                path,
+                paint: crate::Paint::Solid(color),
+                stroke: None,
+            });
+            run_color.a = 0;
+        }
+    }
+    commands.push(DrawCommand::DrawGlyphRun {
+        font_id,
+        font_size: size,
+        origin_x: Twip((width.0 - x_offset.0) / 2),
+        baseline_y,
+        color: run_color,
+        text: mark.text.clone(),
+        glyphs,
+    });
+    if turned {
+        commands.push(DrawCommand::PopTransform);
+    }
+}
+
+fn draw_page_borders(
+    doc: &Document,
+    section: &kata_model::SectionProps,
+    (width, height): (Twip, Twip),
+    commands: &mut Vec<DrawCommand>,
+) {
+    let sides = &section.page_borders;
+    // How far the line is from the edge of the paper.
+    let inset = |border: &Option<kata_model::BorderSpec>, margin: Twip| {
+        let space = border.as_ref().map_or(24, |b| i32::from(b.space_pt)) * 20;
+        if section.border_from_text {
+            (margin - Twip(space)).max_zero()
+        } else {
+            Twip(space)
+        }
+    };
+    let left = inset(&sides.left, section.margin_left + section.gutter);
+    let right = width - inset(&sides.right, section.margin_right);
+    let top = inset(&sides.top, section.margin_top);
+    let bottom = height - inset(&sides.bottom, section.margin_bottom);
+    for (side, from, to) in [
+        (&sides.top, (left, top), (right, top)),
+        (&sides.bottom, (left, bottom), (right, bottom)),
+        (&sides.left, (left, top), (left, bottom)),
+        (&sides.right, (right, top), (right, bottom)),
+    ] {
+        if let Some(b) = side {
+            emit_border_line(from.0, from.1, to.0, to.1, b, &doc.theme, commands);
+        }
+    }
+}
+
 /// Puts numbers next to the lines of the sections that ask for them.
 fn draw_line_numbers(doc: &Document, fonts: &FontDatabase, pages: &mut [LayoutPage]) {
     let mut number = 0_u32;
@@ -1724,6 +2169,10 @@ fn draw_line_numbers(doc: &Document, fonts: &FontDatabase, pages: &mut [LayoutPa
             let Some(setting) = doc.sections[owner].props.line_numbers else {
                 continue;
             };
+            let ppr = doc.resolve_paragraph_props(placed.line.para_id);
+            if ppr.is_some_and(|p| p.no_line_numbers) {
+                continue;
+            }
             let restarts = match setting.restart {
                 LineNumberRestart::Page => first_on_page,
                 LineNumberRestart::Section => owner != section,
@@ -1769,23 +2218,137 @@ fn draw_line_numbers(doc: &Document, fonts: &FontDatabase, pages: &mut [LayoutPa
     }
 }
 
-fn shows_page_count(doc: &Document) -> bool {
-    doc.headers
-        .values()
-        .chain(doc.footers.values())
+/// Codes of the fields in headers and footers whose result depends on the page.
+fn margin_codes(doc: &Document) -> BTreeSet<String> {
+    let stories = doc.headers.values().chain(doc.footers.values());
+    let paragraphs = stories
         .flat_map(|story| &story.blocks)
         .filter_map(|block| match block {
             Block::Paragraph(id) => doc.paragraph(*id),
             Block::Table(_) => None,
-        })
-        .flat_map(|p| &p.runs)
-        .any(|run| matches!(&run.content, InlineKind::Field { code, .. } if code.trim_start().to_ascii_uppercase().starts_with("NUMPAGES")))
+        });
+    let runs = paragraphs.flat_map(|p| &p.runs);
+    runs.filter_map(|run| match &run.content {
+        InlineKind::Field { code, .. } => {
+            let name = FieldCode::parse(code).name;
+            let depends = ["NUMPAGES", "STYLEREF", "SECTION", "SECTIONPAGES"];
+            depends.contains(&name.as_str()).then(|| code.clone())
+        }
+        _ => None,
+    })
+    .collect()
+}
+
+/// Works out the fields in headers and footers for each page.
+fn margin_texts(
+    doc: &Document,
+    snapshot: &LayoutSnapshot,
+    codes: &BTreeSet<String>,
+) -> Vec<BTreeMap<String, String>> {
+    let codes: Vec<(&String, FieldCode)> = codes.iter().map(|c| (c, FieldCode::parse(c))).collect();
+    let labels = if codes.iter().any(|(_, c)| c.name == "STYLEREF") {
+        doc.list_labels()
+    } else {
+        BTreeMap::new()
+    };
+    let mut before: BTreeMap<&String, String> = BTreeMap::new();
+    let mut out = Vec::new();
+    for page in &snapshot.pages {
+        let mut texts = BTreeMap::new();
+        for (code, field) in &codes {
+            let text = match field.name.as_str() {
+                "SECTION" => field.number(page.section_idx as u32 + 1, NumFmt::Decimal),
+                "SECTIONPAGES" => {
+                    let same = |p: &&LayoutPage| p.section_idx == page.section_idx;
+                    let count = snapshot.pages.iter().filter(same).count();
+                    field.number(count as u32, NumFmt::Decimal)
+                }
+                "STYLEREF" => {
+                    let wanted = field.target().unwrap_or("");
+                    let mut found = Vec::new();
+                    for line in page.body_lines().filter(|l| l.line.line_index == 0) {
+                        let p = doc.paragraph(line.line.para_id);
+                        found.extend(p.filter(|p| doc.has_style(p, wanted)));
+                    }
+                    let show = |p: &Paragraph| {
+                        let label = labels.get(&p.id);
+                        if field.has("w") {
+                            label.map_or_else(|| "0".into(), |l| l.full.clone())
+                        } else if field.has("n") || field.has("r") {
+                            label.map_or_else(|| "0".into(), |l| l.own.clone())
+                        } else {
+                            p.visible_text().trim().to_string()
+                        }
+                    };
+                    let here = if field.has("l") {
+                        found.last()
+                    } else {
+                        found.first()
+                    };
+                    let text = here.map(|p| show(p));
+                    let text = text.or_else(|| before.get(code).cloned());
+                    if let Some(last) = found.last() {
+                        before.insert(code, show(last));
+                    }
+                    field.with_case(text.unwrap_or_default())
+                }
+                _ => continue,
+            };
+            texts.insert((*code).clone(), text);
+        }
+        out.push(texts);
+    }
+    out
+}
+
+fn with_page_texts<'a>(
+    p: &'a Paragraph,
+    texts: Option<&BTreeMap<String, String>>,
+) -> std::borrow::Cow<'a, Paragraph> {
+    let known = |run: &kata_model::Run| match &run.content {
+        InlineKind::Field { code, .. } => texts?.get(code),
+        _ => None,
+    };
+    if !p.runs.iter().any(|r| known(r).is_some()) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    let mut p = p.clone();
+    for run in &mut p.runs {
+        let new = known(run).cloned();
+        if let (Some(new), InlineKind::Field { cached_result, .. }) = (new, &mut run.content) {
+            *cached_result = new;
+        }
+    }
+    std::borrow::Cow::Owned(p)
+}
+
+/// Labels of footnotes that start again on each page.
+fn notes_by_page(doc: &Document, snapshot: &LayoutSnapshot) -> BTreeMap<u32, String> {
+    let mut out = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for page in &snapshot.pages {
+        let numbering = doc.note_numbering(page.section_idx, false);
+        if numbering.restart != NoteRestart::Page {
+            continue;
+        }
+        let mut number = numbering.start;
+        for id in page.body_lines().flat_map(|l| &l.line.footnote_refs) {
+            let own = doc.footnotes.get(id).is_some_and(|n| n.mark.is_some());
+            if own || !seen.insert(*id) {
+                continue;
+            }
+            out.insert(*id, format_number(number, numbering.format));
+            number += 1;
+        }
+    }
+    out
 }
 
 fn layout_page_header(
     doc: &Document,
     sec: &kata_model::SectionProps,
     fonts: &FontDatabase,
+    texts: Option<&BTreeMap<String, String>>,
     sec_page_offset: usize,
     page_number: u32,
     field_ctx: FieldEvalContext,
@@ -1813,7 +2376,7 @@ fn layout_page_header(
         {
             let laid = ParagraphLayouter::layout_paragraph_full(
                 doc,
-                p,
+                &with_page_texts(p, texts),
                 fonts,
                 width,
                 doc.settings.default_tab_stop,
@@ -1842,6 +2405,7 @@ fn layout_page_footer(
     doc: &Document,
     sec: &kata_model::SectionProps,
     fonts: &FontDatabase,
+    texts: Option<&BTreeMap<String, String>>,
     sec_page_offset: usize,
     page_number: u32,
     field_ctx: FieldEvalContext,
@@ -1870,7 +2434,7 @@ fn layout_page_footer(
         {
             let laid = ParagraphLayouter::layout_paragraph_full(
                 doc,
-                p,
+                &with_page_texts(p, texts),
                 fonts,
                 width,
                 doc.settings.default_tab_stop,
@@ -2018,11 +2582,12 @@ fn build_page_display_list(
     footer_lines: &[PlacedLine],
     lines: &[PlacedLine],
     tables: &[(PlacedTableSlice, Arc<LaidOutTable>)],
-    floats: &[(PlacedFloat, Vec<PlacedLine>)],
+    objects: &[ObjectOnPage],
     footnote_lines: &[PlacedLine],
     footnote_rect: Option<RectTwip>,
     is_fn_continuation: bool,
     bar_tabs: &[(Twip, Twip, Twip)],
+    first_of_section: bool,
 ) -> PageDisplayList {
     let mut commands = Vec::with_capacity(lines.len() * 2 + 8);
 
@@ -2033,103 +2598,37 @@ fn build_page_display_list(
     });
 
     // 2. Watermark behind body content
-    if let Some(wm) = &sec_props.watermark
-        && !wm.text.is_empty()
-    {
-        let fid = fonts.resolve_font(&wm.font_family, true, false);
-        let sz = HalfPt(96); // 48pt watermark
-        let mut gx = Twip::ZERO;
-        let mut glyphs = Vec::new();
-        for (i, ch) in wm.text.char_indices() {
-            let (gid, adv) = fonts.measure_char(fid, sz, ch);
-            glyphs.push(PositionedGlyph {
-                glyph_id: gid,
-                x_offset: gx,
-                y_offset: Twip::ZERO,
-                advance: adv,
-                byte_start: i,
-                byte_end: i + ch.len_utf8(),
-            });
-            gx += adv;
-        }
-        if wm.diagonal {
-            commands.push(DrawCommand::PushTransform {
-                frame: RectTwip::new(Twip::ZERO, Twip::ZERO, width, height),
-                transform: kata_model::ObjectTransform::default().with_degrees(-45.0),
-            });
-        }
-        commands.push(DrawCommand::DrawGlyphRun {
-            font_id: fid,
-            font_size: sz,
-            origin_x: Twip((width.0 - gx.0) / 2),
-            baseline_y: Twip(height.0 / 2),
-            color: wm.color,
-            text: wm.text.clone(),
-            glyphs,
-        });
-        if wm.diagonal {
-            commands.push(DrawCommand::PopTransform);
-        }
+    if let Some(mark) = &sec_props.watermark {
+        draw_watermark(mark, fonts, (width, height), &mut commands);
     }
 
     // 3. Page Borders
-    let pb_inset = Twip(480);
-    if let Some(b) = &sec_props.page_borders.top {
-        emit_border_line(
-            pb_inset,
-            pb_inset,
-            width - pb_inset,
-            pb_inset,
-            b,
-            &doc.theme,
-            &mut commands,
-        );
-    }
-    if let Some(b) = &sec_props.page_borders.bottom {
-        emit_border_line(
-            pb_inset,
-            height - pb_inset,
-            width - pb_inset,
-            height - pb_inset,
-            b,
-            &doc.theme,
-            &mut commands,
-        );
-    }
-    if let Some(b) = &sec_props.page_borders.left {
-        emit_border_line(
-            pb_inset,
-            pb_inset,
-            pb_inset,
-            height - pb_inset,
-            b,
-            &doc.theme,
-            &mut commands,
-        );
-    }
-    if let Some(b) = &sec_props.page_borders.right {
-        emit_border_line(
-            width - pb_inset,
-            pb_inset,
-            width - pb_inset,
-            height - pb_inset,
-            b,
-            &doc.theme,
-            &mut commands,
-        );
+    let shown = match sec_props.border_pages {
+        kata_model::BorderPages::All => true,
+        kata_model::BorderPages::First => first_of_section,
+        kata_model::BorderPages::NotFirst => !first_of_section,
+    };
+    if shown {
+        draw_page_borders(doc, sec_props, (width, height), &mut commands);
     }
 
-    // 4. BehindText floating objects
-    for (pf, tb_lines) in floats {
-        if pf.wrap_mode == WrapMode::BehindText {
-            emit_float_commands(doc, pf, tb_lines, &mut commands);
+    // 4. Headers & Footers, with their objects behind and in front of the text
+    let show = |in_margin: bool, behind: bool, commands: &mut Vec<DrawCommand>| {
+        for object in objects {
+            let is_behind = object.placed.wrap_mode == WrapMode::BehindText;
+            if object.in_margin == in_margin && is_behind == behind {
+                emit_object(doc, fonts, object, commands);
+            }
         }
-    }
-
-    // 5. Headers & Footers
+    };
+    show(true, true, &mut commands);
     for pl in header_lines.iter().chain(footer_lines.iter()) {
-        emit_placed_line_commands(doc, body_rect, pl, &mut commands);
+        emit_placed_line_commands(doc, fonts, body_rect, pl, &mut commands);
     }
+    show(true, false, &mut commands);
+
+    // 5. BehindText floating objects
+    show(false, true, &mut commands);
 
     // 6. Bar Tabs
     for (bx, by, bh) in bar_tabs {
@@ -2147,13 +2646,14 @@ fn build_page_display_list(
 
     // 7. Body Lines (plus inline images, list markers, underlines, strikes, revision change bars)
     for pl in lines {
-        emit_placed_line_commands(doc, body_rect, pl, &mut commands);
+        emit_placed_line_commands(doc, fonts, body_rect, pl, &mut commands);
     }
 
     // 8. Placed Tables
     for (slice, laid_tbl) in tables {
         TableLayouter::emit_rows_display_commands(
             doc,
+            fonts,
             body_rect,
             laid_tbl,
             &slice.row_indices,
@@ -2181,16 +2681,12 @@ fn build_page_display_list(
             color: Color::BLACK,
         });
         for fl in footnote_lines {
-            emit_placed_line_commands(doc, body_rect, fl, &mut commands);
+            emit_placed_line_commands(doc, fonts, body_rect, fl, &mut commands);
         }
     }
 
     // 10. Non-BehindText floating objects (Square, Tight, TopAndBottom, InFrontOfText)
-    for (pf, tb_lines) in floats {
-        if pf.wrap_mode != WrapMode::BehindText {
-            emit_float_commands(doc, pf, tb_lines, &mut commands);
-        }
-    }
+    show(false, false, &mut commands);
 
     PageDisplayList {
         page_index,
@@ -2200,108 +2696,107 @@ fn build_page_display_list(
     }
 }
 
-fn emit_float_commands(
-    doc: &Document,
-    pf: &PlacedFloat,
-    tb_lines: &[PlacedLine],
-    commands: &mut Vec<DrawCommand>,
-) {
-    let Some(fl) = doc.floats.get(&pf.float_id) else {
-        return;
-    };
-    match &fl.content {
-        FloatContent::Image {
-            media_id,
-            crop,
-            transform,
-            ..
-        } => {
-            commands.push(DrawCommand::DrawImage {
-                media_id: media_id.clone(),
-                dest: pf.rect,
-                crop: *crop,
-                transform: *transform,
-            });
-        }
-        FloatContent::TextBox { fill, border, .. } => {
-            let transform = fl.transform();
-            if !transform.is_identity() {
-                commands.push(DrawCommand::PushTransform {
-                    frame: pf.rect,
-                    transform,
-                });
+/// What offsets of objects start from.
+#[derive(Copy, Clone)]
+struct AnchorPlace {
+    /// Size of the page.
+    page: (Twip, Twip),
+    /// Corner of the area between the margins.
+    margin: (Twip, Twip),
+    /// Left edge of the column or cell and top of the paragraph.
+    left: Twip,
+    top: Twip,
+}
+
+type Anchored<'a> = (&'a FloatingObject, RectTwip, Option<ExclusionZone>);
+
+/// The objects of a paragraph with their frames and the room text leaves around them.
+fn anchored_objects<'a>(
+    doc: &'a Document,
+    fonts: &FontDatabase,
+    para: NodeId,
+    place: AnchorPlace,
+    ctx: FieldEvalContext,
+) -> Vec<Anchored<'a>> {
+    /// Word keeps text this far away at the sides.
+    const DISTANCE: Twip = Twip(180);
+    let floats = doc.floats.values();
+    let floats: Vec<(&FloatingObject, RectTwip)> = floats
+        .filter(|fl| fl.anchor_para == para && !fl.hidden)
+        .map(|fl| {
+            let x = match fl.rel_h {
+                AnchorRelH::Page => Twip::ZERO,
+                AnchorRelH::Margin => place.margin.0,
+                AnchorRelH::Column => place.left,
+            };
+            let y = match fl.rel_v {
+                AnchorRelV::Page => Twip::ZERO,
+                AnchorRelV::Margin => place.margin.1,
+                AnchorRelV::Paragraph => place.top,
+            };
+            let (w, h) = shown_size(doc, fonts, fl, ctx);
+            (fl, RectTwip::new(x + fl.x_offset, y + fl.y_offset, w, h))
+        })
+        .collect();
+    let bounds = |(fl, rect): &(&FloatingObject, RectTwip)| fl.transform().bounding_rect(*rect);
+    floats
+        .iter()
+        .map(|item| {
+            let (fl, rect) = *item;
+            // A group moves as one.
+            let mut all = bounds(item);
+            let members = floats
+                .iter()
+                .filter(|(m, _)| fl.group.is_some() && m.group == fl.group);
+            for member in members {
+                all = all.union(bounds(member));
             }
-            if let Some(f) = fill {
-                commands.push(DrawCommand::FillRect {
-                    rect: pf.rect,
-                    color: f.resolve(&doc.theme, Color::WHITE),
-                });
-            }
-            if let Some(b) = border {
-                emit_border_line(
-                    pf.rect.x,
-                    pf.rect.y,
-                    pf.rect.right(),
-                    pf.rect.y,
-                    b,
-                    &doc.theme,
-                    commands,
-                );
-                emit_border_line(
-                    pf.rect.x,
-                    pf.rect.bottom(),
-                    pf.rect.right(),
-                    pf.rect.bottom(),
-                    b,
-                    &doc.theme,
-                    commands,
-                );
-                emit_border_line(
-                    pf.rect.x,
-                    pf.rect.y,
-                    pf.rect.x,
-                    pf.rect.bottom(),
-                    b,
-                    &doc.theme,
-                    commands,
-                );
-                emit_border_line(
-                    pf.rect.right(),
-                    pf.rect.y,
-                    pf.rect.right(),
-                    pf.rect.bottom(),
-                    b,
-                    &doc.theme,
-                    commands,
-                );
-            }
-            commands.push(DrawCommand::PushClip(pf.rect));
-            for pl in tb_lines {
-                emit_placed_line_commands(doc, pf.rect, pl, commands);
-            }
-            commands.push(DrawCommand::PopClip);
-            if !transform.is_identity() {
-                commands.push(DrawCommand::PopTransform);
-            }
-        }
-    }
+            // Nothing disappears beyond the edges of the page.
+            let inside = |at: Twip, size: Twip, room: Twip| {
+                at.clamp_range(Twip::ZERO, (room - size).max_zero()) - at
+            };
+            let dx = inside(all.x, all.width, place.page.0);
+            let dy = inside(all.y, all.height, place.page.1);
+            let zone = all.translate(dx, dy);
+            let zone = match fl.wrap_mode {
+                WrapMode::Square | WrapMode::Tight => Some(ExclusionZone {
+                    rect: RectTwip::new(
+                        zone.x - DISTANCE,
+                        zone.y,
+                        zone.width + DISTANCE + DISTANCE,
+                        zone.height,
+                    ),
+                    top_and_bottom_only: false,
+                }),
+                WrapMode::TopAndBottom => Some(ExclusionZone {
+                    rect: zone,
+                    top_and_bottom_only: true,
+                }),
+                WrapMode::BehindText | WrapMode::InFrontOfText => None,
+            };
+            (fl, rect.translate(dx, dy), zone)
+        })
+        .collect()
 }
 
 pub(crate) fn emit_placed_line_commands(
     doc: &Document,
+    fonts: &FontDatabase,
     body_rect: RectTwip,
     pl: &PlacedLine,
     commands: &mut Vec<DrawCommand>,
 ) {
     // Paragraph background shading & borders (Home Borders / Borders & Shading dialog)
     if let Some(rp) = doc.resolve_paragraph_props(pl.line.para_id) {
+        let top = pl.y + pl.line.gap_above;
+        let height = pl.line.height - pl.line.gap_above;
         let bx0 = pl.x + rp.indent_left;
         let bx1 = (pl.x + pl.line.right_edge).max(bx0 + Twip(120));
         if let Some(bg) = rp.shading
             && bg.a > 0
         {
             commands.push(DrawCommand::FillRect {
-                rect: RectTwip::new(bx0, pl.y, bx1 - bx0, pl.line.height),
+                rect: RectTwip::new(bx0, top, bx1 - bx0, height),
                 color: bg,
             });
         }
@@ -2322,39 +2817,35 @@ pub(crate) fn emit_placed_line_commands(
                     });
                 };
             if pl.line.line_index == 0
-                && let Some(top) = &b.top
+                && let Some(above) = &b.top
             {
-                draw_edge(commands, top, bx0, pl.y, bx1, pl.y);
+                draw_edge(commands, above, bx0, top, bx1, top);
             }
             if pl.line.is_last_line
                 && let Some(bot) = &b.bottom
             {
-                draw_edge(
-                    commands,
-                    bot,
-                    bx0,
-                    pl.y + pl.line.height,
-                    bx1,
-                    pl.y + pl.line.height,
-                );
+                draw_edge(commands, bot, bx0, top + height, bx1, top + height);
             }
             if let Some(left) = &b.left {
-                draw_edge(commands, left, bx0, pl.y, bx0, pl.y + pl.line.height);
+                draw_edge(commands, left, bx0, top, bx0, top + height);
             }
             if let Some(right) = &b.right {
-                draw_edge(commands, right, bx1, pl.y, bx1, pl.y + pl.line.height);
+                draw_edge(commands, right, bx1, top, bx1, top + height);
             }
         }
     }
 
-    // Left margin revision change bar in AllMarkup / SimpleMarkup (`TC-REV-002`)
-    if pl.line.has_revision
-        && matches!(
-            doc.markup_mode,
-            MarkupDisplayMode::AllMarkup | MarkupDisplayMode::SimpleMarkup
-        )
-    {
-        let bar_x = (body_rect.x - Twip(240)).max(Twip(120));
+    // The bar next to changed lines (`TC-REV-002`)
+    let with_bar = matches!(
+        doc.markup_mode,
+        MarkupDisplayMode::AllMarkup | MarkupDisplayMode::SimpleMarkup
+    );
+    if pl.line.has_revision && with_bar && doc.change_view.bar != ChangeBar::Nowhere {
+        let bar_x = if doc.change_view.bar == ChangeBar::Right {
+            body_rect.x + body_rect.width + Twip(240)
+        } else {
+            (body_rect.x - Twip(240)).max(Twip(120))
+        };
         commands.push(DrawCommand::StrokeLine {
             x0: bar_x,
             y0: pl.y,
@@ -2396,12 +2887,23 @@ pub(crate) fn emit_placed_line_commands(
 
     // Emit inline images (`TC-OBJ-001`)
     for img in &pl.line.images {
-        commands.push(DrawCommand::DrawImage {
-            media_id: img.media_id.clone(),
-            dest: pl.image_frame(img),
-            crop: img.crop,
-            transform: img.transform,
-        });
+        let graphic = img.format.graphic.as_ref();
+        if doc.hide_ink && graphic.is_some_and(|g| g.ink().is_some()) {
+            continue;
+        }
+        let frame = pl.image_frame(img);
+        emit_picture(
+            (&doc.theme, fonts),
+            &img.media_id,
+            frame,
+            img.crop,
+            img.transform,
+            &img.format,
+            commands,
+        );
+        let change = doc.paragraph(pl.line.para_id);
+        let change = change.and_then(|p| p.change_at(img.byte_start));
+        crate::objects::mark_change(doc, change, frame, commands);
     }
 
     // Emit baseline-aligned OMML math boxes (`TC-OBJ-005`)
@@ -2409,8 +2911,15 @@ pub(crate) fn emit_placed_line_commands(
         crate::math::translate_commands(&mb.math.commands, pl.x + mb.x, baseline_y, commands);
     }
 
-    for sp in &pl.line.spans {
+    for (n, sp) in pl.line.spans.iter().enumerate() {
         let origin_x = pl.x + sp.x;
+        draw_box(
+            &pl.line.spans,
+            n,
+            origin_x,
+            (text_top, text_height),
+            commands,
+        );
         if let Some(hl) = sp.props.highlight {
             commands.push(DrawCommand::FillRect {
                 rect: RectTwip::new(origin_x, text_top, sp.width, text_height),
@@ -2418,73 +2927,35 @@ pub(crate) fn emit_placed_line_commands(
             });
         }
 
+        let as_art = emit_span_effects(
+            &doc.theme,
+            sp,
+            (origin_x, baseline_y),
+            sp.props.size.to_twip(),
+            commands,
+        );
+        let mut color = sp.props.color;
+        if as_art {
+            // Still there for reading aloud and copying from a PDF.
+            color.a = 0;
+        }
         if !sp.glyphs.is_empty() {
             commands.push(DrawCommand::DrawGlyphRun {
                 font_id: sp.font_id,
                 font_size: crate::paragraph::script_size(&sp.props),
                 origin_x,
                 baseline_y,
-                color: sp.props.color,
+                color,
                 text: sp.text.clone(),
                 glyphs: sp.glyphs.clone(),
             });
         }
 
-        if sp.props.underline != UnderlineStyle::None {
-            let uy = baseline_y + Twip(25);
-            let stroke_w = match sp.props.underline {
-                UnderlineStyle::Thick => Twip(25),
-                _ => Twip(12),
-            };
-            commands.push(DrawCommand::StrokeLine {
-                x0: origin_x,
-                y0: uy,
-                x1: origin_x + sp.width,
-                y1: uy,
-                width: stroke_w,
-                dashed: sp.props.underline == UnderlineStyle::Dashed,
-                dotted: sp.props.underline == UnderlineStyle::Dotted,
-                color: sp.props.underline_color,
-            });
-            if sp.props.underline == UnderlineStyle::Double {
-                commands.push(DrawCommand::StrokeLine {
-                    x0: origin_x,
-                    y0: uy + Twip(24),
-                    x1: origin_x + sp.width,
-                    y1: uy + Twip(24),
-                    width: Twip(12),
-                    dashed: false,
-                    dotted: false,
-                    color: sp.props.underline_color,
-                });
-            }
-        }
-
-        if sp.props.strike || sp.props.double_strike {
-            let sy = baseline_y - Twip(sp.props.size.to_twip().0 * 28 / 100);
-            commands.push(DrawCommand::StrokeLine {
-                x0: origin_x,
-                y0: sy,
-                x1: origin_x + sp.width,
-                y1: sy,
-                width: Twip(12),
-                dashed: false,
-                dotted: false,
-                color: sp.props.color,
-            });
-            if sp.props.double_strike {
-                commands.push(DrawCommand::StrokeLine {
-                    x0: origin_x,
-                    y0: sy + Twip(24),
-                    x1: origin_x + sp.width,
-                    y1: sy + Twip(24),
-                    width: Twip(12),
-                    dashed: false,
-                    dotted: false,
-                    color: sp.props.color,
-                });
-            }
-        }
+        // Raised text takes its lines along.
+        let lines_y = baseline_y - sp.props.raise;
+        draw_underline(sp, origin_x, lines_y, commands);
+        draw_strike(sp, origin_x, lines_y, commands);
+        draw_emphasis(sp, origin_x, lines_y, commands);
     }
 
     if pl.line.clip_vertically {
@@ -2639,8 +3110,7 @@ mod tests {
                         id: p1,
                         props: ppr,
                         runs: make_runs("Item B", "1,234.5"),
-                        hyperlinks: Vec::new(),
-                        passthrough: None,
+                        ..kata_model::Paragraph::new(p1, ParagraphProps::default())
                     },
                 },
             ],

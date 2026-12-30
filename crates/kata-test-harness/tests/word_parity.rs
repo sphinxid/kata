@@ -17,7 +17,17 @@ fn the_comparison_with_word_is_true() {
         .map(|c| c.title.trim())
         .collect();
     // Buttons have no list of their own; their labels are in the code that draws them.
-    let buttons = read("crates/kata-ui/src/widgets.rs") + &read("crates/kata-ui/src/overlays.rs");
+    let places = [
+        "widgets",
+        "overlays",
+        "forms/text",
+        "forms/page",
+        "forms/styles",
+        "forms/lists",
+        "forms/edit",
+    ];
+    let code = places.map(|p| read(&format!("crates/kata-ui/src/{p}.rs")));
+    let buttons = code.concat();
     let exists = |name: &str| commands.contains(&name) || buttons.contains(&format!("\"{name}\""));
 
     let mut area = String::new();

@@ -10,6 +10,10 @@ pub enum ContentsLine {
     /// Line of a table of figures.
     Caption,
     Index,
+    /// Line or heading of a table of authorities.
+    Authority,
+    /// Entry of a bibliography.
+    Source,
     /// The title above a table of contents.
     Title,
 }
@@ -23,6 +27,25 @@ impl ContentsLine {
 
 impl Document {
     pub fn contents_line(&self, p: &Paragraph) -> Option<ContentsLine> {
+        let by_code = || {
+            let code = p
+                .props
+                .list_code
+                .as_deref()?
+                .trim_start()
+                .to_ascii_uppercase();
+            Some(match code.split_whitespace().next()? {
+                "INDEX" => ContentsLine::Index,
+                "TOA" => ContentsLine::Authority,
+                "BIBLIOGRAPHY" => ContentsLine::Source,
+                "TOC" if code.contains("\\C") => ContentsLine::Caption,
+                _ => ContentsLine::Heading(1),
+            })
+        };
+        self.contents_style(p).or_else(by_code)
+    }
+
+    fn contents_style(&self, p: &Paragraph) -> Option<ContentsLine> {
         let id = p.props.style_id.as_deref()?;
         // The id depends on the language of Word, the name does not.
         let name = self.styles.styles.get(id).map_or(id, |s| s.name.as_str());
@@ -33,6 +56,9 @@ impl Document {
         };
         match name.as_str() {
             "tocheading" => Some(ContentsLine::Title),
+            "indexheading" => Some(ContentsLine::Index),
+            "tableofauthorities" | "toaheading" => Some(ContentsLine::Authority),
+            "bibliography" => Some(ContentsLine::Source),
             "tableoffigures" => Some(ContentsLine::Caption),
             _ => level("toc")
                 .map(ContentsLine::Heading)

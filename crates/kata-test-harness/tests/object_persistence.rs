@@ -1,4 +1,5 @@
 //! Regression suite: pictures and text boxes must survive a `.docx` save + reopen.
+use kata_model::shape::Shape;
 use kata_model::{
     AnchorRelH, AnchorRelV, Block, DocOp, Document, FloatContent, FloatingObject, ImageCrop,
     InlineKind, ObjectTransform, Paragraph, ParagraphProps, Run, RunProps, Transaction, WrapMode,
@@ -45,6 +46,7 @@ fn float(anchor: kata_primitives::NodeId, content: FloatContent) -> FloatingObje
         rel_h: AnchorRelH::Margin,
         rel_v: AnchorRelV::Paragraph,
         content,
+        ..FloatingObject::default()
     }
 }
 
@@ -66,6 +68,7 @@ fn inline_image_survives_docx_round_trip() {
         crop: CROP,
         alt: "Tom & \"Jerry\" <photo>".into(),
         transform: TURN,
+        format: Box::default(),
     };
     doc.apply(Transaction::new(
         "image",
@@ -109,6 +112,7 @@ fn floating_image_survives_docx_round_trip() {
             crop: CROP,
             alt: "Floating".into(),
             transform: TURN,
+            format: Box::default(),
         },
     );
     doc.apply(Transaction::new(
@@ -116,6 +120,7 @@ fn floating_image_survives_docx_round_trip() {
         vec![DocOp::UpsertFloat {
             float: fl.clone(),
             owned_paragraphs: vec![],
+            owned_tables: Vec::new(),
         }],
     ))
     .unwrap();
@@ -138,12 +143,10 @@ fn text_box_survives_docx_round_trip() {
     let inner = doc.alloc_node_id();
     let fl = float(
         doc.first_paragraph_id(),
-        FloatContent::TextBox {
-            blocks: vec![Block::Paragraph(inner)],
-            rotation_deg: 90,
-            fill: None,
-            border: None,
-        },
+        FloatContent::Shape(Box::new(Shape {
+            transform: ObjectTransform::default().with_degrees(90.0),
+            ..Shape::text_box(vec![Block::Paragraph(inner)])
+        })),
     );
     doc.apply(Transaction::new(
         "text box",
@@ -154,22 +157,23 @@ fn text_box_survives_docx_round_trip() {
                 "Boxed text",
                 ParagraphProps::default(),
             )],
+            owned_tables: Vec::new(),
         }],
     ))
     .unwrap();
 
     let back = reopen(&doc);
     assert_eq!(back.floats.len(), 1, "text box was dropped on save");
-    let FloatContent::TextBox {
-        blocks,
-        rotation_deg,
-        ..
-    } = &back.floats.values().next().unwrap().content
-    else {
-        panic!("text box came back as something else");
-    };
-    assert_eq!(*rotation_deg, 90);
-    let Block::Paragraph(pid) = blocks[0] else {
+    let shape = back
+        .floats
+        .values()
+        .next()
+        .unwrap()
+        .shape()
+        .expect("a text box");
+    assert_eq!(shape.transform.degrees(), 90.0);
+    assert!(shape.text_box);
+    let Block::Paragraph(pid) = shape.blocks[0] else {
         panic!("text box lost its paragraph");
     };
     assert_eq!(back.paragraph(pid).unwrap().plain_text(), "Boxed text");

@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use kata_primitives::{Color, EighthPt};
+use kata_primitives::Color;
 use serde::{Deserialize, Serialize};
 
-use crate::style::{
-    BorderSpec, BorderStyle, ColorValue, RunProps, Theme, ThemeColorSlot, ToggleProp,
-};
+use crate::style::{BorderSpec, BorderStyle, ColorValue, ParagraphProps, RunProps, Theme};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TableAutoFit {
@@ -93,6 +91,8 @@ pub struct TableCondStyle {
     pub shading: Option<ColorValue>,
     pub borders: CellBorders,
     pub rpr: RunProps,
+    #[serde(default)]
+    pub ppr: ParagraphProps,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,72 +128,42 @@ impl Default for TableStyleFlags {
     }
 }
 
+/// The column that decides how a cell looks which covers several: the last one of the table if it
+/// is among them.
+pub fn style_column(covered: Range<usize>, count: usize) -> usize {
+    if covered.end >= count && covered.start > 0 {
+        count - 1
+    } else {
+        covered.start
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedCellStyle {
     pub shading: Option<Color>,
     pub borders: CellBorders,
     pub rpr_override: RunProps,
+    pub ppr_override: ParagraphProps,
 }
 
 impl TableStyleDef {
-    /// Built-in default Word `TableGrid` style (single 0.5pt black borders).
+    /// The style new tables have: a grid of thin lines.
     pub fn table_grid() -> Self {
-        let mut conditionals = BTreeMap::new();
-        let grid_border = BorderSpec {
-            style: BorderStyle::Single,
-            width: EighthPt(4),
-            color: ColorValue::Rgb(Color::rgb(0xBF, 0xBF, 0xBF)),
-            space_pt: 0,
-        };
-        conditionals.insert(
-            TableCondKind::WholeTable,
-            TableCondStyle {
-                shading: None,
-                borders: CellBorders::all(grid_border),
-                rpr: RunProps::default(),
-            },
-        );
-        Self {
-            id: "TableGrid".to_string(),
-            name: "Table Grid".to_string(),
-            conditionals,
-            outer_borders: CellBorders::default(),
-        }
+        Self::known("Table Grid")
     }
 
-    /// Built-in corporate banded table style with header & corner rules.
+    /// Lines in the first color of the theme, with a dark first row and shaded bands.
     pub fn grid_table_accent1() -> Self {
-        let mut def = Self::table_grid();
-        def.id = "GridTable4-Accent1".to_string();
-        def.name = "Grid Table 4 - Accent 1".to_string();
-        def.conditionals.insert(
-            TableCondKind::Band1Horz,
-            TableCondStyle {
-                shading: Some(ColorValue::Theme {
-                    slot: ThemeColorSlot::Accent1,
-                    tint: Some(0x33),
-                    shade: None,
-                }),
-                ..TableCondStyle::default()
-            },
-        );
-        def.conditionals.insert(
-            TableCondKind::FirstRow,
-            TableCondStyle {
-                shading: Some(ColorValue::Theme {
-                    slot: ThemeColorSlot::Accent1,
-                    tint: None,
-                    shade: None,
-                }),
-                rpr: RunProps {
-                    bold: ToggleProp::ToggleOn,
-                    color: Some(ColorValue::Rgb(Color::WHITE)),
-                    ..RunProps::default()
-                },
-                ..TableCondStyle::default()
-            },
-        );
-        def
+        Self::known("Grid Table 4 Accent 1")
+    }
+
+    fn known(name: &str) -> Self {
+        crate::table_design::design(name).unwrap_or_else(|| Self {
+            id: name.replace(' ', ""),
+            name: name.to_string(),
+            conditionals: BTreeMap::new(),
+            outer_borders: CellBorders::default(),
+        })
     }
 
     /// Resolves conditional cell formatting strictly per OOXML priority order (`TC-STY-005`):
@@ -279,6 +249,7 @@ impl TableStyleDef {
                 }
                 resolved.borders.merge_from(&layer.borders);
                 resolved.rpr_override.apply_delta(&layer.rpr);
+                resolved.ppr_override.apply_delta(&layer.ppr);
             }
             if cond == TableCondKind::WholeTable {
                 resolved.borders.merge_from(&self.outer_borders.on_outline(

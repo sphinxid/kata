@@ -10,7 +10,7 @@ use kata_primitives::{Color, NodeId, Twip};
 use kata_render::UiDrawCmd;
 
 use crate::controller::{AppController, Modifiers, UiKey};
-use crate::overlays::ModalDialogKind;
+use crate::forms::FormKind;
 use crate::paint::{Choice, Paint, TEXT};
 use crate::text_field::{FieldId, TextField};
 use crate::widgets::{BACKSTAGE_RAIL_W, BackstageSection, UiRect, WidgetAction};
@@ -341,7 +341,7 @@ impl PrintPanel {
         match id {
             FieldId::PrintCopies => Some(&mut self.copies),
             FieldId::PrintPages => Some(&mut self.custom_pages),
-            FieldId::FileName | FieldId::FolderName => None,
+            FieldId::FileName | FieldId::FolderName | FieldId::Form(_) | FieldId::Line(..) => None,
         }
     }
 
@@ -481,6 +481,8 @@ fn trim(doc: &mut Document, from: DocPos, to: DocPos) {
         ops.push(cut(from.paragraph, 0, from.byte_offset));
     }
     if !ops.is_empty() {
+        doc.protect(None);
+        doc.mark_final(false);
         let _ = doc.apply(Transaction::new("Print Selection", ops));
     }
 }
@@ -577,7 +579,10 @@ impl AppController {
         let is_merged = merged.is_some();
         let mut panel = match merged {
             Some(doc) => PrintPanel::new(doc, None, true),
-            None => PrintPanel::new(self.doc.clone(), Some(self.layout.clone()), false),
+            None => match crate::mailing::as_printed(&self.doc) {
+                Some(doc) => PrintPanel::new(doc, None, false),
+                None => PrintPanel::new(self.doc.clone(), Some(self.print_pages().clone()), false),
+            },
         };
         panel.prepare(self.quiet_layout());
         self.close_popups();
@@ -590,20 +595,8 @@ impl AppController {
         self.find_printers();
     }
 
-    /// Prints one letter per recipient without changing the document.
-    pub(crate) fn print_merged(&mut self) {
-        if self.mail_merge_records.is_empty() {
-            self.report_problem(
-                "There are no recipients yet. Load a list of recipients first.".into(),
-            );
-            return;
-        }
-        let merged = kata_io::mail_merge_combined(&self.doc, &self.mail_merge_records);
-        self.open_print_page(Some(merged));
-    }
-
     /// Lays out other documents without disturbing the pages of the open one.
-    fn quiet_layout(&self) -> impl Fn(&Document) -> Option<LayoutSnapshot> + use<> {
+    pub(crate) fn quiet_layout(&self) -> impl Fn(&Document) -> Option<LayoutSnapshot> + use<> {
         let fonts = self.layout_engine.fonts_arc();
         move |doc| {
             let config = kata_layout::LayoutConfig::default();
@@ -721,7 +714,7 @@ impl AppController {
             PrintAction::PageSetup => {
                 self.print = None;
                 self.backstage_open = false;
-                self.modal_dialog = Some(ModalDialogKind::PageSetup);
+                self.open_form(FormKind::PageSetup);
                 return;
             }
             PrintAction::ToggleList(list) => {

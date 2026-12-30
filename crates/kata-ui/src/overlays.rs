@@ -1,10 +1,11 @@
 use kata_layout::{FontDatabase, FontId};
-use kata_model::{Alignment, LineSpacing, Orientation, UnderlineStyle, VerticalAlign};
-use kata_primitives::{Color, HalfPt, Line240, NodeId, Twip};
+use kata_model::{Alignment, UnderlineStyle};
+use kata_primitives::{Color, NodeId};
 use kata_render::UiDrawCmd;
 
 use crate::controller::{AppController, RibbonCommand, RibbonTab, ViewMode};
 use crate::dialogs_extra::draw_extra_modal_content;
+use crate::forms::{FormKind, Target};
 use crate::object_geometry::ObjectRef;
 use crate::popups::{PALETTE_ROWS, PopupList, draw_scroll_mark};
 use crate::theme::{IconKind, WordPalette, draw_icon};
@@ -15,19 +16,13 @@ use crate::widgets::{
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ModalDialogKind {
-    Font,
-    Paragraph,
-    PageSetup,
     WordCount,
     Shortcuts,
     GoTo,
-    Tabs,
-    BordersAndShading,
     Bookmark,
     Symbol,
-    TableProperties,
-    ModifyStyle,
-    CustomWatermark,
+    /// Numbers for shapes, text boxes and pictures.
+    FormatObject,
     SaveChanges,
     FilePassword,
     FontManager,
@@ -50,6 +45,8 @@ pub struct ContextMenuState {
     pub y: f32,
     pub spell_target: Option<SpellMenuTarget>,
     pub in_table: bool,
+    /// Whether more than one cell is selected.
+    pub several_cells: bool,
     pub object: Option<ObjectRef>,
 }
 
@@ -110,19 +107,19 @@ fn button_commands() -> Vec<PaletteEntry> {
             title: "Font Dialog...",
             category: "Font",
             shortcut: "Ctrl+D",
-            action: WidgetAction::OpenModalDialog(ModalDialogKind::Font),
+            action: WidgetAction::OpenForm(FormKind::Font(Target::Selection)),
         },
         PaletteEntry {
             title: "Paragraph Dialog...",
             category: "Paragraph",
             shortcut: "",
-            action: WidgetAction::OpenModalDialog(ModalDialogKind::Paragraph),
+            action: WidgetAction::OpenForm(FormKind::Paragraph(Target::Selection)),
         },
         PaletteEntry {
             title: "Page Setup...",
             category: "Layout",
             shortcut: "",
-            action: WidgetAction::OpenModalDialog(ModalDialogKind::PageSetup),
+            action: WidgetAction::OpenForm(FormKind::PageSetup),
         },
         PaletteEntry {
             title: "Word Count & Statistics",
@@ -152,13 +149,13 @@ fn button_commands() -> Vec<PaletteEntry> {
             title: "Tabs & Leaders Dialog...",
             category: "Paragraph",
             shortcut: "",
-            action: WidgetAction::OpenModalDialog(ModalDialogKind::Tabs),
+            action: WidgetAction::OpenForm(FormKind::Tabs(Target::Selection)),
         },
         PaletteEntry {
             title: "Borders and Shading Dialog...",
             category: "Paragraph",
             shortcut: "",
-            action: WidgetAction::OpenModalDialog(ModalDialogKind::BordersAndShading),
+            action: WidgetAction::OpenForm(FormKind::Borders(Target::Selection)),
         },
         PaletteEntry {
             title: "Insert Bookmark...",
@@ -176,19 +173,19 @@ fn button_commands() -> Vec<PaletteEntry> {
             title: "Modify Document Styles...",
             category: "Styles",
             shortcut: "",
-            action: WidgetAction::OpenModalDialog(ModalDialogKind::ModifyStyle),
+            action: WidgetAction::OpenForm(FormKind::ModifyStyle),
         },
         PaletteEntry {
             title: "Custom Watermark...",
             category: "Design",
             shortcut: "",
-            action: WidgetAction::OpenModalDialog(ModalDialogKind::CustomWatermark),
+            action: WidgetAction::OpenForm(FormKind::Watermark),
         },
         PaletteEntry {
             title: "Table Properties...",
             category: "Table",
             shortcut: "",
-            action: WidgetAction::OpenModalDialog(ModalDialogKind::TableProperties),
+            action: WidgetAction::OpenForm(FormKind::TableProperties),
         },
         PaletteEntry {
             title: "Sort Paragraphs (A to Z)",
@@ -361,7 +358,7 @@ fn button_commands() -> Vec<PaletteEntry> {
             action: WidgetAction::InsertPictureDialog,
         },
         PaletteEntry {
-            title: "Insert Equation (OMML/LaTeX)...",
+            title: "Edit Equation as LaTeX...",
             category: "Insert",
             shortcut: "",
             action: WidgetAction::OpenInlineModal(InlineModalKind::Equation),
@@ -453,19 +450,40 @@ fn button_commands() -> Vec<PaletteEntry> {
     ]
 }
 
+/// The commands that fit what was typed, the best ones first.
 pub fn filtered_palette_commands(query: &str) -> Vec<PaletteEntry> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     let all = all_palette_commands();
     if q.is_empty() {
         return all;
     }
-    all.into_iter()
-        .filter(|e| {
-            e.title.to_ascii_lowercase().contains(&q)
-                || e.category.to_ascii_lowercase().contains(&q)
-                || e.shortcut.to_ascii_lowercase().contains(&q)
-        })
-        .collect()
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let rank = |e: &PaletteEntry| {
+        let title = e.title.to_lowercase();
+        let name = title.trim_end_matches("...");
+        if e.title == query.trim() {
+            Some(0)
+        } else if name == q.trim_end_matches("...") {
+            Some(1)
+        } else if title.starts_with(&q) {
+            Some(2)
+        } else if title.contains(&format!(" {q}")) {
+            Some(3)
+        } else if title.contains(&q) {
+            Some(4)
+        } else if words.iter().all(|w| title.contains(w)) {
+            Some(5)
+        } else {
+            let other = [e.category, e.shortcut].map(str::to_lowercase);
+            other.iter().any(|t| t.contains(&q)).then_some(6)
+        }
+    };
+    let mut found: Vec<(usize, PaletteEntry)> = all
+        .into_iter()
+        .filter_map(|e| Some((rank(&e)?, e)))
+        .collect();
+    found.sort_by_key(|(rank, _)| *rank);
+    found.into_iter().map(|(_, e)| e).collect()
 }
 
 /// Renders the contextual floating Microsoft Word Mini-Toolbar right above a text selection.
@@ -642,7 +660,7 @@ pub fn draw_mini_toolbar(
         "Font",
         f_reg,
         false,
-        WidgetAction::OpenModalDialog(ModalDialogKind::Font),
+        WidgetAction::OpenForm(FormKind::Font(Target::Selection)),
         "Font Dialog (Ctrl+D)",
     );
 }
@@ -652,6 +670,7 @@ pub fn draw_mini_toolbar(
 pub fn draw_context_menu(
     cmds: &mut Vec<UiDrawCmd>,
     hits: &mut Vec<HitTarget>,
+    ctrl: &AppController,
     menu: &ContextMenuState,
     pal: WordPalette,
     f_reg: FontId,
@@ -704,6 +723,49 @@ pub fn draw_context_menu(
         items.push(Item::Sep);
     }
 
+    if ctrl.equation().is_some() {
+        use crate::commands::WordCommand as C;
+        for (label, change) in ctrl.structure_changes() {
+            items.push(Item::Action {
+                label: label.into(),
+                shortcut: "",
+                bold: false,
+                action: WidgetAction::Word(C::MathStructure(change)),
+            });
+        }
+        let display = ctrl.equation_is_display();
+        let place = if display {
+            "Change to Inline"
+        } else {
+            "Change to Display"
+        };
+        for (label, command) in [
+            (place, C::MathDisplay(!display)),
+            (
+                "Professional",
+                C::MathConvert {
+                    linear: false,
+                    all: false,
+                },
+            ),
+            (
+                "Linear",
+                C::MathConvert {
+                    linear: true,
+                    all: false,
+                },
+            ),
+        ] {
+            items.push(Item::Action {
+                label: label.into(),
+                shortcut: "",
+                bold: false,
+                action: WidgetAction::Word(command),
+            });
+        }
+        items.push(Item::Sep);
+    }
+
     items.push(Item::Action {
         label: "Cut".into(),
         shortcut: "Ctrl+X",
@@ -733,13 +795,13 @@ pub fn draw_context_menu(
         label: "Font...".into(),
         shortcut: "Ctrl+D",
         bold: false,
-        action: WidgetAction::OpenModalDialog(ModalDialogKind::Font),
+        action: WidgetAction::OpenForm(FormKind::Font(Target::Selection)),
     });
     items.push(Item::Action {
         label: "Paragraph...".into(),
         shortcut: "",
         bold: false,
-        action: WidgetAction::OpenModalDialog(ModalDialogKind::Paragraph),
+        action: WidgetAction::OpenForm(FormKind::Paragraph(Target::Selection)),
     });
     items.push(Item::Action {
         label: "Hyperlink...".into(),
@@ -754,8 +816,10 @@ pub fn draw_context_menu(
         action: WidgetAction::OpenInlineModal(InlineModalKind::NewComment),
     });
     if menu.object.is_some() {
+        use crate::commands::WordCommand as C;
+        use crate::shape_edit::Order;
         items.push(Item::Sep);
-        let entries: [(&str, &'static str, WidgetAction); 8] = [
+        let entries: [(&str, &'static str, WidgetAction); 14] = [
             ("Rotate Right 90°", "", WidgetAction::ObjectRotateBy(90)),
             ("Rotate Left 90°", "", WidgetAction::ObjectRotateBy(-90)),
             (
@@ -779,6 +843,20 @@ pub fn draw_context_menu(
                 WidgetAction::OpenInlineModal(InlineModalKind::ObjectRotation),
             ),
             ("Reset Picture", "", WidgetAction::ObjectReset),
+            ("Add Text", "", WidgetAction::Word(C::AddText)),
+            (
+                "Bring to Front",
+                "",
+                WidgetAction::Word(C::Arrange(Order::ToFront)),
+            ),
+            (
+                "Send to Back",
+                "",
+                WidgetAction::Word(C::Arrange(Order::ToBack)),
+            ),
+            ("Group", "", WidgetAction::Word(C::GroupObjects)),
+            ("Ungroup", "", WidgetAction::Word(C::UngroupObjects)),
+            ("Format Object...", "", WidgetAction::Word(C::FormatObject)),
             ("Delete", "Del", WidgetAction::ObjectDelete),
         ];
         for (label, shortcut, action) in entries {
@@ -790,26 +868,57 @@ pub fn draw_context_menu(
             });
         }
     }
-    if menu.in_table {
+    if ctrl.control_here().is_some() {
+        use crate::commands::WordCommand as C;
+        use crate::control_edit::ControlCommand;
+
         items.push(Item::Sep);
-        items.push(Item::Action {
-            label: "Insert Row Below".into(),
-            shortcut: "",
-            bold: false,
-            action: WidgetAction::TableInsertRowBelow,
-        });
-        items.push(Item::Action {
-            label: "Delete Table Row".into(),
-            shortcut: "",
-            bold: false,
-            action: WidgetAction::TableDeleteRow,
-        });
-        items.push(Item::Action {
-            label: "Merge Row Cells".into(),
-            shortcut: "",
-            bold: false,
-            action: WidgetAction::TableMergeRow,
-        });
+        for (label, command) in [
+            ("Content Control Properties...", C::Form(FormKind::Control)),
+            ("Remove Content Control", C::Control(ControlCommand::Remove)),
+        ] {
+            items.push(Item::Action {
+                label: label.into(),
+                shortcut: "",
+                bold: false,
+                action: WidgetAction::Word(command),
+            });
+        }
+    }
+    if menu.in_table {
+        use crate::commands::WordCommand as C;
+
+        items.push(Item::Sep);
+        let several = menu.several_cells;
+        let mut add = |label: &str, command| {
+            items.push(Item::Action {
+                label: label.into(),
+                shortcut: "",
+                bold: false,
+                action: WidgetAction::Word(command),
+            });
+        };
+        add("Insert Row Above", C::InsertRows { below: false });
+        add("Insert Row Below", C::InsertRows { below: true });
+        add(
+            "Insert Column to the Left",
+            C::InsertColumns { right: false },
+        );
+        add(
+            "Insert Column to the Right",
+            C::InsertColumns { right: true },
+        );
+        add("Delete Cells...", C::Form(FormKind::DeleteCells));
+        if several {
+            add("Merge Cells", C::MergeCells);
+        } else {
+            add("Split Cells...", C::Form(FormKind::SplitCells));
+        }
+        add(
+            "Table Borders and Shading...",
+            C::Form(FormKind::TableBorders),
+        );
+        add("Table Properties...", C::Form(FormKind::TableProperties));
     }
     items.push(Item::Sep);
     items.push(Item::Action {
@@ -1162,19 +1271,12 @@ pub fn draw_modal_dialog(
     });
 
     let (w, h, title) = match kind {
-        ModalDialogKind::Font => (460.0_f32, 404.0_f32, "Font (Ctrl+D)"),
-        ModalDialogKind::Paragraph => (470.0, 380.0, "Paragraph"),
-        ModalDialogKind::PageSetup => (470.0, 360.0, "Page Setup"),
         ModalDialogKind::WordCount => (360.0, 310.0, "Word Count (Ctrl+Shift+G)"),
         ModalDialogKind::Shortcuts => (560.0, 420.0, "Keyboard Shortcuts (Ctrl+/)"),
         ModalDialogKind::GoTo => (430.0, 360.0, "Go To (Ctrl+G)"),
-        ModalDialogKind::Tabs => (440.0, 380.0, "Tabs & Leaders"),
-        ModalDialogKind::BordersAndShading => (456.0, 364.0, "Borders and Shading"),
         ModalDialogKind::Bookmark => (440.0, 340.0, "Bookmarks"),
         ModalDialogKind::Symbol => (452.0, 316.0, "Insert Symbol (Ω)"),
-        ModalDialogKind::TableProperties => (452.0, 318.0, "Table Properties"),
-        ModalDialogKind::ModifyStyle => (456.0, 348.0, "Modify Style"),
-        ModalDialogKind::CustomWatermark => (456.0, 326.0, "Custom Watermark"),
+        ModalDialogKind::FormatObject => (616.0, 508.0, "Format Object"),
         ModalDialogKind::SaveChanges => (410.0, 200.0, "Unsaved Changes"),
         ModalDialogKind::FilePassword => (430.0, 204.0, "Password"),
         ModalDialogKind::Problem => (440.0, 190.0, "Kata"),
@@ -1273,582 +1375,9 @@ pub fn draw_modal_dialog(
     let by = y + 56.0;
 
     match kind {
-        ModalDialogKind::Font => {
-            let rpr = ctrl.active_resolved_run_props();
-            cmds.push(UiDrawCmd::Text {
-                font_id: f_bold,
-                font_size_px: 11.5,
-                x: bx,
-                baseline_y: by + 10.0,
-                color: pal.text_muted,
-                text: "Font Family".to_string(),
-            });
-            let families = [
-                ("Liberation Sans", "Sans"),
-                ("Liberation Serif", "Serif"),
-                ("Liberation Mono", "Mono"),
-                ("Calibri", "Calibri"),
-                ("Times New Roman", "Times"),
-            ];
-            let mut fx = bx;
-            for (fam, lbl) in families {
-                let r = UiRect::new(fx, by + 18.0, 80.0, 26.0);
-                let active = rpr.font_family.eq_ignore_ascii_case(fam);
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    r,
-                    lbl,
-                    active,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    WidgetAction::SetFontFamily(fam.into()),
-                );
-                fx += 85.0;
-            }
-
-            cmds.push(UiDrawCmd::Text {
-                font_id: f_bold,
-                font_size_px: 11.5,
-                x: bx,
-                baseline_y: by + 66.0,
-                color: pal.text_muted,
-                text: format!("Size: {} pt", rpr.size.0 / 2),
-            });
-            let sizes: [u16; 7] = [10, 11, 12, 14, 16, 20, 24];
-            let mut sx = bx;
-            for pt in sizes {
-                let r = UiRect::new(sx, by + 74.0, 56.0, 26.0);
-                let active = rpr.size.0 == pt * 2;
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    r,
-                    &format!("{pt} pt"),
-                    active,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    WidgetAction::SetFontSize(HalfPt(pt * 2)),
-                );
-                sx += 61.0;
-            }
-
-            cmds.push(UiDrawCmd::Text {
-                font_id: f_bold,
-                font_size_px: 11.5,
-                x: bx,
-                baseline_y: by + 122.0,
-                color: pal.text_muted,
-                text: "Style & Effects".to_string(),
-            });
-            let effects: [(&str, bool, WidgetAction); 7] = [
-                (
-                    "Bold",
-                    rpr.bold,
-                    WidgetAction::Ribbon(RibbonCommand::ToggleBold),
-                ),
-                (
-                    "Italic",
-                    rpr.italic,
-                    WidgetAction::Ribbon(RibbonCommand::ToggleItalic),
-                ),
-                (
-                    "Underline",
-                    rpr.underline != UnderlineStyle::None,
-                    WidgetAction::Ribbon(RibbonCommand::ToggleUnderline),
-                ),
-                ("Strike", rpr.strike, WidgetAction::ToggleStrikethrough),
-                (
-                    "Sub",
-                    rpr.vertical_align == VerticalAlign::Subscript,
-                    WidgetAction::ToggleSubscript,
-                ),
-                (
-                    "Sup",
-                    rpr.vertical_align == VerticalAlign::Superscript,
-                    WidgetAction::ToggleSuperscript,
-                ),
-                ("ALL CAPS", rpr.all_caps, WidgetAction::ToggleAllCaps),
-            ];
-            let mut ex = bx;
-            let mut ey = by + 130.0;
-            for (idx, (lbl, active, action)) in effects.into_iter().enumerate() {
-                let bw = if idx == 6 { 84.0 } else { 68.0 };
-                if ex + bw > x + w - 16.0 {
-                    ex = bx;
-                    ey += 32.0;
-                }
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(ex, ey, bw, 26.0),
-                    lbl,
-                    active,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    action,
-                );
-                ex += bw + 6.0;
-            }
-
-            // Color swatches
-            let cy = by + 204.0;
-            cmds.push(UiDrawCmd::Text {
-                font_id: f_bold,
-                font_size_px: 11.5,
-                x: bx,
-                baseline_y: cy,
-                color: pal.text_muted,
-                text: "Font Color".to_string(),
-            });
-            let swatches: [(Option<Color>, Color); 8] = [
-                (None, Color::BLACK),
-                (
-                    Some(Color::rgb(0x18, 0x5A, 0xBD)),
-                    Color::rgb(0x18, 0x5A, 0xBD),
-                ),
-                (
-                    Some(Color::rgb(0xC5, 0x0F, 0x1F)),
-                    Color::rgb(0xC5, 0x0F, 0x1F),
-                ),
-                (
-                    Some(Color::rgb(0x10, 0x7C, 0x10)),
-                    Color::rgb(0x10, 0x7C, 0x10),
-                ),
-                (
-                    Some(Color::rgb(0xD8, 0x3B, 0x01)),
-                    Color::rgb(0xD8, 0x3B, 0x01),
-                ),
-                (
-                    Some(Color::rgb(0x70, 0x30, 0xA0)),
-                    Color::rgb(0x70, 0x30, 0xA0),
-                ),
-                (
-                    Some(Color::rgb(0x00, 0x78, 0xD4)),
-                    Color::rgb(0x00, 0x78, 0xD4),
-                ),
-                (
-                    Some(Color::rgb(0x59, 0x59, 0x59)),
-                    Color::rgb(0x59, 0x59, 0x59),
-                ),
-            ];
-            for (i, (opt, vis)) in swatches.into_iter().enumerate() {
-                let r = UiRect::new(bx + (i as f32) * 32.0, cy + 8.0, 24.0, 22.0);
-                cmds.push(UiDrawCmd::FillRoundedRect {
-                    x: r.x,
-                    y: r.y,
-                    w: r.w,
-                    h: r.h,
-                    radius: 4.0,
-                    color: vis,
-                });
-                cmds.push(UiDrawCmd::StrokeRoundedRect {
-                    x: r.x,
-                    y: r.y,
-                    w: r.w,
-                    h: r.h,
-                    radius: 4.0,
-                    width: 1.0,
-                    color: pal.border,
-                });
-                hits.push(HitTarget {
-                    rect: r,
-                    action: WidgetAction::SetTextColor(opt),
-                    tooltip: "Set Font Color",
-                });
-            }
-
-            // Live preview box
-            let pr = UiRect::new(bx, y + h - 92.0, w - 36.0, 44.0);
-            cmds.push(UiDrawCmd::FillRoundedRect {
-                x: pr.x,
-                y: pr.y,
-                w: pr.w,
-                h: pr.h,
-                radius: 4.0,
-                color: pal.input_bg,
-            });
-            cmds.push(UiDrawCmd::StrokeRoundedRect {
-                x: pr.x,
-                y: pr.y,
-                w: pr.w,
-                h: pr.h,
-                radius: 4.0,
-                width: 1.0,
-                color: pal.divider,
-            });
-            let preview_txt = if rpr.all_caps {
-                "AABBYZZ — PREVIEW"
-            } else {
-                "AaBbYyZz — Live Preview"
-            };
-            cmds.push(UiDrawCmd::Text {
-                font_id: if rpr.bold { f_bold } else { f_reg },
-                font_size_px: (f32::from(rpr.size.0) * 0.65).clamp(11.0, 22.0),
-                x: pr.x + 14.0,
-                baseline_y: pr.y + 29.0,
-                color: rpr.color,
-                text: preview_txt.to_string(),
-            });
-        }
-        ModalDialogKind::Paragraph => {
-            let head = ctrl.doc.selection.head.paragraph;
-            let rp = ctrl.doc.resolve_paragraph_props(head);
-            let align = rp.as_ref().map_or(Alignment::Left, |p| p.alignment);
-            let ind_l = rp.as_ref().map_or(Twip::ZERO, |p| p.indent_left);
-            let ind_r = rp.as_ref().map_or(Twip::ZERO, |p| p.indent_right);
-            let ind_fl = rp.as_ref().map_or(Twip::ZERO, |p| p.first_line_indent);
-            let sp_b = rp.as_ref().map_or(Twip::ZERO, |p| p.space_before);
-            let sp_a = rp.as_ref().map_or(Twip(160), |p| p.space_after);
-            let keep_next = rp.as_ref().is_some_and(|p| p.keep_next);
-            let keep_lines = rp.as_ref().is_some_and(|p| p.keep_lines);
-            let widow = rp.as_ref().is_none_or(|p| p.widow_control);
-            let page_brk = rp.as_ref().is_some_and(|p| p.page_break_before);
-
-            cmds.push(UiDrawCmd::Text {
-                font_id: f_bold,
-                font_size_px: 11.5,
-                x: bx,
-                baseline_y: by + 10.0,
-                color: pal.text_muted,
-                text: "Alignment".to_string(),
-            });
-            for (i, (al, lbl)) in [
-                (Alignment::Left, "Left"),
-                (Alignment::Center, "Center"),
-                (Alignment::Right, "Right"),
-                (Alignment::Justify, "Justify"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(bx + (i as f32) * 106.0, by + 18.0, 98.0, 26.0),
-                    lbl,
-                    align == al,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    WidgetAction::Ribbon(RibbonCommand::Align(al)),
-                );
-            }
-
-            // Indentation & Spacing Steppers
-            let steppers: [(&str, String, WidgetAction, WidgetAction); 5] = [
-                (
-                    "Left Indent",
-                    format!("{:.2}\"", ind_l.0 as f32 / 1440.0),
-                    WidgetAction::IndentDelta(Twip(-360)),
-                    WidgetAction::IndentDelta(Twip(360)),
-                ),
-                (
-                    "Right Indent",
-                    format!("{:.2}\"", ind_r.0 as f32 / 1440.0),
-                    WidgetAction::RightIndentDelta(Twip(-360)),
-                    WidgetAction::RightIndentDelta(Twip(360)),
-                ),
-                (
-                    "First Line Indent",
-                    format!("{:.2}\"", ind_fl.0 as f32 / 1440.0),
-                    WidgetAction::FirstLineIndentDelta(Twip(-360)),
-                    WidgetAction::FirstLineIndentDelta(Twip(360)),
-                ),
-                (
-                    "Spacing Before",
-                    format!("{} pt", sp_b.0 / 20),
-                    WidgetAction::SpaceBeforeDelta(Twip(-120)),
-                    WidgetAction::SpaceBeforeDelta(Twip(120)),
-                ),
-                (
-                    "Spacing After",
-                    format!("{} pt", sp_a.0 / 20),
-                    WidgetAction::SpaceAfterDelta(Twip(-120)),
-                    WidgetAction::SpaceAfterDelta(Twip(120)),
-                ),
-            ];
-            for (idx, (lbl, val, dec, inc)) in steppers.into_iter().enumerate() {
-                let ry = by + 60.0 + (idx as f32) * 32.0;
-                cmds.push(UiDrawCmd::Text {
-                    font_id: f_reg,
-                    font_size_px: 12.0,
-                    x: bx,
-                    baseline_y: ry + 17.0,
-                    color: pal.text,
-                    text: lbl.to_string(),
-                });
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(bx + 170.0, ry, 30.0, 24.0),
-                    "-",
-                    false,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    dec,
-                );
-                cmds.push(UiDrawCmd::Text {
-                    font_id: f_bold,
-                    font_size_px: 12.0,
-                    x: bx + 212.0,
-                    baseline_y: ry + 17.0,
-                    color: pal.accent,
-                    text: val,
-                });
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(bx + 286.0, ry, 30.0, 24.0),
-                    "+",
-                    false,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    inc,
-                );
-            }
-
-            // Line Spacing presets
-            let ly = by + 226.0;
-            for (i, (lbl, ls)) in [
-                ("1.0x", LineSpacing::Auto(Line240::SINGLE)),
-                ("1.15x", LineSpacing::Auto(Line240(276))),
-                ("1.5x", LineSpacing::Auto(Line240::ONE_HALF)),
-                ("2.0x", LineSpacing::Auto(Line240::DOUBLE)),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(bx + (i as f32) * 106.0, ly, 98.0, 24.0),
-                    lbl,
-                    false,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    WidgetAction::Ribbon(RibbonCommand::LineSpacing(ls)),
-                );
-            }
-
-            // Pagination switches
-            let py = by + 258.0;
-            for (i, (lbl, on, act)) in [
-                ("Widow/Orphan", widow, WidgetAction::ToggleWidowControl),
-                ("Keep Next", keep_next, WidgetAction::ToggleKeepWithNext),
-                ("Keep Lines", keep_lines, WidgetAction::ToggleKeepTogether),
-                (
-                    "Break Before",
-                    page_brk,
-                    WidgetAction::TogglePageBreakBefore,
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(bx + (i as f32) * 108.0, py, 102.0, 24.0),
-                    lbl,
-                    on,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    act,
-                );
-            }
-        }
-        ModalDialogKind::PageSetup => {
-            let sec = ctrl.doc.sections.get(ctrl.current_section());
-            let mt = sec.map_or(Twip(1440), |s| s.props.margin_top);
-            let mb = sec.map_or(Twip(1440), |s| s.props.margin_bottom);
-            let ml = sec.map_or(Twip(1440), |s| s.props.margin_left);
-            let mr = sec.map_or(Twip(1440), |s| s.props.margin_right);
-            let orient = sec.map_or(Orientation::Portrait, |s| s.props.orientation);
-            let cols = sec.map_or(1, |s| s.props.columns);
-
-            let sides: [(&str, Twip, u8); 4] = [
-                ("Top Margin", mt, 0),
-                ("Bottom Margin", mb, 1),
-                ("Left Margin", ml, 2),
-                ("Right Margin", mr, 3),
-            ];
-            for (idx, (lbl, val, side)) in sides.into_iter().enumerate() {
-                let ry = by + (idx as f32) * 32.0;
-                cmds.push(UiDrawCmd::Text {
-                    font_id: f_reg,
-                    font_size_px: 12.0,
-                    x: bx,
-                    baseline_y: ry + 17.0,
-                    color: pal.text,
-                    text: lbl.to_string(),
-                });
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(bx + 170.0, ry, 30.0, 24.0),
-                    "-",
-                    false,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    WidgetAction::MarginDelta {
-                        side,
-                        delta: Twip(-360),
-                    },
-                );
-                cmds.push(UiDrawCmd::Text {
-                    font_id: f_bold,
-                    font_size_px: 12.0,
-                    x: bx + 214.0,
-                    baseline_y: ry + 17.0,
-                    color: pal.accent,
-                    text: format!("{:.2}\"", val.0 as f32 / 1440.0),
-                });
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(bx + 286.0, ry, 30.0, 24.0),
-                    "+",
-                    false,
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    WidgetAction::MarginDelta {
-                        side,
-                        delta: Twip(360),
-                    },
-                );
-            }
-
-            cmds.push(UiDrawCmd::Text {
-                font_id: f_bold,
-                font_size_px: 11.5,
-                x: bx,
-                baseline_y: by + 148.0,
-                color: pal.text_muted,
-                text: "Orientation & Paper Size".to_string(),
-            });
-            draw_pill_btn(
-                cmds,
-                hits,
-                UiRect::new(bx, by + 156.0, 120.0, 26.0),
-                if orient == Orientation::Portrait {
-                    "Portrait (Active)"
-                } else {
-                    "Switch Portrait"
-                },
-                orient == Orientation::Portrait,
-                pal,
-                f_reg,
-                f_bold,
-                hx,
-                hy,
-                WidgetAction::ToggleOrientation,
-            );
-            draw_pill_btn(
-                cmds,
-                hits,
-                UiRect::new(bx + 128.0, by + 156.0, 96.0, 26.0),
-                "US Letter",
-                false,
-                pal,
-                f_reg,
-                f_bold,
-                hx,
-                hy,
-                WidgetAction::SetPaperSize {
-                    width: Twip(12240),
-                    height: Twip(15840),
-                },
-            );
-            draw_pill_btn(
-                cmds,
-                hits,
-                UiRect::new(bx + 232.0, by + 156.0, 88.0, 26.0),
-                "A4 ISO",
-                false,
-                pal,
-                f_reg,
-                f_bold,
-                hx,
-                hy,
-                WidgetAction::SetPaperSize {
-                    width: Twip(11906),
-                    height: Twip(16838),
-                },
-            );
-            draw_pill_btn(
-                cmds,
-                hits,
-                UiRect::new(bx + 328.0, by + 156.0, 92.0, 26.0),
-                "US Legal",
-                false,
-                pal,
-                f_reg,
-                f_bold,
-                hx,
-                hy,
-                WidgetAction::SetPaperSize {
-                    width: Twip(12240),
-                    height: Twip(20160),
-                },
-            );
-
-            cmds.push(UiDrawCmd::Text {
-                font_id: f_bold,
-                font_size_px: 11.5,
-                x: bx,
-                baseline_y: by + 206.0,
-                color: pal.text_muted,
-                text: "Columns".to_string(),
-            });
-            for c in 1..=3_u8 {
-                draw_pill_btn(
-                    cmds,
-                    hits,
-                    UiRect::new(bx + f32::from(c - 1) * 116.0, by + 214.0, 108.0, 26.0),
-                    &format!("{c} Column(s)"),
-                    cols == u16::from(c),
-                    pal,
-                    f_reg,
-                    f_bold,
-                    hx,
-                    hy,
-                    WidgetAction::SetColumns(c),
-                );
-            }
-        }
         ModalDialogKind::WordCount => {
             let rows = [
-                ("Pages", ctrl.layout.pages.len().to_string()),
+                ("Pages", ctrl.print_pages().pages.len().to_string()),
                 ("Words", ctrl.stats.words.to_string()),
                 (
                     "Characters (no spaces)",

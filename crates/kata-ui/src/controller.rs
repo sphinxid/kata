@@ -13,15 +13,20 @@ use kata_model::{
     Table, ToggleProp, Transaction, UnderlineStyle,
 };
 use kata_primitives::{Line240, NodeId, PointTwip, Twip};
-use kata_render::{CpuPageRenderer, RgbaImage};
+use kata_render::{CpuPageRenderer, PagePlace, RgbaImage};
 use kata_review::{DocumentStats, SearchMatch, SpellChecker, SpellIssue, compute_stats};
 use taffy::prelude::*;
 
 use crate::file_panel::{BrowserRequest, FileBrowserState};
-use crate::object_geometry::{ObjectDrag, ObjectRef};
+use crate::form::Form;
+use crate::forms::{FormKind, Target};
+use crate::object_geometry::{ObjectDrag, ObjectRef, ObjectState};
+use crate::outline::OutlineCommand;
 use crate::overlays::{
     ContextMenuState, ModalDialogKind, SpellMenuTarget, filtered_palette_commands,
 };
+use crate::page_view::{MarginSide, PageFlow, Split};
+use crate::shape_edit::{DrawDrag, HandleDrag};
 use crate::text_field::FieldId;
 use crate::theme::WordPalette;
 use crate::widgets::{
@@ -29,7 +34,7 @@ use crate::widgets::{
     WidgetAction, build_word_ui_frame,
 };
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UiTheme {
     #[default]
     Light,
@@ -44,18 +49,26 @@ pub enum RibbonTab {
     #[default]
     Home,
     Insert,
+    Draw,
     Design,
     Layout,
     References,
     Mailings,
     Review,
     View,
+    Developer,
     // Contextual Tabs (`TC-UI-005`)
     TableDesign,
     TableLayout,
+    ChartDesign,
+    SmartArtDesign,
     PictureFormat,
+    ShapeFormat,
     HeaderFooter,
     Equation,
+    Outlining,
+    /// A tab that the user made, by its place in the settings.
+    Own(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,13 +98,22 @@ pub enum ViewMode {
     Draft,
     WebLayout,
     FocusMode,
+    Outline,
+    /// Pages made for the screen, to be read
+    Read,
+    /// The same with help for reading
+    Immersive,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub enum DragMode {
+    /// Selecting in an equation
+    Equation,
     #[default]
     None,
     SelectText,
+    /// Selecting a block with Alt held.
+    SelectBlock(crate::marked::BlockStart),
     RulerFirstLine {
         last_x: f32,
     },
@@ -113,6 +135,19 @@ pub enum DragMode {
     },
     /// Moving, resizing or turning a picture or text box.
     Object(ObjectDrag),
+    /// Drawing something new on the page.
+    Draw(DrawDrag),
+    /// Drawing or erasing lines of tables.
+    TableTool,
+    /// Moving a yellow handle of a shape.
+    ShapeHandle,
+    /// Using a pen, the eraser or the lasso.
+    Ink,
+    /// Drawing the outline of a new shape.
+    Outline,
+    SideScroll,
+    SplitBar,
+    Margin(MarginSide),
     TableResizeCol {
         table_id: NodeId,
         col_idx: usize,
@@ -141,8 +176,11 @@ pub enum FormatPainterState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingConfirmAction {
     CloseWindow,
+    /// Leaves an empty document.
+    CloseDocument,
     NewTemplate(crate::templates::StarterTemplate),
     Open(PathBuf),
+    UseTemplate(PathBuf),
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -305,6 +343,13 @@ pub struct AppController {
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub scroll_y_px: f32,
+    pub scroll_x_px: f32,
+    pub page_flow: PageFlow,
+    pub split: Option<Split>,
+    /// Lines on the page to place objects by.
+    pub show_grid: bool,
+    /// Nothing but pages shows.
+    pub full_screen: bool,
     pub stats: DocumentStats,
     pub dirty_since_save: bool,
     /// Table as it was before the running border drag.
@@ -313,8 +358,57 @@ pub struct AppController {
     pub document_generation: u64,
     pub active_tab: RibbonTab,
     pub selected_float: Option<u32>,
+    /// Further selected objects.
+    pub also_selected: Vec<u32>,
+    /// The shape that was clicked in a diagram.
+    pub(crate) diagram_entry: Option<(ObjectRef, usize)>,
+    /// Whether one object of a group is selected, and not the group.
+    pub(crate) inside_group: bool,
+    /// The objects of a running drag as they were before.
+    pub(crate) drag_members: Vec<(u32, ObjectState)>,
+    /// First object that shows in the selection pane.
+    pub(crate) pane_scroll: usize,
+    /// Where a gallery opens.
+    pub(crate) gallery_x: f32,
+    /// The control that the cursor at an edge is in, as long as it stays there.
+    pub(crate) control_side: Option<(Option<u32>, Selection)>,
+    /// A control that is selected with everything in it.
+    pub(crate) chosen_control: Option<(u32, Selection)>,
+    pub(crate) control_menu: Option<crate::control_edit::ControlMenu>,
+    /// The control that the chosen picture is for.
+    pub(crate) control_target: Option<u32>,
+    /// Shows where controls start and end, and changes their hints.
+    pub design_mode: bool,
+    pub(crate) handle_drag: Option<HandleDrag>,
+    /// The object of a group that a click without moving selects.
+    pub(crate) click_into: Option<u32>,
+    /// Whether the handles of the selected picture move the edges of its visible part.
+    pub cropping: bool,
+    pub(crate) crop_before: Option<kata_model::ImageCrop>,
+    /// What the next drag on the page draws.
+    pub drawing: Option<crate::shape_edit::Drawing>,
+    /// The outline that is being drawn point by point.
+    pub(crate) by_hand: Option<crate::freehand::HandOutline>,
+    pub ink: crate::ink_edit::InkState,
+    pub(crate) copied_objects: Vec<crate::shape_edit::PackedObject>,
+    pub(crate) copied_cells: Option<crate::commands::CopiedCells>,
+    /// What the next drags on tables do.
+    pub table_tool: Option<crate::table_draw::TableTool>,
+    /// The line that they and the Borders menu use.
+    pub table_pen: kata_model::BorderSpec,
+    pub(crate) table_stroke: Option<crate::table_draw::Stroke>,
+    /// Shows lines between cells without a border.
+    pub show_gridlines: bool,
+    /// The list of all objects at the right.
+    pub side_pane: Option<crate::side_panes::SidePane>,
+    pub(crate) all_styles_in_pane: bool,
+    /// What was copied, the newest first.
+    pub clips: Vec<ClipboardBundle>,
+    /// Formatting taken with "Copy Formatting".
+    pub(crate) copied_format: Option<RunProps>,
     pub held_modifiers: Modifiers,
     /// Off for headless controllers so that tests neither read nor overwrite the user's clipboard.
+    /// Whether copying and screenshots use the desktop. Tests keep to themselves.
     pub use_system_clipboard: bool,
     pub editing_header_footer: bool,
     /// The page on which a header or footer is being edited.
@@ -325,6 +419,8 @@ pub struct AppController {
     pub(crate) last_edit: Option<WidgetAction>,
     /// Only the real window opens links in the browser.
     pub may_start_programs: bool,
+    /// Embedded files that other programs have open.
+    pub(crate) lent: Vec<crate::embed_edit::Lent>,
     pub(crate) edits_made: u64,
     /// Where the document was edited last, the latest at the end.
     pub(crate) edit_places: Vec<DocPos>,
@@ -333,15 +429,71 @@ pub struct AppController {
     /// First entry shown in the open menu, command list or dialog, see [`Self::popup_list`].
     pub menu_scroll: usize,
     pub show_navigation_pane: bool,
+    pub nav_tab: crate::nav_pane::NavTab,
+    pub(crate) nav_scroll: f32,
+    /// The first comment in the pane, once the wheel moved the list.
+    pub(crate) comments_scroll: Option<usize>,
+    /// How far from a margin its mark was pressed.
+    pub(crate) margin_grab: f32,
+    /// How far the ribbon of a tab is turned in a narrow window.
+    pub(crate) ribbon_turn: (RibbonTab, f32),
+    /// The zoom of the pages while another view is on.
+    pub(crate) paper_zoom: Option<u16>,
+    /// Documents open in windows of their own.
+    pub many_windows: bool,
+    pub(crate) window_request: Option<crate::workspace::WindowRequest>,
+    pub windows: crate::workspace::WindowList,
+    /// How often the pages were made anew.
+    pub(crate) layouts_made: u64,
+    /// How often the settings were changed.
+    pub(crate) settings_saved: u32,
+    /// What the pages of the view were made for.
+    pub(crate) shown_key: crate::reading::ViewKey,
+    /// Lays out views that are not made of the printed pages.
+    pub(crate) view_engine: Option<LayoutEngine>,
+    /// What is being read aloud.
+    pub(crate) aloud: Option<crate::read_aloud::Aloud>,
+    /// The program that speaks; `None` looks for one.
+    pub speech: Option<crate::read_aloud::Speech>,
     pub show_ruler: bool,
     pub show_comments_pane: bool,
     pub autocorrect_enabled: bool,
+    /// What is remembered between documents.
+    pub settings: crate::settings::UserSettings,
+    pub(crate) last_caption: Option<crate::commands::Caption>,
+    pub(crate) last_ref_kind: Option<usize>,
+    pub(crate) page_probe: std::cell::RefCell<crate::commands::PageProbe>,
+    /// The pages, while the screen shows the text in another way.
+    pub(crate) print_layout: Option<LayoutSnapshot>,
+    pub(crate) outline: crate::outline::Outline,
+    /// Text selected besides `doc.selection`, see [`Self::marked_ranges`].
+    pub(crate) marked: crate::marked::Marked,
+    pub(crate) mark_base: Vec<crate::marked::TextRange>,
+    /// The style that the Modify Style dialog is to open with.
+    pub(crate) style_target: Option<String>,
+    /// Where `settings` is kept. `None`: nowhere.
+    pub settings_path: Option<std::path::PathBuf>,
+    /// Work of crashed sessions that can be brought back.
+    pub lost_work: Vec<crate::forms::LostWork>,
+    /// What the user wants to do with some of it. The app that keeps it does that.
+    pub lost_request: Option<crate::forms::LostRequest>,
+    pub(crate) proof: crate::forms::ProofState,
+    /// How many edits there were when the user last changed something, and when that was noticed.
+    pub(crate) resting: Option<(u64, std::time::Instant)>,
     pub locale: crate::i18n::Locale,
     pub current_file: Option<PathBuf>,
     /// Where a document that was converted from another format would be saved.
     pub suggested_file: Option<PathBuf>,
     /// A protected file whose password is asked for.
     pub locked_file: Option<crate::files::LockedFile>,
+    /// The file is encrypted with it.
+    pub file_password: Option<String>,
+    /// The author asked to open it for reading only. It is not overwritten.
+    pub read_only_file: bool,
+    /// What the dialog for the password starts.
+    pub(crate) pending_protection: Option<kata_model::Protection>,
+    /// The field of the open dialog that a file is chosen for.
+    pub(crate) browse_for: Option<crate::form::Key>,
     /// The folder that was used last, where the next file is looked for.
     pub last_folder: Option<PathBuf>,
     /// Why something did not work, for [`ModalDialogKind::Problem`].
@@ -386,22 +538,22 @@ pub struct AppController {
     pub command_palette_idx: usize,
     pub keytips_active: bool,
     pub modal_dialog: Option<ModalDialogKind>,
-    pub mail_merge_records: Vec<kata_io::MergeRecord>,
-    pub mail_merge_index: usize,
-    pub mail_merge_preview: bool,
+    /// The dialog with fields that is open.
+    pub form: Option<Form>,
+    /// Dialogs that go on when it closes.
+    pub(crate) forms_below: Vec<Form>,
+    /// Recipients and the one that shows
+    pub mail: crate::mailing::Mail,
     pub file_browser: Option<FileBrowserState>,
     pub format_painter: FormatPainterState,
     pub dialog_text_input: String,
-    pub tabs_pos_twips: i32,
-    pub tabs_align: TabAlignment,
-    pub tabs_leader: TabLeader,
     pub border_dialog_style: kata_model::BorderStyle,
     pub border_dialog_color: kata_primitives::Color,
-    pub style_editor_target: String,
-    pub watermark_diagonal: bool,
     pub pending_confirm: Option<PendingConfirmAction>,
     pub should_exit: bool,
-    pub editing_equation: bool,
+    /// The equation with the cursor.
+    pub equation: Option<crate::equation::EquationEdit>,
+    pub math_typing: crate::equation::EquationTyping,
     pub(crate) font_tx: Sender<FontDownloadResult>,
     pub(crate) font_rx: Receiver<FontDownloadResult>,
     pub fonts_downloading: BTreeSet<String>,
@@ -416,6 +568,7 @@ impl AppController {
 
     pub fn new(mut doc: Document, layout_engine: LayoutEngine) -> Self {
         doc.journal.drain();
+        doc.refresh_cell_text();
         let mut engine = layout_engine;
         let layout = engine
             .layout_incremental(&doc)
@@ -439,12 +592,45 @@ impl AppController {
             viewport_width: 1200,
             viewport_height: 800,
             scroll_y_px: 0.0,
+            scroll_x_px: 0.0,
+            page_flow: PageFlow::Column,
+            split: None,
+            show_grid: false,
+            full_screen: false,
             stats,
             dirty_since_save: false,
             table_before_drag: None,
             document_generation: 0,
             active_tab: RibbonTab::Home,
             selected_float: None,
+            also_selected: Vec::new(),
+            diagram_entry: None,
+            inside_group: false,
+            drag_members: Vec::new(),
+            pane_scroll: 0,
+            gallery_x: 240.0,
+            control_side: None,
+            chosen_control: None,
+            control_menu: None,
+            control_target: None,
+            design_mode: false,
+            handle_drag: None,
+            click_into: None,
+            cropping: false,
+            crop_before: None,
+            drawing: None,
+            by_hand: None,
+            ink: crate::ink_edit::InkState::default(),
+            copied_objects: Vec::new(),
+            copied_cells: None,
+            table_tool: None,
+            table_pen: kata_model::BorderSpec::default(),
+            table_stroke: None,
+            show_gridlines: true,
+            side_pane: None,
+            all_styles_in_pane: false,
+            clips: Vec::new(),
+            copied_format: None,
             held_modifiers: Modifiers::default(),
             use_system_clipboard: true,
             editing_header_footer: false,
@@ -452,18 +638,55 @@ impl AppController {
             extending: false,
             last_edit: None,
             may_start_programs: false,
+            lent: Vec::new(),
             edits_made: 0,
             edit_places: Vec::new(),
             spike: Vec::new(),
             menu_scroll: 0,
             show_navigation_pane: false,
+            nav_tab: crate::nav_pane::NavTab::default(),
+            nav_scroll: 0.0,
+            comments_scroll: None,
+            margin_grab: 0.0,
+            ribbon_turn: (RibbonTab::Home, 0.0),
+            paper_zoom: None,
+            many_windows: false,
+            window_request: None,
+            windows: crate::workspace::WindowList::default(),
+            layouts_made: 0,
+            settings_saved: 0,
+            shown_key: crate::reading::ViewKey::default(),
+            view_engine: None,
+            aloud: None,
+            speech: None,
             show_ruler: true,
             show_comments_pane: false,
             autocorrect_enabled: true,
+            settings: crate::settings::UserSettings {
+                auto_correct: crate::auto_correct::AutoCorrect::only_words(),
+                ..Default::default()
+            },
+            settings_path: None,
+            lost_work: Vec::new(),
+            lost_request: None,
+            proof: crate::forms::ProofState::default(),
+            resting: None,
+            last_caption: None,
+            last_ref_kind: None,
+            page_probe: std::cell::RefCell::default(),
+            print_layout: None,
+            outline: crate::outline::Outline::default(),
+            marked: crate::marked::Marked::default(),
+            mark_base: Vec::new(),
+            style_target: None,
             locale: crate::i18n::Locale::EnUs,
             current_file: None,
             suggested_file: None,
             locked_file: None,
+            file_password: None,
+            read_only_file: false,
+            pending_protection: None,
+            browse_for: None,
             last_folder: None,
             problem: String::new(),
             print: None,
@@ -502,22 +725,18 @@ impl AppController {
             command_palette_idx: 0,
             keytips_active: false,
             modal_dialog: None,
-            mail_merge_records: Vec::new(),
-            mail_merge_index: 0,
-            mail_merge_preview: false,
+            form: None,
+            forms_below: Vec::new(),
+            mail: crate::mailing::Mail::default(),
             file_browser: None,
             format_painter: FormatPainterState::Inactive,
             dialog_text_input: String::new(),
-            tabs_pos_twips: 1440,
-            tabs_align: TabAlignment::Left,
-            tabs_leader: TabLeader::None,
             border_dialog_style: kata_model::BorderStyle::Single,
             border_dialog_color: kata_primitives::Color::rgb(0x20, 0x20, 0x20),
-            style_editor_target: "Heading1".to_string(),
-            watermark_diagonal: true,
             pending_confirm: None,
             should_exit: false,
-            editing_equation: false,
+            equation: None,
+            math_typing: crate::equation::EquationTyping::default(),
             font_tx,
             font_rx,
             fonts_downloading: BTreeSet::new(),
@@ -534,6 +753,24 @@ impl AppController {
         }
     }
 
+    /// The title with the number of the window if the document has several.
+    pub(crate) fn numbered_title(&self) -> String {
+        let here = self.windows.names.iter().find(|w| w.0 == self.windows.here);
+        let own = self.document_name();
+        let number = here
+            .and_then(|(_, name)| name.strip_prefix(&own)?.strip_prefix(':'))
+            .and_then(|rest| rest.split(' ').next());
+        let state = if self.dirty_since_save {
+            " \u{2022} Modified"
+        } else {
+            ""
+        };
+        match number {
+            Some(number) => format!("{own}:{number}{state}"),
+            None => format!("{own}{state}"),
+        }
+    }
+
     pub(crate) fn document_name(&self) -> String {
         let path = self.document_path();
         let name = path.and_then(|p| p.file_name()).and_then(|s| s.to_str());
@@ -543,11 +780,7 @@ impl AppController {
     /// Returns the effective resolved run formatting at the current caret (including pending typing toggles).
     pub fn active_resolved_run_props(&self) -> ResolvedRunProps {
         let head = self.doc.selection.head;
-        let mut rpr = self
-            .doc
-            .paragraph(head.paragraph)
-            .map(|p| p.run_props_at(head.byte_offset))
-            .unwrap_or_default();
+        let mut rpr = self.typing_props(head.paragraph, head.byte_offset);
         if let Some(pending) = &self.pending_run_props {
             rpr.apply_delta(pending);
         }
@@ -569,13 +802,22 @@ impl AppController {
             contextual_tabs.push(RibbonTab::TableLayout);
         }
         if self.selected_object().is_some() {
-            contextual_tabs.push(RibbonTab::PictureFormat);
+            contextual_tabs.push(self.object_tab());
+            if self
+                .selected_graphic()
+                .is_some_and(|g| !g.is_old() && !g.turns())
+            {
+                contextual_tabs.push(RibbonTab::PictureFormat);
+            }
         }
         if self.editing_header_footer {
             contextual_tabs.push(RibbonTab::HeaderFooter);
         }
-        if self.editing_equation {
+        if self.in_equation() {
             contextual_tabs.push(RibbonTab::Equation);
+        }
+        if self.view_mode == ViewMode::Outline {
+            contextual_tabs.push(RibbonTab::Outlining);
         }
 
         let resolved_rpr = self.active_resolved_run_props();
@@ -644,9 +886,14 @@ impl AppController {
     }
 
     pub fn relayout(&mut self) {
+        self.layouts_made += 1;
+        self.doc.list_people();
+        self.update_merge_preview();
         if let Ok(snap) = self.layout_engine.layout_incremental(&self.doc) {
             self.layout = snap;
             self.doc.clear_dirty_paragraphs();
+            self.lay_out_view();
+            self.tint_pages();
         }
         self.stats = compute_stats(&self.doc);
         if self.spellcheck_enabled {
@@ -659,7 +906,15 @@ impl AppController {
         self.clamp_scroll();
     }
 
+    /// Whether an object and not the text in it takes the commands.
+    fn whole_float_selected(&self) -> bool {
+        self.selected_float.is_some() && self.text_object().is_none()
+    }
+
     pub(crate) fn store_clipboard(&mut self, bundle: ClipboardBundle) {
+        self.keep_clip(&bundle);
+        self.copied_objects.clear();
+        self.copied_cells = None;
         if self.use_system_clipboard {
             let _ = kata_io::write_system_clipboard(&bundle);
         }
@@ -667,12 +922,16 @@ impl AppController {
     }
 
     /// Chooses between Kata's own rich copy and whatever another application copied since.
+    pub(crate) fn clipboard_has_picture(&self) -> bool {
+        matches!(self.paste_source(), PasteSource::Picture(_))
+    }
+
     fn paste_source(&self) -> PasteSource {
         let own = self.clipboard.clone();
         if self.use_system_clipboard {
             let external = kata_io::read_system_clipboard()
                 .ok()
-                .filter(|b| !b.plain_text.is_empty());
+                .filter(|b| !b.plain_text.is_empty() || !b.media.is_empty());
             if let Some(external) = external {
                 let same = own
                     .as_ref()
@@ -688,25 +947,19 @@ impl AppController {
         own.map_or(PasteSource::Nothing, PasteSource::Bundle)
     }
 
-    pub(crate) fn paste_bundle(&mut self, bundle: &ClipboardBundle, mode: PasteMode) {
-        let sel_before = self.doc.selection;
-        let (mut ops, target_para, insert_off) = self.delete_selection_ops(sel_before);
-        let paste_ops = bundle.to_paste_ops(&self.doc, target_para, insert_off, mode);
-        if paste_ops.is_empty() {
-            return;
-        }
-        let added = ClipboardBundle::pasted_len(&paste_ops);
-        ops.extend(paste_ops);
-        let next_sel = Selection::caret(DocPos::body(target_para, insert_off + added));
-        self.commit_tx(Transaction::new("Paste", ops).with_selections(sel_before, next_sel));
-    }
-
     pub(crate) fn commit_tx(&mut self, mut tx: Transaction) {
         tx.date = crate::commands::now();
-        if self.doc.apply(tx).is_ok() {
-            self.edited();
-            self.remember_place();
-            self.ensure_caret_visible();
+        self.sort_into_controls(&mut tx);
+        let side = self.control_here();
+        match self.doc.apply(tx) {
+            Ok(_) => {
+                self.keep_side(side);
+                self.edited();
+                self.remember_place();
+                self.ensure_caret_visible();
+            }
+            // Nothing was changed, and that must not go unnoticed.
+            Err(why) => self.say(format!("This change is not possible here ({why})")),
         }
     }
 
@@ -716,74 +969,6 @@ impl AppController {
         self.extending = false;
         self.dirty_since_save = true;
         self.relayout();
-    }
-
-    pub fn clamp_scroll(&mut self) {
-        let dpi = self.effective_dpi();
-        let mut total = Self::PAGE_GAP_PX;
-        for p in &self.layout.pages {
-            total += p.height.to_px_f32(dpi) + Self::PAGE_GAP_PX;
-        }
-        let ribbon_h = if self.view_mode == ViewMode::FocusMode {
-            crate::widgets::TITLE_BAR_H
-        } else {
-            Self::RIBBON_H
-        };
-        let ruler_h = if self.show_ruler && self.view_mode != ViewMode::FocusMode {
-            Self::RULER_H
-        } else {
-            0.0
-        };
-        let canvas_h =
-            ((self.viewport_height as f32) - ribbon_h - ruler_h - Self::STATUS_H).max(80.0);
-        let max_scroll = (total - canvas_h).max(0.0);
-        self.scroll_y_px = self.scroll_y_px.clamp(0.0, max_scroll);
-    }
-
-    pub fn ensure_caret_visible(&mut self) {
-        let Some((c_page, c_rect)) = self.caret_place(self.doc.selection.head) else {
-            return;
-        };
-        let dpi = self.effective_dpi();
-        let mut y_acc = Self::PAGE_GAP_PX;
-        for page in &self.layout.pages {
-            if page.page_index == c_page {
-                let caret_top = y_acc + c_rect.y.to_px_f32(dpi);
-                let caret_bot = caret_top + c_rect.height.to_px_f32(dpi);
-                let ribbon_h = if self.view_mode == ViewMode::FocusMode {
-                    crate::widgets::TITLE_BAR_H
-                } else {
-                    Self::RIBBON_H
-                };
-                let ruler_h = if self.show_ruler && self.view_mode != ViewMode::FocusMode {
-                    Self::RULER_H
-                } else {
-                    0.0
-                };
-                let canvas_h =
-                    ((self.viewport_height as f32) - ribbon_h - ruler_h - Self::STATUS_H).max(80.0);
-                if caret_top < self.scroll_y_px + 24.0 {
-                    self.scroll_y_px = (caret_top - 48.0).max(0.0);
-                } else if caret_bot > self.scroll_y_px + canvas_h - 24.0 {
-                    self.scroll_y_px = (caret_bot - canvas_h + 48.0).max(0.0);
-                }
-                self.clamp_scroll();
-                break;
-            }
-            y_acc += page.height.to_px_f32(dpi) + Self::PAGE_GAP_PX;
-        }
-    }
-
-    pub(crate) fn update_scroll_from_pointer_y(&mut self, py: f32, canvas_top: f32) {
-        let canvas_h = ((self.viewport_height as f32) - canvas_top - Self::STATUS_H).max(40.0);
-        let dpi = self.effective_dpi();
-        let mut total = Self::PAGE_GAP_PX;
-        for p in &self.layout.pages {
-            total += p.height.to_px_f32(dpi) + Self::PAGE_GAP_PX;
-        }
-        let max_scroll = (total - canvas_h).max(0.0);
-        let frac = ((py - canvas_top) / canvas_h).clamp(0.0, 1.0);
-        self.scroll_y_px = frac * max_scroll;
     }
 
     pub(crate) fn update_zoom_from_slider_x(&mut self, px: f32, slider_x: f32) {
@@ -796,12 +981,48 @@ impl AppController {
         self.doc.journal.drain()
     }
 
+    /// Takes over what was remembered for the user. Later changes are kept at `path`.
+    pub fn use_settings(
+        &mut self,
+        settings: crate::settings::UserSettings,
+        path: Option<std::path::PathBuf>,
+    ) {
+        for word in &settings.own_words {
+            self.spell_checker.add_custom_word(word);
+        }
+        (self.settings, self.settings_path) = (settings, path);
+        self.use_change_view();
+        self.use_look();
+        if let Some(folder) = self.settings.look.folder.clone().filter(|f| f.is_dir()) {
+            self.last_folder = Some(folder);
+        }
+        self.refresh_spellcheck();
+    }
+
     /// Switches to another document.
-    pub(crate) fn replace_document(&mut self, doc: Document) {
+    pub fn replace_document(&mut self, doc: Document) {
         self.doc = doc;
+        self.mail = crate::mailing::Mail::default();
+        self.control_side = None;
+        self.chosen_control = None;
+        self.control_menu = None;
+        self.control_target = None;
+        self.use_change_view();
+        self.file_password = None;
+        self.read_only_file = false;
         self.doc.journal.drain();
         self.document_generation += 1;
         self.selected_float = None;
+        self.also_selected.clear();
+        self.drawing = None;
+        self.by_hand = None;
+        self.ink = crate::ink_edit::InkState {
+            eraser: self.ink.eraser,
+            ..Default::default()
+        };
+        self.table_tool = None;
+        self.table_stroke = None;
+        self.cropping = false;
         self.drag_mode = DragMode::None;
         self.table_before_drag = None;
         self.editing_header_footer = false;
@@ -889,34 +1110,6 @@ impl AppController {
         }
     }
 
-    /// Recomputes fields as one undoable step and returns how many there are.
-    pub(crate) fn refresh_fields(&mut self) -> usize {
-        let mut updated = self.doc.clone();
-        let count = kata_review::update_document_fields(&mut updated);
-        let count = count + self.update_outside_fields(&mut updated);
-        let newer = updated.clone();
-        let mut ops: Vec<DocOp> = updated
-            .paragraphs
-            .into_iter()
-            .filter(|(id, p)| {
-                self.doc
-                    .paragraph(*id)
-                    .is_some_and(|old| old.runs != p.runs)
-            })
-            .map(|(para, p)| DocOp::ReplaceRuns { para, runs: p.runs })
-            .collect();
-        let (lists, contents) = self.contents_ops(&newer);
-        ops.extend(contents);
-        if ops.is_empty() {
-            self.relayout();
-        } else {
-            let sel = self.doc.selection;
-            self.commit_with_pages("Update Fields", ops);
-            self.keep_selection_valid(sel);
-        }
-        count + lists
-    }
-
     /// Computes chrome layout rects via `taffy` Flexbox so UI chrome adapts cleanly to any window size.
     pub fn compute_chrome_rects(
         &self,
@@ -993,6 +1186,11 @@ impl AppController {
     }
 
     pub fn handle_event(&mut self, event: UiEvent) {
+        self.route_event(event);
+        self.refit_view();
+    }
+
+    fn route_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Resize { width, height } => {
                 self.viewport_width = width.max(320);
@@ -1009,6 +1207,8 @@ impl AppController {
             }
             UiEvent::TickBlink => {
                 self.caret_visible = !self.caret_visible;
+                self.auto_save();
+                self.take_back_objects();
             }
             UiEvent::ImePreedit(s) => {
                 // TC-UI-002: Preedit NEVER mutates Document or UndoStack!
@@ -1055,9 +1255,38 @@ impl AppController {
                 self.handle_pointer_move(x, y);
             }
             UiEvent::PointerUp { x, y } => {
+                if self.drag_mode == DragMode::TableTool {
+                    self.continue_table_stroke(x, y);
+                    self.finish_table_stroke();
+                }
+                if let DragMode::Draw(_) = self.drag_mode {
+                    self.handle_pointer_move(x, y);
+                }
+                if self.drag_mode == DragMode::Ink {
+                    self.continue_ink(x, y);
+                    self.finish_ink();
+                }
+                if self.drag_mode == DragMode::Outline {
+                    self.release_outline();
+                }
+                if self.drag_mode == DragMode::SplitBar {
+                    self.finish_split_bar();
+                }
+                if let DragMode::Margin(side) = self.drag_mode {
+                    self.finish_margin(side, x, y);
+                }
+                if let DragMode::Draw(drag) = self.drag_mode {
+                    self.finish_drawing(drag);
+                }
+                if let Some(drag) = self.handle_drag.take() {
+                    self.finish_shape_handle(&drag);
+                }
                 self.finish_object_drag(x, y);
                 self.finish_table_drag(true);
-                let was_selecting = self.drag_mode == DragMode::SelectText;
+                let was_selecting = matches!(
+                    self.drag_mode,
+                    DragMode::SelectText | DragMode::SelectBlock(_)
+                );
                 self.drag_mode = DragMode::None;
                 if was_selecting && !self.doc.selection.is_collapsed() {
                     if self.apply_format_painter_if_active() {
@@ -1119,6 +1348,17 @@ impl AppController {
             browser.type_text(text, timestamp_ms, rows);
             return;
         }
+        if self.form.is_some() {
+            for letter in text.chars() {
+                let key = if letter == ' ' {
+                    UiKey::Space
+                } else {
+                    UiKey::Char(letter)
+                };
+                self.press_in_form(key, Modifiers::default());
+            }
+            return;
+        }
         if self.command_palette_open {
             self.command_palette_query.push_str(text);
             self.command_palette_idx = 0;
@@ -1128,10 +1368,7 @@ impl AppController {
         if let Some(dlg) = self.modal_dialog {
             if matches!(
                 dlg,
-                ModalDialogKind::GoTo
-                    | ModalDialogKind::Bookmark
-                    | ModalDialogKind::CustomWatermark
-                    | ModalDialogKind::FilePassword
+                ModalDialogKind::GoTo | ModalDialogKind::Bookmark | ModalDialogKind::FilePassword
             ) {
                 self.dialog_text_input.push_str(text);
             }
@@ -1162,6 +1399,15 @@ impl AppController {
             }
             return;
         }
+        if self.is_reading() {
+            if text == " " {
+                self.press_while_reading(UiKey::Space, Modifiers::default());
+            }
+            return;
+        }
+        if self.type_in_equation(text, timestamp_ms) {
+            return;
+        }
         self.insert_text_at_selection(text, timestamp_ms, coalesce);
         if !text.is_ascii() {
             self.maybe_auto_download_missing_scripts();
@@ -1169,6 +1415,39 @@ impl AppController {
     }
 
     fn handle_key_down(&mut self, key: UiKey, mods: Modifiers, timestamp_ms: u64) {
+        if self.by_hand.is_some() && matches!(key, UiKey::Escape | UiKey::Enter) {
+            self.finish_outline();
+            return;
+        }
+        if key == UiKey::Escape && self.ink.replay.is_some() {
+            self.stop_replay();
+            return;
+        }
+        if key == UiKey::Escape && self.ink.tool.is_some() && !self.popup_open() {
+            self.put_pen_away();
+            return;
+        }
+        if self.drag_mode == DragMode::Ink {
+            return;
+        }
+        if key == UiKey::Escape && (self.drawing.is_some() || self.table_tool.is_some()) {
+            self.drawing = None;
+            self.table_tool = None;
+            self.table_stroke = None;
+            self.drag_mode = DragMode::None;
+            self.status_message = None;
+            return;
+        }
+        if matches!(self.drag_mode, DragMode::Draw(_) | DragMode::ShapeHandle) {
+            if key == UiKey::Escape
+                && let Some(drag) = self.handle_drag.take()
+            {
+                self.cancel_shape_handle(&drag);
+                self.drag_mode = DragMode::None;
+                self.relayout();
+            }
+            return;
+        }
         if matches!(self.drag_mode, DragMode::Object(_)) {
             // Editing underneath a running drag would pull the object away from it.
             if key == UiKey::Escape {
@@ -1200,11 +1479,22 @@ impl AppController {
             return;
         }
 
+        if self.form.is_some() {
+            self.press_in_form(key, mods);
+            return;
+        }
+
         // Alt-only toggles Microsoft Word Ribbon Keytips overlay
         if key == UiKey::AltOnly {
             if !self.backstage_open && self.modal_dialog.is_none() && !self.command_palette_open {
                 self.keytips_active = !self.keytips_active;
             }
+            return;
+        }
+
+        if key == UiKey::Escape && (self.active_popover.is_some() || self.context_menu.is_some()) {
+            self.active_popover = None;
+            self.context_menu = None;
             return;
         }
 
@@ -1239,6 +1529,10 @@ impl AppController {
                     self.active_tab = RibbonTab::Insert;
                     return;
                 }
+                UiKey::Char('d' | 'D') => {
+                    self.active_tab = RibbonTab::Draw;
+                    return;
+                }
                 UiKey::Char('g' | 'G') => {
                     self.active_tab = RibbonTab::Design;
                     return;
@@ -1261,6 +1555,10 @@ impl AppController {
                 }
                 UiKey::Char('w' | 'W') => {
                     self.active_tab = RibbonTab::View;
+                    return;
+                }
+                UiKey::Char('l' | 'L') => {
+                    self.active_tab = RibbonTab::Developer;
                     return;
                 }
                 UiKey::Char('q' | 'Q') => {
@@ -1341,9 +1639,6 @@ impl AppController {
                     ModalDialogKind::Bookmark => {
                         self.dispatch_widget_action(WidgetAction::BookmarkAdd, 0.0, 0.0);
                     }
-                    ModalDialogKind::CustomWatermark => {
-                        self.dispatch_widget_action(WidgetAction::WatermarkApplyCustom, 0.0, 0.0);
-                    }
                     _ => {}
                 },
                 UiKey::Backspace
@@ -1351,7 +1646,6 @@ impl AppController {
                         dlg,
                         ModalDialogKind::GoTo
                             | ModalDialogKind::Bookmark
-                            | ModalDialogKind::CustomWatermark
                             | ModalDialogKind::FilePassword
                     ) =>
                 {
@@ -1362,7 +1656,6 @@ impl AppController {
                         dlg,
                         ModalDialogKind::GoTo
                             | ModalDialogKind::Bookmark
-                            | ModalDialogKind::CustomWatermark
                             | ModalDialogKind::FilePassword
                     ) =>
                 {
@@ -1375,7 +1668,6 @@ impl AppController {
                             dlg,
                             ModalDialogKind::GoTo
                                 | ModalDialogKind::Bookmark
-                                | ModalDialogKind::CustomWatermark
                                 | ModalDialogKind::FilePassword
                         ) =>
                 {
@@ -1386,9 +1678,32 @@ impl AppController {
             return;
         }
 
+        if key == UiKey::Escape && self.aloud.is_some() && !self.find_open {
+            self.aloud = None;
+            return;
+        }
+        if key == UiKey::Escape && self.full_screen {
+            self.set_full_screen(false);
+            return;
+        }
+        if self.is_reading()
+            && !self.find_open
+            && !self.backstage_open
+            && self.press_while_reading(key, mods)
+        {
+            return;
+        }
+
         // Dismiss transient context menu & mini-toolbar on keyboard navigation/editing
         self.context_menu = None;
         self.show_mini_toolbar = false;
+
+        if !self.backstage_open
+            && let Some(own) = self.own_key(key, mods)
+        {
+            self.dispatch_widget_action(own, 0.0, 0.0);
+            return;
+        }
 
         // F12 -> Save As (classic Microsoft Word shortcut!)
         if key == UiKey::F12 {
@@ -1485,7 +1800,10 @@ impl AppController {
             }
         }
 
-        if self.handle_object_key(key, mods) {
+        if self.press_in_control_menu(key) {
+            return;
+        }
+        if self.handle_object_key(key, mods) || self.press_in_equation(key, mods) {
             return;
         }
 
@@ -1560,7 +1878,7 @@ impl AppController {
                 }
                 UiKey::Char('d' | 'D') => {
                     self.dispatch_widget_action(
-                        WidgetAction::OpenModalDialog(ModalDialogKind::Font),
+                        WidgetAction::OpenForm(FormKind::Font(Target::Selection)),
                         0.0,
                         0.0,
                     );
@@ -1715,17 +2033,7 @@ impl AppController {
                     return;
                 }
                 UiKey::Char('a' | 'A') => {
-                    let ids = self.doc.ordered_paragraph_ids();
-                    if let (Some(&first), Some(&last)) = (ids.first(), ids.last()) {
-                        let end_len = self
-                            .doc
-                            .paragraph(last)
-                            .map_or(0, kata_model::Paragraph::logical_len);
-                        self.doc.selection = Selection {
-                            anchor: DocPos::body(first, 0),
-                            head: DocPos::body(last, end_len),
-                        };
-                    }
+                    self.handle_ribbon_command(RibbonCommand::SelectAll);
                     return;
                 }
                 UiKey::Char('c' | 'C') => {
@@ -1753,15 +2061,25 @@ impl AppController {
             }
         }
 
+        if self.press_in_control(key, mods) {
+            self.preferred_caret_x = None;
+            return;
+        }
         match key {
             UiKey::Enter => {
                 self.preferred_caret_x = None;
+                let caret = self.doc.selection;
+                if caret.is_collapsed() && !mods.shift {
+                    let para = caret.head.paragraph;
+                    self.correct_typing(para, caret.head.byte_offset, '\n');
+                    if self.line_from_signs(para) {
+                        return;
+                    }
+                }
                 let sel_before = self.doc.selection;
                 let (mut ops, target_para, offset) = self.delete_selection_ops(sel_before);
                 let in_table = self.find_containing_table(target_para).is_some();
-                // Notes, headers and text boxes hold one paragraph each.
-                let single = self.doc.find_paragraph_location(target_para).is_none();
-                if mods.shift || single {
+                if mods.shift {
                     let rpr = self
                         .doc
                         .paragraph(target_para)
@@ -1797,6 +2115,16 @@ impl AppController {
                         .with_selections(sel_before, next_sel);
                     self.commit_tx(tx);
                 }
+            }
+            UiKey::Tab
+                if self.view_mode == ViewMode::Outline
+                    && !mods.ctrl
+                    && self
+                        .find_containing_table(self.doc.selection.head.paragraph)
+                        .is_none() =>
+            {
+                let shift = if mods.shift { -1 } else { 1 };
+                self.run_outline(OutlineCommand::Shift(shift));
             }
             UiKey::Tab => {
                 self.preferred_caret_x = None;
@@ -1891,7 +2219,9 @@ impl AppController {
             }
             UiKey::Backspace => {
                 self.preferred_caret_x = None;
-                self.handle_backspace(timestamp_ms);
+                if !self.delete_selected_cells() {
+                    self.handle_backspace(timestamp_ms);
+                }
             }
             UiKey::Delete => {
                 self.preferred_caret_x = None;
@@ -1944,6 +2274,11 @@ impl AppController {
         if sel.is_collapsed() {
             return (Vec::new(), sel.head.paragraph, sel.head.byte_offset);
         }
+        if sel == self.doc.selection
+            && let Some(all) = self.delete_marked_ops()
+        {
+            return all;
+        }
         if sel.anchor.paragraph == sel.head.paragraph {
             let lo = sel.anchor.byte_offset.min(sel.head.byte_offset);
             let hi = sel.anchor.byte_offset.max(sel.head.byte_offset);
@@ -1958,7 +2293,7 @@ impl AppController {
             );
         }
 
-        let ids = self.doc.all_editable_paragraph_ids();
+        let ids = self.doc.story_paragraph_ids(sel.head.paragraph);
         let (Some(ia), Some(ih)) = (
             ids.iter().position(|&id| id == sel.anchor.paragraph),
             ids.iter().position(|&id| id == sel.head.paragraph),
@@ -2010,21 +2345,21 @@ impl AppController {
                 });
             }
         }
-        // 4. Merge consecutive top-level paragraphs in the same section directly into `first_para`.
-        //    Tracked deletions stay visible in the paragraphs where they are.
-        if !self.doc.track_changes
-            && let Some((sec_idx, first_blk)) = self.doc.find_paragraph_location(first_para)
-        {
-            let sec_blocks = &self.doc.sections[sec_idx].blocks;
+        // 4. Join the paragraphs that follow each other, from the end. Each of these steps is about
+        //    another paragraph, so they also work when they are only recorded as changes.
+        if let Some((holder, first_blk)) = self.doc.holder_of(Block::Paragraph(first_para)) {
+            let sec_blocks = self.doc.blocks_of(holder);
             let mut next_blk = first_blk + 1;
-            for &next_pid in &ids[(s_idx + 1)..=e_idx] {
-                if sec_blocks.get(next_blk) == Some(&Block::Paragraph(next_pid)) {
-                    ops.push(DocOp::MergeParagraphWithNext { para: first_para });
+            let mut joins = Vec::new();
+            for pair in ids[s_idx..=e_idx].windows(2) {
+                if sec_blocks.get(next_blk) == Some(&Block::Paragraph(pair[1])) {
+                    joins.push(DocOp::MergeParagraphWithNext { para: pair[0] });
                     next_blk += 1;
                 } else {
                     break;
                 }
             }
+            ops.extend(joins.into_iter().rev());
         }
 
         (ops, first_para, s_off)
@@ -2036,17 +2371,21 @@ impl AppController {
         timestamp_ms: u64,
         coalesce: bool,
     ) {
-        self.selected_float = None;
-        self.leave_picture_tab();
+        if self.selected_float.is_some() && self.text_object().is_none() {
+            // Text goes into a selected shape.
+            if !self.write_in_selected() {
+                self.deselect_object();
+            }
+        }
         self.preferred_caret_x = None;
+        if let Some(id) = self.types_hint() {
+            self.write_hint(id, text);
+            return;
+        }
         let sel_before = self.doc.selection;
         let (mut ops, target_para, insert_offset) = self.delete_selection_ops(sel_before);
 
-        let mut rpr = self
-            .doc
-            .paragraph(target_para)
-            .map(|p| p.run_props_at(insert_offset))
-            .unwrap_or_default();
+        let mut rpr = self.typing_props(target_para, insert_offset);
         if let Some(pending) = &self.pending_run_props {
             rpr.apply_delta(pending);
         }
@@ -2065,54 +2404,10 @@ impl AppController {
         }
         self.commit_tx(tx);
 
-        // Word AutoCorrect with 2-step Undo (`TC-DOM-007`)
-        if self.autocorrect_enabled && text == " " {
-            self.try_autocorrect_before_space(target_para, insert_offset);
-        }
-    }
-
-    fn try_autocorrect_before_space(&mut self, para: NodeId, space_offset: usize) {
-        let Some(p) = self.doc.paragraph(para) else {
-            return;
-        };
-        let plain = p.plain_text();
-        if space_offset > plain.len() {
-            return;
-        }
-        let prefix = &plain[..space_offset];
-        let word_start = prefix.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-        let word = &prefix[word_start..];
-        let replacement = match word {
-            "teh" => Some("the"),
-            "recieve" => Some("receive"),
-            "adn" => Some("and"),
-            "--" => Some("—"),
-            _ => None,
-        };
-        if let Some(rep) = replacement {
-            let props = p.run_props_at(word_start);
-            let new_caret = word_start + rep.len() + 1;
-            let tx = Transaction::new(
-                "AutoCorrect",
-                vec![
-                    DocOp::DeleteRange {
-                        para,
-                        start: word_start,
-                        end: space_offset,
-                    },
-                    DocOp::InsertText {
-                        para,
-                        offset: word_start,
-                        text: rep.to_string(),
-                        props,
-                    },
-                ],
-            )
-            .with_selections(
-                self.doc.selection,
-                Selection::caret(DocPos::body(para, new_caret)),
-            );
-            self.commit_tx(tx);
+        // A transaction of its own, so that undo first takes back only the correction (`TC-DOM-007`)
+        let mut letters = text.chars();
+        if let (Some(typed), None) = (letters.next(), letters.next()) {
+            self.correct_typing(target_para, insert_offset, typed);
         }
     }
 
@@ -2157,38 +2452,29 @@ impl AppController {
                 timestamp_ms,
             );
             self.commit_tx(tx);
-        } else if self.find_containing_table(head.paragraph).is_some() {
-            // Inside a table cell at offset 0: move cleanly to previous editable cell/paragraph
-            // without corrupting table cell structure.
-            let ids = self.doc.all_editable_paragraph_ids();
-            if let Some(pos) = ids.iter().position(|id| *id == head.paragraph)
-                && pos > 0
-            {
-                let prev_id = ids[pos - 1];
-                let prev_len = self
-                    .doc
-                    .paragraph(prev_id)
-                    .map_or(0, kata_model::Paragraph::logical_len);
-                self.doc.selection = Selection::caret(DocPos::body(prev_id, prev_len));
-            }
-        } else {
-            // Merge with previous top-level paragraph
-            let ids = self.doc.ordered_paragraph_ids();
-            if let Some(pos) = ids.iter().position(|id| *id == head.paragraph)
-                && pos > 0
-            {
-                let prev_id = ids[pos - 1];
-                let prev_len = self
-                    .doc
-                    .paragraph(prev_id)
-                    .map_or(0, kata_model::Paragraph::logical_len);
-                let tx = Transaction::new(
-                    "Merge Paragraph",
-                    vec![DocOp::MergeParagraphWithNext { para: prev_id }],
-                )
-                .with_selections(sel, Selection::caret(DocPos::body(prev_id, prev_len)));
-                self.commit_tx(tx);
-            }
+            return;
+        }
+        // At the start of a paragraph: join the one before it, but never across the edge of a cell.
+        let end_of = |id: NodeId| {
+            let p = self.doc.paragraph(id);
+            DocPos::body(id, p.map_or(0, kata_model::Paragraph::logical_len))
+        };
+        let before = self.doc.holder_of(Block::Paragraph(head.paragraph));
+        let before = before
+            .and_then(|(holder, at)| self.doc.blocks_of(holder).get(at.checked_sub(1)?).copied());
+        if let Some(Block::Paragraph(previous)) = before {
+            let tx = Transaction::new(
+                "Merge Paragraph",
+                vec![DocOp::MergeParagraphWithNext { para: previous }],
+            )
+            .with_selections(sel, Selection::caret(end_of(previous)));
+            self.commit_tx(tx);
+            return;
+        }
+        let ids = self.doc.story_paragraph_ids(head.paragraph);
+        let at = ids.iter().position(|id| *id == head.paragraph);
+        if let Some(previous) = at.and_then(|at| ids.get(at.checked_sub(1)?)) {
+            self.doc.selection = Selection::caret(end_of(*previous));
         }
     }
 
@@ -2236,7 +2522,9 @@ impl AppController {
             if kept.is_some_and(|p| start < p.logical_len() && p.is_deleted_at(start)) {
                 self.update_selection_head(DocPos::body(head.paragraph, next), false);
             }
-        } else if self.find_containing_table(head.paragraph).is_none() {
+        } else if let Some((holder, at)) = self.doc.holder_of(Block::Paragraph(head.paragraph))
+            && let Some(Block::Paragraph(_)) = self.doc.blocks_of(holder).get(at + 1)
+        {
             let tx = Transaction::new(
                 "Merge Next Paragraph",
                 vec![DocOp::MergeParagraphWithNext {
@@ -2248,9 +2536,9 @@ impl AppController {
         }
     }
 
-    fn move_caret_horizontal(&mut self, dir: i32, extend: bool) {
+    pub(crate) fn move_caret_horizontal(&mut self, dir: i32, extend: bool) {
         let head = self.doc.selection.head;
-        let ids = self.doc.all_editable_paragraph_ids();
+        let ids = self.doc.story_paragraph_ids(head.paragraph);
         let Some(p) = self.doc.paragraph(head.paragraph) else {
             return;
         };
@@ -2343,6 +2631,16 @@ impl AppController {
             }
         }
 
+        if self.text_object().is_some() {
+            let step = self
+                .layout
+                .step_in_object(head, dir > 0, self.preferred_caret_x);
+            if let Some((pos, x)) = step {
+                self.preferred_caret_x = Some(x);
+                self.update_selection_head(pos, extend);
+            }
+            return;
+        }
         let Some((cur_page, cur_rect)) = self.caret_place(head) else {
             return;
         };
@@ -2358,7 +2656,8 @@ impl AppController {
                 y: cur_rect.y + step,
             };
             let pos = self.layout.hit_test_margins(cur_page, point);
-            if let Some(pos) = pos.filter(|p| p.paragraph == head.paragraph) {
+            let story = self.doc.story_paragraph_ids(head.paragraph);
+            if let Some(pos) = pos.filter(|p| story.contains(&p.paragraph)) {
                 self.update_selection_head(pos, extend);
             }
             return;
@@ -2462,12 +2761,24 @@ impl AppController {
     fn handle_pointer_down(&mut self, x: f32, y: f32, clicks: u8, mods: Modifiers) {
         self.preferred_caret_x = None;
         self.pending_run_props = None;
+        if !self.popup_open() && !self.backstage_open {
+            self.enter_part_at(x, y);
+        }
 
         let frame = build_word_ui_frame(self);
+        if frame.canvas_rect.contains(x, y)
+            && !self.popup_open()
+            && (self.begin_drawing(x, y, clicks)
+                || self.begin_table_stroke(x, y)
+                || self.begin_ink(x, y))
+        {
+            return;
+        }
         // Check topmost hit target first (Popovers > Backstage > Modals > Find Bar > Ribbon > Ruler > Panes > Status Bar)
         let hit = frame.hits.iter().rev().find(|h| {
             // Shift+click extends the text selection across a picture instead of selecting it.
             let extends_text = mods.shift
+                && self.selected_float.is_none()
                 && matches!(&h.action, WidgetAction::ObjectSelect(f)
                     if matches!(f.object, ObjectRef::Inline { .. }));
             !extends_text && self.hit_covers(h, x, y)
@@ -2499,143 +2810,166 @@ impl AppController {
         if self.backstage_open || !frame.canvas_rect.contains(x, y) {
             return;
         }
+        if clicks > 0
+            && !mods.primary()
+            && !mods.alt
+            && let Some((page, at)) = self.page_point(x, y)
+            && self.press_on_equation(page, at, clicks, mods.shift)
+        {
+            self.drag_mode = DragMode::Equation;
+            return;
+        }
         // Clicking text canvas clears object selection
         self.deselect_object();
 
-        let dpi = self.effective_dpi();
-        let canvas_top = frame.canvas_rect.y;
-        let canvas_left = frame.canvas_rect.x;
-        let canvas_w = frame.canvas_rect.w;
+        if let Some((page, at)) = self.page_point(x, y) {
+            self.press_on_page(page, at, (x, y), clicks, mods);
+        }
+    }
 
-        let mut page_top_px = canvas_top + Self::PAGE_GAP_PX - self.scroll_y_px;
-        for page in &self.layout.pages {
-            let pw = page.width.to_px_f32(dpi);
-            let ph = page.height.to_px_f32(dpi);
-            let page_left_px = canvas_left + ((canvas_w - pw) * 0.5).max(20.0);
-
-            if y >= page_top_px && y <= page_top_px + ph {
-                let local_x = Twip::from_px_f32(x - page_left_px, dpi);
-                let local_y = Twip::from_px_f32(y - page_top_px, dpi);
-                let in_left_margin = local_x < page.body_rect.x;
-                let index = page.page_index;
-                let point = PointTwip {
-                    x: local_x,
-                    y: local_y,
-                };
-                let body = page.body_rect;
-                let above = local_y < body.y;
-                let in_margin = above || local_y > body.y + body.height;
-                if self.editing_header_footer {
-                    if clicks == 2 && !in_margin {
-                        let pos = self.layout.hit_test(index, point);
-                        self.close_margin_text();
-                        if let Some(pos) = pos {
-                            self.update_selection_head(pos, false);
-                        }
-                        break;
-                    } else if in_margin && let Some(pos) = self.margin_text_at(index, point) {
-                        self.margin_page = Some(index);
-                        match clicks {
-                            2 => self.select_word_at(pos),
-                            3 => self.select_paragraph(pos.paragraph),
-                            _ => {
-                                self.update_selection_head(pos, mods.shift);
-                                self.drag_mode = DragMode::SelectText;
-                            }
-                        }
-                        break;
-                    } else if in_margin && clicks == 2 {
-                        self.edit_margin_text_on(index, above);
-                        break;
-                    }
-                    // The text is out of reach until the header is closed, as in Word.
-                    break;
-                } else if in_margin && clicks == 2 {
-                    self.edit_margin_text_on(index, above);
-                    break;
+    /// A click on a page, beside objects and equations.
+    fn press_on_page(
+        &mut self,
+        index: usize,
+        point: PointTwip,
+        (x, y): (f32, f32),
+        clicks: u8,
+        mods: Modifiers,
+    ) {
+        let page = &self.layout.pages[index];
+        let (local_x, local_y) = (point.x, point.y);
+        let in_left_margin = local_x < page.body_rect.x;
+        let body = page.body_rect;
+        let above = local_y < body.y;
+        let in_margin = above || local_y > body.y + body.height;
+        if self.editing_header_footer {
+            if clicks == 2 && !in_margin {
+                let pos = self.layout.hit_test(index, point);
+                self.close_margin_text();
+                if let Some(pos) = pos {
+                    self.update_selection_head(pos, false);
                 }
-
-                // If user clicks in whitespace BELOW the last table on this page and no body
-                // paragraph exists below that table yet, create one and place caret there!
-                let clicked_below_trailing_table = page
-                    .tables
-                    .last()
-                    .filter(|ts| {
-                        let tbl_bot = ts.y + ts.height;
-                        let no_body_below = !page.lines.iter().any(|l| l.y >= tbl_bot);
-                        no_body_below && local_y > tbl_bot + Twip(40)
-                    })
-                    .map(|ts| ts.table_id);
-                if let Some(tid) = clicked_below_trailing_table {
-                    if let Some(below_pid) = self.ensure_paragraph_after_table(tid) {
-                        self.update_selection_head(DocPos::body(below_pid, 0), mods.shift);
-                    }
-                    break;
-                }
-
-                if let Some(hit) = self.layout.hit_test(
-                    page.page_index,
-                    PointTwip {
-                        x: if in_left_margin {
-                            page.body_rect.x
-                        } else {
-                            local_x
-                        },
-                        y: local_y,
-                    },
-                ) {
-                    // Links open with Ctrl held, as in Word.
-                    if mods.primary()
-                        && !in_left_margin
-                        && let Some(target) = self.link_at(hit)
-                    {
-                        self.open_link(&target);
-                        break;
-                    }
-                    if in_left_margin {
-                        // Left margin click: 1x line, 2x paragraph, 3x whole doc (TC-UI-003)
-                        match clicks {
-                            1 => {
-                                if let Some(pl) = page.lines.iter().find(|l| {
-                                    l.line.para_id == hit.paragraph
-                                        && local_y >= l.y
-                                        && local_y <= l.y + l.line.height
-                                }) {
-                                    self.doc.selection = Selection {
-                                        anchor: DocPos::body(hit.paragraph, pl.line.byte_start),
-                                        head: DocPos::body(hit.paragraph, pl.line.byte_end),
-                                    };
-                                }
-                            }
-                            2 => self.select_paragraph(hit.paragraph),
-                            _ => self.handle_ribbon_command(RibbonCommand::SelectAll),
-                        }
-                    } else {
-                        match clicks {
-                            2 => {
-                                self.select_word_at(hit);
-                                if !self.doc.selection.is_collapsed() {
-                                    self.show_mini_toolbar = true;
-                                    self.mini_toolbar_pos = (x, y);
-                                }
-                            }
-                            3 => {
-                                self.select_paragraph(hit.paragraph);
-                                if !self.doc.selection.is_collapsed() {
-                                    self.show_mini_toolbar = true;
-                                    self.mini_toolbar_pos = (x, y);
-                                }
-                            }
-                            _ => {
-                                self.update_selection_head(hit, mods.shift);
-                                self.drag_mode = DragMode::SelectText;
-                            }
-                        }
+                return;
+            } else if in_margin && let Some(pos) = self.margin_text_at(index, point) {
+                self.margin_page = Some(index);
+                match clicks {
+                    2 => self.select_word_at(pos),
+                    3 => self.select_paragraph(pos.paragraph),
+                    _ => {
+                        self.update_selection_head(pos, mods.shift);
+                        self.drag_mode = DragMode::SelectText;
                     }
                 }
-                break;
+                return;
+            } else if in_margin && clicks == 2 {
+                self.edit_margin_text_on(index, above);
+                return;
             }
-            page_top_px += ph + Self::PAGE_GAP_PX;
+            // The text is out of reach until the header is closed, as in Word.
+            return;
+        } else if in_margin && clicks == 2 {
+            self.edit_margin_text_on(index, above);
+            return;
+        }
+
+        // If user clicks in whitespace BELOW the last table on this page and no body
+        // paragraph exists below that table yet, create one and place caret there!
+        let clicked_below_trailing_table = page
+            .tables
+            .last()
+            .filter(|ts| {
+                let tbl_bot = ts.y + ts.height;
+                let no_body_below = !page.lines.iter().any(|l| l.y >= tbl_bot);
+                no_body_below && local_y > tbl_bot + Twip(40)
+            })
+            .map(|ts| ts.table_id);
+        if let Some(tid) = clicked_below_trailing_table {
+            if let Some(below_pid) = self.ensure_paragraph_after_table(tid) {
+                self.update_selection_head(DocPos::body(below_pid, 0), mods.shift);
+            }
+            return;
+        }
+
+        if mods.alt && clicks <= 1 {
+            let start = crate::marked::BlockStart {
+                page: index,
+                at: point,
+            };
+            if let Some(pos) = self.layout.hit_test(index, point) {
+                self.update_selection_head(pos, false);
+            }
+            self.drag_mode = DragMode::SelectBlock(start);
+            return;
+        }
+        // Ctrl keeps what is selected and adds to it.
+        self.mark_base = if mods.primary() && !self.doc.selection.is_collapsed() {
+            self.selected_ranges()
+        } else {
+            Vec::new()
+        };
+
+        if let Some(hit) = self.layout.hit_test(
+            page.page_index,
+            PointTwip {
+                x: if in_left_margin {
+                    page.body_rect.x
+                } else {
+                    local_x
+                },
+                y: local_y,
+            },
+        ) {
+            // Links open with Ctrl held, as in Word.
+            if mods.primary()
+                && !in_left_margin
+                && let Some(target) = self.link_at(hit)
+            {
+                self.open_link(&target);
+                return;
+            }
+            if in_left_margin {
+                // Left margin click: 1x line, 2x paragraph, 3x whole doc (TC-UI-003)
+                match clicks {
+                    1 => {
+                        if let Some(pl) = page.lines.iter().find(|l| {
+                            l.line.para_id == hit.paragraph
+                                && local_y >= l.y
+                                && local_y <= l.y + l.line.height
+                        }) {
+                            self.doc.selection = Selection {
+                                anchor: DocPos::body(hit.paragraph, pl.line.byte_start),
+                                head: DocPos::body(hit.paragraph, pl.line.byte_end),
+                            };
+                        }
+                    }
+                    2 => self.select_paragraph(hit.paragraph),
+                    _ => self.handle_ribbon_command(RibbonCommand::SelectAll),
+                }
+            } else {
+                match clicks {
+                    2 => {
+                        self.select_word_at(hit);
+                        if !self.doc.selection.is_collapsed() {
+                            self.show_mini_toolbar = true;
+                            self.mini_toolbar_pos = (x, y);
+                        }
+                    }
+                    3 => {
+                        self.select_paragraph(hit.paragraph);
+                        if !self.doc.selection.is_collapsed() {
+                            self.show_mini_toolbar = true;
+                            self.mini_toolbar_pos = (x, y);
+                        }
+                    }
+                    _ => {
+                        self.update_selection_head(hit, mods.shift);
+                        if !mods.shift {
+                            self.step_out_beside(index, local_x);
+                        }
+                        self.drag_mode = DragMode::SelectText;
+                    }
+                }
+            }
         }
     }
 
@@ -2643,7 +2977,7 @@ impl AppController {
         self.active_popover = None;
         self.show_mini_toolbar = false;
         self.keytips_active = false;
-        if self.backstage_open || self.modal_dialog.is_some() {
+        if self.backstage_open || self.modal_dialog.is_some() || self.form.is_some() {
             return;
         }
         let frame = build_word_ui_frame(self);
@@ -2656,43 +2990,45 @@ impl AppController {
             _ => None,
         });
         if let Some(object) = object {
-            self.select_object(object);
+            let selected = match object {
+                ObjectRef::Float(id) => self.selected_floats().contains(&id),
+                other => self.selected_object() == Some(other),
+            };
+            if !selected {
+                match object {
+                    ObjectRef::Float(id) => self.pick_object(id),
+                    other => self.select_object(other),
+                }
+            }
             self.context_menu = Some(ContextMenuState {
                 x,
                 y,
                 spell_target: None,
                 in_table: false,
+                several_cells: false,
                 object: Some(object),
             });
             return;
         }
         self.deselect_object();
-        let dpi = self.effective_dpi();
-        let mut page_top_px = frame.canvas_rect.y + Self::PAGE_GAP_PX - self.scroll_y_px;
-        let mut hit_pos: Option<DocPos> = None;
-        for page in &self.layout.pages {
-            let pw = page.width.to_px_f32(dpi);
-            let ph = page.height.to_px_f32(dpi);
-            let page_left_px = frame.canvas_rect.x + ((frame.canvas_rect.w - pw) * 0.5).max(20.0);
-            if y >= page_top_px && y <= page_top_px + ph {
-                let local_x = Twip::from_px_f32((x - page_left_px).max(0.0), dpi);
-                let local_y = Twip::from_px_f32((y - page_top_px).max(0.0), dpi);
-                let point = PointTwip {
-                    x: local_x,
-                    y: local_y,
-                };
-                hit_pos = if self.editing_header_footer {
-                    self.margin_text_at(page.page_index, point)
-                } else {
-                    self.layout.hit_test(page.page_index, point)
-                };
-                break;
+        let hit_pos = self.page_point(x, y).and_then(|(page, at)| {
+            if self.editing_header_footer {
+                self.margin_text_at(page, at)
+            } else {
+                self.layout.hit_test(page, at)
             }
-            page_top_px += ph + Self::PAGE_GAP_PX;
-        }
+        });
 
         let mut spell_target = None;
-        if let Some(pos) = hit_pos {
+        let at = self.page_point(x, y);
+        let in_selection = self
+            .equation()
+            .is_some_and(|(e, _)| !e.cursor.range().is_empty());
+        if let Some((page, at)) = at
+            && (in_selection && self.equation_covers(page, at)
+                || self.press_on_equation(page, at, 1, false))
+        {
+        } else if let Some(pos) = hit_pos {
             // If user didn't already select text, move caret to right-click location
             if self.doc.selection.is_collapsed() {
                 self.doc.selection = Selection::caret(pos);
@@ -2726,46 +3062,46 @@ impl AppController {
             y,
             spell_target,
             in_table,
+            several_cells: self.cell_block().is_some(),
             object: None,
         });
     }
 
     fn handle_pointer_move(&mut self, x: f32, y: f32) {
         match self.drag_mode {
-            DragMode::None => {}
+            DragMode::None | DragMode::Margin(_) => {}
             DragMode::Field(id) => self.drag_in_field(id, x),
+            DragMode::Equation => self.drag_in_equation(x, y),
             DragMode::FileList { top, height } => self.drag_file_list(y, top, height),
-            DragMode::SelectText => {
-                let frame = build_word_ui_frame(self);
+            DragMode::SelectBlock(start) => {
                 let dpi = self.effective_dpi();
-                let mut page_top_px = frame.canvas_rect.y + Self::PAGE_GAP_PX - self.scroll_y_px;
-                for page in &self.layout.pages {
-                    let pw = page.width.to_px_f32(dpi);
-                    let ph = page.height.to_px_f32(dpi);
-                    let page_left_px =
-                        frame.canvas_rect.x + ((frame.canvas_rect.w - pw) * 0.5).max(20.0);
-                    if y >= page_top_px && y <= page_top_px + ph {
-                        let local_x = Twip::from_px_f32((x - page_left_px).max(0.0), dpi);
-                        let local_y = Twip::from_px_f32((y - page_top_px).max(0.0), dpi);
-                        let point = PointTwip {
-                            x: local_x,
-                            y: local_y,
-                        };
-                        let index = page.page_index;
-                        let hit = if self.editing_header_footer {
-                            let anchor = self.doc.selection.anchor.paragraph;
-                            let hit = self.layout.hit_test_margins(index, point);
-                            hit.filter(|p| p.paragraph == anchor)
-                        } else {
-                            self.layout.hit_test(index, point)
-                        };
-                        if let Some(hit) = hit {
-                            self.doc.selection.head = hit;
-                        }
-                        break;
-                    }
-                    page_top_px += ph + Self::PAGE_GAP_PX;
+                let pages = self.page_rects();
+                let page = pages.iter().find(|(index, _)| *index == start.page);
+                if let Some((_, [left, top, ..])) = page.copied() {
+                    let to = PointTwip {
+                        x: Twip::from_px_f32(x - left, dpi),
+                        y: Twip::from_px_f32(y - top, dpi),
+                    };
+                    self.select_block(start, to);
                 }
+            }
+            DragMode::SelectText => {
+                if let Some((index, point)) = self.page_point(x, y) {
+                    let anchor = self.doc.selection.anchor.paragraph;
+                    let hit = if let Some(id) = self.text_object() {
+                        self.layout.hit_test_object(index, id, point)
+                    } else if self.editing_header_footer {
+                        let hit = self.layout.hit_test_margins(index, point);
+                        let story = self.doc.story_paragraph_ids(anchor);
+                        hit.filter(|p| story.contains(&p.paragraph))
+                    } else {
+                        self.layout.hit_test(index, point)
+                    };
+                    if let Some(hit) = hit {
+                        self.doc.selection.head = hit;
+                    }
+                }
+                self.add_to_marked();
             }
             DragMode::RulerFirstLine { last_x } => {
                 let dx_px = x - last_x;
@@ -2800,10 +3136,22 @@ impl AppController {
             DragMode::Scrollbar { canvas_top } => {
                 self.update_scroll_from_pointer_y(y, canvas_top);
             }
+            DragMode::SideScroll => self.update_scroll_from_pointer_x(x),
+            DragMode::SplitBar => self.drag_split_bar(y),
+            // The line at the pointer shows where it goes.
             DragMode::ZoomSlider { slider_x } => {
                 self.update_zoom_from_slider_x(x, slider_x);
             }
             DragMode::Object(_) => self.update_object_drag(x, y),
+            DragMode::Draw(drag) => self.continue_drawing(drag, x, y),
+            DragMode::TableTool => self.continue_table_stroke(x, y),
+            DragMode::Ink => self.continue_ink(x, y),
+            DragMode::Outline => self.drag_outline(x, y),
+            DragMode::ShapeHandle => {
+                if let Some(drag) = self.handle_drag.clone() {
+                    self.drag_shape_handle(&drag, x, y);
+                }
+            }
             DragMode::TableResizeCol {
                 table_id,
                 col_idx,
@@ -2964,7 +3312,7 @@ impl AppController {
         true
     }
 
-    fn select_word_at(&mut self, pos: DocPos) {
+    pub(crate) fn select_word_at(&mut self, pos: DocPos) {
         let Some(p) = self.doc.paragraph(pos.paragraph) else {
             return;
         };
@@ -2985,7 +3333,7 @@ impl AppController {
         };
     }
 
-    fn select_paragraph(&mut self, para: kata_primitives::NodeId) {
+    pub(crate) fn select_paragraph(&mut self, para: kata_primitives::NodeId) {
         let len = self
             .doc
             .paragraph(para)
@@ -2994,6 +3342,24 @@ impl AppController {
             anchor: DocPos::body(para, 0),
             head: DocPos::body(para, len),
         };
+    }
+
+    /// The tab of the ribbon to show. One for tables, pictures or equations goes away with them.
+    pub fn shown_tab(&self) -> RibbonTab {
+        let here = match self.active_tab {
+            RibbonTab::TableDesign | RibbonTab::TableLayout => {
+                let para = self.doc.selection.head.paragraph;
+                self.find_containing_table(para).is_some()
+            }
+            RibbonTab::Equation => self.in_equation(),
+            RibbonTab::Outlining => self.view_mode == ViewMode::Outline,
+            tab => !self.is_hidden_tab(tab),
+        };
+        if here {
+            self.active_tab
+        } else {
+            self.first_tab()
+        }
     }
 
     pub(crate) fn update_selection_head(&mut self, pos: DocPos, extend: bool) {
@@ -3016,19 +3382,17 @@ impl AppController {
     fn run_ribbon_command(&mut self, cmd: RibbonCommand) {
         match cmd {
             RibbonCommand::Undo => {
-                if let Ok(true) = self.doc.undo() {
-                    self.dirty_since_save = true;
+                if self.step_in_history(|doc| matches!(doc.undo(), Ok(true))) {
                     self.status_message = None;
-                    self.relayout();
                 }
             }
             RibbonCommand::Redo => {
-                if let Ok(true) = self.doc.redo() {
-                    self.dirty_since_save = true;
+                if self.step_in_history(|doc| matches!(doc.redo(), Ok(true))) {
                     self.status_message = None;
-                    self.relayout();
                 }
             }
+            RibbonCommand::ToggleBold if self.toggle_math_look(true) => {}
+            RibbonCommand::ToggleItalic if self.toggle_math_look(false) => {}
             RibbonCommand::ToggleBold => self.toggle_run_format(|cur, delta| {
                 delta.bold = if cur.bold {
                     ToggleProp::ForceOff
@@ -3092,37 +3456,25 @@ impl AppController {
                 });
             }
             RibbonCommand::ClearDirectCharFormat => {
-                let sel = self.doc.selection;
-                let one_paragraph = sel.anchor.paragraph == sel.head.paragraph;
-                let paras = self.selected_paragraphs();
-                let head_first = paras.first() == Some(&sel.head.paragraph);
-                let (first, last) = if head_first {
-                    (sel.head, sel.anchor)
-                } else {
-                    (sel.anchor, sel.head)
-                };
-                let ops = paras
-                    .into_iter()
-                    .filter_map(|para| {
-                        let len = self.doc.paragraph(para)?.logical_len();
-                        let (start, end) = if sel.is_collapsed() {
-                            (0, len)
-                        } else if one_paragraph {
-                            let (a, b) = (first.byte_offset, last.byte_offset);
-                            (a.min(b), a.max(b))
-                        } else if para == first.paragraph {
-                            (first.byte_offset, len)
-                        } else if para == last.paragraph {
-                            (0, last.byte_offset)
-                        } else {
-                            (0, len)
+                if self.doc.selection.is_collapsed() {
+                    let para = self.doc.selection.head.paragraph;
+                    let end = self
+                        .doc
+                        .paragraph(para)
+                        .map_or(0, kata_model::Paragraph::logical_len);
+                    if end > 0 {
+                        let op = DocOp::ClearDirectRunFormat {
+                            para,
+                            start: 0,
+                            end,
                         };
-                        (start < end).then_some(DocOp::ClearDirectRunFormat { para, start, end })
-                    })
-                    .collect::<Vec<_>>();
-                if !ops.is_empty() {
-                    self.commit_tx(Transaction::new("Clear Direct Character Formatting", ops));
+                        self.commit_tx(Transaction::new("Clear Direct Formatting", vec![op]));
+                    }
+                    return;
                 }
+                self.edit_ranges("Clear Direct Formatting", |(para, start, end)| {
+                    DocOp::ClearDirectRunFormat { para, start, end }
+                });
             }
             RibbonCommand::ClearDirectParaFormat => {
                 let paras = self.selected_paragraphs().into_iter();
@@ -3133,14 +3485,31 @@ impl AppController {
                 ));
             }
             RibbonCommand::InsertPageBreak => self.insert_page_break(),
-            RibbonCommand::Cut if self.selected_float.is_some() => self.copy_selected_float(true),
-            RibbonCommand::Copy if self.selected_float.is_some() => self.copy_selected_float(false),
+            RibbonCommand::Cut if self.whole_float_selected() => self.copy_selected_float(true),
+            RibbonCommand::Copy if self.whole_float_selected() => self.copy_selected_float(false),
+            // Without a selection there is nothing to cut or copy.
+            RibbonCommand::Cut if self.copy_from_equation(true) => {}
+            RibbonCommand::Copy if self.copy_from_equation(false) => {}
+            RibbonCommand::Cut | RibbonCommand::Copy if self.doc.selection.is_collapsed() => {}
+            RibbonCommand::Cut if self.chosen_control().is_some() => {
+                let id = self.chosen_control();
+                self.handle_ribbon_command(RibbonCommand::Copy);
+                self.delete_control(id.unwrap_or_default());
+            }
             RibbonCommand::Cut => {
                 self.handle_ribbon_command(RibbonCommand::Copy);
-                self.handle_backspace(0);
+                let whole = self
+                    .cell_block()
+                    .is_some_and(|(id, b)| b == self.doc.tables[&id].whole());
+                if whole {
+                    self.delete_table();
+                } else {
+                    self.handle_delete();
+                }
             }
             RibbonCommand::SelectAll => {
-                let ids = self.doc.all_editable_paragraph_ids();
+                let here = self.doc.selection.head.paragraph;
+                let ids = self.doc.story_paragraph_ids(here);
                 if let (Some(&first), Some(&last)) = (ids.first(), ids.last()) {
                     let end_len = self
                         .doc
@@ -3153,14 +3522,46 @@ impl AppController {
                 }
             }
             RibbonCommand::Copy => {
-                if let Some(bundle) = ClipboardBundle::from_selection(&self.doc, self.doc.selection)
-                {
+                let marked = self.marked_ranges();
+                let bundle = if marked.is_empty() {
+                    self.copied_selection()
+                } else {
+                    Some(ClipboardBundle::from_ranges(&self.doc, &marked))
+                };
+                let cells = self.packed_cells();
+                let bundle = cells.as_ref().map_or(bundle, |c| {
+                    let table = self.doc.excerpt_of_table(c.table.clone());
+                    Some(ClipboardBundle::from_excerpt(table))
+                });
+                if let Some(bundle) = bundle {
                     self.store_clipboard(bundle);
+                    self.copied_cells = cells;
                 }
             }
             RibbonCommand::Paste(mode) => {
-                self.selected_float = None;
-                let bundle = match self.paste_source() {
+                let source = self.paste_source();
+                if let PasteSource::Bundle(b) = &source
+                    && self.paste_in_equation(&b.plain_text)
+                {
+                    return;
+                }
+                let own = match &source {
+                    PasteSource::Bundle(b) => self.clipboard.as_ref() == Some(b),
+                    PasteSource::Nothing => true,
+                    PasteSource::Picture(_) => false,
+                };
+                if own && !self.copied_objects.is_empty() && mode != PasteMode::KeepTextOnly {
+                    self.paste_objects();
+                    return;
+                }
+                if own && self.copied_cells.is_some() && mode != PasteMode::KeepTextOnly {
+                    self.paste_cells();
+                    return;
+                }
+                if self.whole_float_selected() {
+                    self.deselect_object();
+                }
+                let bundle = match source {
                     PasteSource::Bundle(b) => Some(b),
                     PasteSource::Picture(png) => {
                         self.insert_picture_bytes(png, "Pasted picture");
@@ -3179,33 +3580,12 @@ impl AppController {
                 self.zoom_percent = z.clamp(10, 500);
             }
             RibbonCommand::SetTheme(t) => self.theme = t,
-            RibbonCommand::SetViewMode(m) => self.view_mode = m,
+            RibbonCommand::SetViewMode(m) => self.set_view(m),
             RibbonCommand::SelectTab(tab) => self.active_tab = tab,
             RibbonCommand::InsertTable { rows, cols } => {
-                let para = self.doc.selection.head.paragraph;
-                let (sec_idx, blk_idx) = self
-                    .doc
-                    .find_paragraph_location(para)
-                    .map_or((0, self.doc.sections[0].blocks.len()), |(s, b)| (s, b + 1));
-                if let Ok(tid) =
-                    self.doc
-                        .insert_table_grid(sec_idx, blk_idx, rows, cols, Vec::new())
-                {
-                    // Always guarantee an editable paragraph directly below the table (just like Word!)
-                    let _ = self.ensure_paragraph_after_table(tid);
-                    if let Some(Block::Paragraph(first_cell_p)) = self
-                        .doc
-                        .tables
-                        .get(&tid)
-                        .and_then(|t| t.rows.first())
-                        .and_then(|r| r.cells.first())
-                        .and_then(|c| c.blocks.first())
-                        .copied()
-                    {
-                        self.doc.selection = Selection::caret(DocPos::body(first_cell_p, 0));
-                    }
-                    self.edited();
-                }
+                let texts = vec![vec![String::new(); cols]; rows];
+                let made = self.make_table(&texts, self.room_for_table());
+                self.insert_table("Insert Table", made.table, made.paragraphs, None);
             }
             RibbonCommand::ToggleBullets => self.toggle_list_by_id(1),
             RibbonCommand::ToggleNumbering => self.toggle_list_by_id(2),
@@ -3227,14 +3607,10 @@ impl AppController {
                 ));
             }
             RibbonCommand::AcceptAllChanges => {
-                if self.doc.accept_revisions(None).is_ok() {
-                    self.edited();
-                }
+                self.settle_all_changes(true, false);
             }
             RibbonCommand::RejectAllChanges => {
-                if self.doc.reject_revisions(None).is_ok() {
-                    self.edited();
-                }
+                self.settle_all_changes(false, false);
             }
             RibbonCommand::AddComment { author, text } => {
                 let sel = self.doc.selection;
@@ -3273,6 +3649,8 @@ impl AppController {
                 ));
             }
             RibbonCommand::SelectFloat(fid) => {
+                self.also_selected.clear();
+                self.inside_group = false;
                 self.selected_float = fid;
                 self.leave_picture_tab();
             }
@@ -3300,56 +3678,12 @@ impl AppController {
             return;
         }
 
-        if sel.anchor.paragraph == sel.head.paragraph {
-            let para = sel.head.paragraph;
-            let lo = sel.anchor.byte_offset.min(sel.head.byte_offset);
-            let hi = sel.anchor.byte_offset.max(sel.head.byte_offset);
-            self.commit_tx(Transaction::new(
-                "Format Run",
-                vec![DocOp::FormatRange {
-                    para,
-                    start: lo,
-                    end: hi,
-                    delta,
-                }],
-            ));
-            return;
-        }
-
-        // Multi-paragraph / multi-cell selection: format every spanned paragraph atomically!
-        let ids = self.doc.all_editable_paragraph_ids();
-        let Some(ia) = ids.iter().position(|&id| id == sel.anchor.paragraph) else {
-            return;
-        };
-        let Some(ih) = ids.iter().position(|&id| id == sel.head.paragraph) else {
-            return;
-        };
-        let (s_idx, s_off, e_idx, e_off) = if ia <= ih {
-            (ia, sel.anchor.byte_offset, ih, sel.head.byte_offset)
-        } else {
-            (ih, sel.head.byte_offset, ia, sel.anchor.byte_offset)
-        };
-        let mut ops = Vec::new();
-        for (k, &pid) in ids[s_idx..=e_idx].iter().enumerate() {
-            let abs = s_idx + k;
-            let plen = self
-                .doc
-                .paragraph(pid)
-                .map_or(0, kata_model::Paragraph::logical_len);
-            let lo = if abs == s_idx { s_off } else { 0 };
-            let hi = if abs == e_idx { e_off } else { plen };
-            if lo < hi {
-                ops.push(DocOp::FormatRange {
-                    para: pid,
-                    start: lo,
-                    end: hi,
-                    delta: delta.clone(),
-                });
-            }
-        }
-        if !ops.is_empty() {
-            self.commit_tx(Transaction::new("Format Multi-Paragraph Selection", ops));
-        }
+        self.edit_ranges("Format Run", |(para, start, end)| DocOp::FormatRange {
+            para,
+            start,
+            end,
+            delta: delta.clone(),
+        });
     }
 
     /// Exports a localized `accesskit::TreeUpdate` describing Ribbon controls and active paragraph (`TC-UI-006`).
@@ -3430,7 +3764,7 @@ impl AppController {
     pub fn render_frame_rgba(&self, renderer: &mut CpuPageRenderer) -> RgbaImage {
         let pal = WordPalette::for_theme(self.theme);
         let frame = build_word_ui_frame(self);
-        let page_draws = self.visible_page_draws(&frame.canvas_rect);
+        let page_draws = self.visible_page_draws();
 
         renderer.render_viewport_with_media_to_rgba(
             self.viewport_width,
@@ -3454,7 +3788,7 @@ impl AppController {
     ) -> (Vec<crate::widgets::HitTarget>, crate::widgets::UiRect) {
         let pal = WordPalette::for_theme(self.theme);
         let frame = build_word_ui_frame(self);
-        let page_draws = self.visible_page_draws(&frame.canvas_rect);
+        let page_draws = self.visible_page_draws();
 
         renderer.render_viewport_with_media_into_xrgb(
             self.viewport_width,
@@ -3478,32 +3812,41 @@ impl AppController {
         }
     }
 
-    fn visible_page_draws(
-        &self,
-        canvas_rect: &crate::widgets::UiRect,
-    ) -> Vec<(&kata_layout::PageDisplayList, f32, f32, f32)> {
-        let dpi = self.effective_dpi();
-        let mut page_draws: Vec<(&kata_layout::PageDisplayList, f32, f32, f32)> = Vec::new();
+    pub fn visible_page_draws(&self) -> Vec<PagePlace<'_>> {
+        let mut out = Vec::new();
         if let Some(panel) = self.print.as_ref().filter(|_| self.backstage_open) {
             let (vw, vh) = (self.viewport_width as f32, self.viewport_height as f32);
             for (n, x, y, dpi) in panel.preview(vw, vh).map_or_else(Vec::new, |p| p.pages) {
-                page_draws.push((&panel.layout.pages[n].display_list, x, y, dpi));
+                out.push(PagePlace {
+                    page: &panel.layout.pages[n].display_list,
+                    x,
+                    y,
+                    dpi,
+                    clip: None,
+                });
             }
         }
-        if !self.backstage_open {
-            let canvas_top = canvas_rect.y;
-            let canvas_bottom = canvas_rect.y + canvas_rect.h;
-            let mut page_y = canvas_top + Self::PAGE_GAP_PX - self.scroll_y_px;
-            for page in &self.layout.pages {
-                let pw = page.width.to_px_f32(dpi);
-                let ph = page.height.to_px_f32(dpi);
-                let px = canvas_rect.x + ((canvas_rect.w - pw) * 0.5).max(20.0);
-                if page_y + ph >= canvas_top && page_y <= canvas_bottom {
-                    page_draws.push((&page.display_list, px, page_y, dpi));
+        if self.backstage_open {
+            return out;
+        }
+        out.extend(self.thumb_draws());
+        let dpi = self.effective_dpi();
+        for part in self.page_parts() {
+            let c = part.canvas;
+            for (page, rect) in self.layout.pages.iter().zip(self.rects_in(&part)) {
+                let [x, y, w, h] = rect;
+                if c.shows(rect) {
+                    let inside = x >= c.x && y >= c.y && x + w <= c.x + c.w && y + h <= c.y + c.h;
+                    out.push(PagePlace {
+                        page: &page.display_list,
+                        x,
+                        y,
+                        dpi,
+                        clip: (!inside).then_some([c.x, c.y, c.w, c.h]),
+                    });
                 }
-                page_y += ph + Self::PAGE_GAP_PX;
             }
         }
-        page_draws
+        out
     }
 }

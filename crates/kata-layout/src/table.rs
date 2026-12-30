@@ -1,18 +1,17 @@
-use std::collections::BTreeMap;
-
 use kata_model::{
-    Block, BorderSpec, BorderStyle, CellBorders, CellMargins, CellVerticalAlign, Document,
-    ListCounterEvaluator, Table, TableAutoFit, TableCell, VMerge, resolve_border_conflict,
+    Block, BorderSpec, BorderStyle, CellBorders, CellDirection, CellMargins, CellVerticalAlign,
+    ChangeShown, Document, ListCounterEvaluator, ObjectTransform, RevisionKind, Table, TableAlign,
+    TableAutoFit, TableCell, Theme, VMerge, resolve_border_conflict,
 };
 use kata_primitives::{Color, NodeId, RectTwip, Twip};
 use serde::{Deserialize, Serialize};
 
 use crate::display::DrawCommand;
 use crate::fonts::FontDatabase;
+use crate::objects::PlacedText;
 use crate::paginator::{PlacedLine, emit_placed_line_commands};
 use crate::paragraph::{FieldEvalContext, LineBox, ParagraphLayouter};
 
-/// Laid-out single cell inside a table row.
 /// The margins that apply to a cell.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sides {
@@ -52,6 +51,10 @@ struct CellContents {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaidOutCell {
+    /// Its place in the row of the document.
+    #[serde(default)]
+    pub index: usize,
+    /// Counted from the left, also in tables that run from right to left.
     pub grid_col: usize,
     pub grid_span: u16,
     pub v_merge: VMerge,
@@ -61,6 +64,12 @@ pub struct LaidOutCell {
     pub shading: Option<Color>,
     pub borders: CellBorders,
     pub v_align: CellVerticalAlign,
+    #[serde(default)]
+    pub diagonals: [Option<BorderSpec>; 2],
+    #[serde(default)]
+    pub direction: CellDirection,
+    #[serde(default)]
+    pub spacer: bool,
     /// Flattened visual lines belonging to paragraphs in this cell.
     pub lines: Vec<CellLine>,
     /// Nested laid-out tables inside this cell (`TC-TBL-002`).
@@ -76,6 +85,9 @@ pub struct LaidOutRow {
     pub row_index: usize,
     pub is_header: bool,
     pub cant_split: bool,
+    /// Text that does not fit is cut off.
+    #[serde(default)]
+    pub exact: bool,
     pub height: Twip,
     pub cells: Vec<LaidOutCell>,
 }
@@ -99,10 +111,10 @@ impl LaidOutTable {
             .fold(Twip::ZERO, |a, b| a + b)
     }
 
-    /// Distance from the top of a cell to its contents, for the rows shown on one page.
-    fn content_offset(&self, cell: &LaidOutCell, rows: &[usize], position: usize) -> Twip {
+    /// The height of a cell in the rows shown on one page.
+    fn shown_height(&self, cell: &LaidOutCell, rows: &[usize], position: usize) -> Twip {
         let mut height = self.rows[rows[position]].height;
-        if cell.v_merge == VMerge::Restart {
+        if cell.v_merge != VMerge::None {
             // Centre in all of the merged rows, not just the first.
             for row in &rows[position + 1..] {
                 let row = &self.rows[*row];
@@ -113,15 +125,182 @@ impl LaidOutTable {
                 height += row.height;
             }
         }
-        let inner = (height - cell.margins.top - cell.margins.bottom).max_zero();
-        let free = (inner - cell.content_height).max_zero();
-        cell.margins.top
-            + match cell.v_align {
-                CellVerticalAlign::Top => Twip::ZERO,
-                CellVerticalAlign::Center => Twip(free.0 / 2),
-                CellVerticalAlign::Bottom => free,
-            }
+        height
     }
+
+    /// Where the contents of a cell go.
+    fn room(&self, cell: &LaidOutCell, rows: &[usize], position: usize, x: Twip, y: Twip) -> Room {
+        let m = cell.margins;
+        let high = (self.shown_height(cell, rows, position) - m.top - m.bottom).max_zero();
+        let wide = (cell.width - m.left - m.right).max_zero();
+        let (left, top) = (x + cell.x_rel + m.left, y + m.top);
+        let (frame, transform) = match cell.direction {
+            CellDirection::Across => (
+                RectTwip::new(left, top, wide, high),
+                ObjectTransform::default(),
+            ),
+            direction => {
+                let degrees = if direction == CellDirection::Down {
+                    90.0
+                } else {
+                    270.0
+                };
+                let shift = Twip((wide.0 - high.0) / 2);
+                (
+                    RectTwip::new(left + shift, top - shift, high, wide),
+                    ObjectTransform::default().with_degrees(degrees),
+                )
+            }
+        };
+        let free = (frame.height - cell.content_height).max_zero();
+        let down = match cell.v_align {
+            CellVerticalAlign::Top => Twip::ZERO,
+            CellVerticalAlign::Center => Twip(free.0 / 2),
+            CellVerticalAlign::Bottom => free,
+        };
+        Room {
+            frame,
+            transform,
+            top: frame.y + down,
+        }
+    }
+
+    /// The cells shown on a page. One that is merged over rows is there once.
+    pub fn placed_cells(&self, rows: &[usize], x: Twip, y: Twip) -> Vec<PlacedCell> {
+        let mut top = y;
+        let mut placed = Vec::new();
+        for (position, &r) in rows.iter().enumerate() {
+            for cell in &self.rows[r].cells {
+                if (cell.v_merge == VMerge::Continue && position > 0) || cell.spacer {
+                    continue;
+                }
+                let height = self.shown_height(cell, rows, position);
+                placed.push(PlacedCell {
+                    row: r,
+                    cell: cell.index,
+                    rect: RectTwip::new(x + cell.x_rel, top, cell.width, height),
+                });
+            }
+            top += self.rows[r].height;
+        }
+        placed
+    }
+
+    /// All lines of the grid between or around cells, also those that do not show.
+    pub fn edges(&self, rows: &[usize], x: Twip, y: Twip, theme: &Theme) -> Vec<Edge> {
+        let columns = self.col_widths.len();
+        let mut lefts = vec![x];
+        for w in &self.col_widths {
+            lefts.push(lefts[lefts.len() - 1] + *w);
+        }
+        let mut tops = vec![y];
+        for &r in rows {
+            tops.push(tops[tops.len() - 1] + self.rows[r].height);
+        }
+        // Which cell covers a column of a row.
+        let owners: Vec<Vec<Option<&LaidOutCell>>> = rows
+            .iter()
+            .map(|&r| {
+                let mut row = vec![None; columns];
+                for cell in &self.rows[r].cells {
+                    let end = cell.grid_col + usize::from(cell.grid_span.max(1));
+                    for slot in &mut row[cell.grid_col.min(columns)..end.min(columns)] {
+                        *slot = Some(cell);
+                    }
+                }
+                row
+            })
+            .collect();
+        let at = |row: usize, col: usize| owners.get(row).and_then(|r| r.get(col)).copied()?;
+        let visible = |a: Option<&LaidOutCell>, b: Option<&LaidOutCell>| {
+            a.is_some_and(|c| !c.spacer) || b.is_some_and(|c| !c.spacer)
+        };
+        let mut edges: Vec<Edge> = Vec::new();
+        // Columns of tables in PDF files are found by where these lines end, so those of one row
+        // only become one line below or above a wide cell.
+        let mut add = |from: (Twip, Twip),
+                       to: (Twip, Twip),
+                       border: Option<BorderSpec>,
+                       on: bool| {
+            match edges.last_mut() {
+                Some(last) if on && last.to == from && last.border == border => last.to = to,
+                _ => edges.push(Edge { from, to, border }),
+            }
+        };
+        let cut_above = rows.first().is_some_and(|r| *r > 0);
+        let cut_below = rows.last().is_some_and(|r| r + 1 < self.rows.len());
+        for (k, y) in tops.iter().enumerate().take(rows.len() + 1) {
+            for col in 0..columns {
+                let above = k.checked_sub(1).and_then(|r| at(r, col));
+                let below = at(k, col);
+                let merged =
+                    above.is_some() && below.is_some_and(|c| c.v_merge == VMerge::Continue);
+                if merged || !visible(above, below) {
+                    continue;
+                }
+                let own = above.and_then(|c| c.borders.bottom.as_ref());
+                let next = below.and_then(|c| c.borders.top.as_ref());
+                // A table that goes on is closed at the end of the page.
+                let own = own.or_else(|| {
+                    above
+                        .filter(|_| k == rows.len() && cut_below)
+                        .and_then(|c| c.borders.top.as_ref())
+                });
+                let next = next.or_else(|| {
+                    below
+                        .filter(|_| k == 0 && cut_above)
+                        .and_then(|c| c.borders.bottom.as_ref())
+                });
+                let border = resolve_border_conflict(own, next, theme);
+                // Within a cell on both sides.
+                let begins = |c: Option<&LaidOutCell>| c.is_none_or(|c| c.grid_col == col);
+                let on = !begins(above) && !begins(below)
+                    || (above.is_none() || below.is_none()) && !begins(above.or(below));
+                add((lefts[col], *y), (lefts[col + 1], *y), border, on);
+            }
+        }
+        for (col, x) in lefts.iter().enumerate().take(columns + 1) {
+            for row in 0..rows.len() {
+                let left = col.checked_sub(1).and_then(|c| at(row, c));
+                let right = at(row, col);
+                let same = matches!((left, right), (Some(a), Some(b)) if std::ptr::eq(a, b));
+                if same || !visible(left, right) {
+                    continue;
+                }
+                let border = resolve_border_conflict(
+                    left.and_then(|c| c.borders.right.as_ref()),
+                    right.and_then(|c| c.borders.left.as_ref()),
+                    theme,
+                );
+                add((*x, tops[row]), (*x, tops[row + 1]), border, false);
+            }
+        }
+        edges
+    }
+}
+
+/// Room for the contents of a cell, before it is turned.
+struct Room {
+    frame: RectTwip,
+    transform: ObjectTransform,
+    /// Where the first line begins.
+    top: Twip,
+}
+
+/// A line of the grid of a table on the page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: (Twip, Twip),
+    pub to: (Twip, Twip),
+    pub border: Option<BorderSpec>,
+}
+
+/// A cell on the page, by row and place in the row.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedCell {
+    pub row: usize,
+    pub cell: usize,
+    pub rect: RectTwip,
 }
 
 /// Placed table slice on a concrete page (supports cross-page splits & repeating headers — `TC-TBL-003`).
@@ -139,6 +318,11 @@ pub struct PlacedTableSlice {
     pub row_heights: Vec<Twip>,
     pub repeated_header_rows: usize,
     pub is_continuation: bool,
+    #[serde(default)]
+    pub cells: Vec<PlacedCell>,
+    /// Lines of the grid without a border.
+    #[serde(default)]
+    pub bare: Vec<Edge>,
 }
 
 pub struct TableLayouter;
@@ -208,7 +392,7 @@ impl TableLayouter {
             let mut cells = Vec::with_capacity(row.cells.len());
             let mut max_row_h = row.height.unwrap_or(Twip(260)).max(Twip(180));
 
-            for cell in &row.cells {
+            for (index, cell) in row.cells.iter().enumerate() {
                 let span = usize::from(cell.grid_span.max(1));
                 let start_col = cursor_col.min(col_count.saturating_sub(1));
                 let end_col = (start_col + span).min(col_count);
@@ -221,8 +405,8 @@ impl TableLayouter {
                 let mut resolved_shading = None;
                 let mut borders = CellBorders::default();
                 if let Some(ts) = table_style {
-                    let cs =
-                        ts.resolve_cell(r_idx, row_count, start_col, col_count, flags, &doc.theme);
+                    let col = kata_model::table_style::style_column(start_col..end_col, col_count);
+                    let cs = ts.resolve_cell(r_idx, row_count, col, col_count, flags, &doc.theme);
                     resolved_shading = cs.shading;
                     borders.merge_from(&cs.borders);
                 }
@@ -233,23 +417,42 @@ impl TableLayouter {
                     (row_count, col_count),
                 ));
                 if let Some(sh) = &cell.shading {
-                    resolved_shading = Some(sh.resolve(&doc.theme, Color::TRANSPARENT));
+                    let color = sh.resolve(&doc.theme, Color::TRANSPARENT);
+                    resolved_shading = Some(color).filter(|c| c.a > 0);
+                }
+                let change = row.revision.as_ref();
+                match change.filter(|r| doc.change_shown(r) == ChangeShown::Marked) {
+                    Some(r) if r.kind == RevisionKind::Insert => {
+                        resolved_shading = Some(Color::rgb(0xDC, 0xEE, 0xFA));
+                    }
+                    Some(_) => resolved_shading = Some(Color::rgb(0xFA, 0xDC, 0xE4)),
+                    None => {}
                 }
                 borders.merge_from(&cell.borders);
 
-                let contents = if cell.v_merge == VMerge::Continue {
+                let turned = cell.direction != CellDirection::Across;
+                // Turned lines are as long as the cell is high.
+                let line_w = if turned {
+                    let own = row.height.map(|h| h - margins.top - margins.bottom);
+                    let natural = || natural_width(doc, cell, fonts).min(MOST_TURNED);
+                    own.unwrap_or_else(natural).max(Twip(240))
+                } else {
+                    inner_w
+                };
+                let contents = if cell.v_merge == VMerge::Continue || cell.spacer {
                     CellContents::default()
                 } else {
-                    Self::layout_cell(doc, cell, fonts, inner_w, depth, lists)
+                    Self::layout_cell(doc, cell, fonts, line_w, depth, lists)
                 };
-                let content_h = contents.height;
+                let content_h = if turned { line_w } else { contents.height };
 
                 let cell_nat_h = (content_h + margins.top + margins.bottom).max(Twip(220));
-                if cell.v_merge == VMerge::None && cell_nat_h > max_row_h {
+                if cell.v_merge == VMerge::None && !row.exact && cell_nat_h > max_row_h {
                     max_row_h = cell_nat_h;
                 }
 
                 cells.push(LaidOutCell {
+                    index,
                     grid_col: start_col,
                     grid_span: cell.grid_span,
                     v_merge: cell.v_merge,
@@ -259,6 +462,9 @@ impl TableLayouter {
                     shading: resolved_shading,
                     borders,
                     v_align: cell.v_align,
+                    diagonals: cell.diagonals.clone(),
+                    direction: cell.direction,
+                    spacer: cell.spacer,
                     lines: contents.lines,
                     nested_tables: contents.nested_tables,
                     nested_tops: contents.nested_tops,
@@ -273,6 +479,7 @@ impl TableLayouter {
                 row_index: r_idx,
                 is_header: row.is_header,
                 cant_split: row.cant_split,
+                exact: row.exact && row.height.is_some(),
                 height: max_row_h,
                 cells,
             });
@@ -302,16 +509,34 @@ impl TableLayouter {
                     .iter()
                     .map(|row| row.height)
                     .fold(Twip::ZERO, |a, b| a + b);
-                if needed_h > span_h {
+                if needed_h > span_h && !laid_rows[end_r].exact {
                     laid_rows[end_r].height += needed_h - span_h;
                 }
             }
             r += 1;
         }
 
+        let mut col_widths = col_widths;
+        if table.right_to_left {
+            col_widths.reverse();
+            for cell in laid_rows.iter_mut().flat_map(|r| &mut r.cells) {
+                cell.x_rel = total_width - cell.x_rel - cell.width;
+                cell.grid_col =
+                    col_count.saturating_sub(cell.grid_col + usize::from(cell.grid_span.max(1)));
+                std::mem::swap(&mut cell.borders.left, &mut cell.borders.right);
+                std::mem::swap(&mut cell.margins.left, &mut cell.margins.right);
+            }
+        }
+        let free = avail - total_width;
+        let indent = match (table.align, table.right_to_left) {
+            (TableAlign::Left, false) => table.edge_indent(doc),
+            (TableAlign::Center, _) => Twip(free.0 / 2),
+            (TableAlign::Right, false) | (TableAlign::Left, true) => free,
+            (TableAlign::Right, true) => Twip::ZERO,
+        };
         LaidOutTable {
             table_id: table.id,
-            indent: table.edge_indent(doc),
+            indent,
             col_widths,
             total_width,
             rows: laid_rows,
@@ -390,29 +615,45 @@ impl TableLayouter {
 
     /// Collects absolute page-space `(x, y, LineBox)` entries for every paragraph inside the placed
     /// table rows (including nested tables) so mouse hit-testing, caret placement, and selection
-    /// highlights work seamlessly inside table cells.
+    /// highlights work seamlessly inside table cells. Text in turned cells goes to `turned`.
     pub fn collect_rows_placed_lines(
         laid: &LaidOutTable,
         row_indices: &[usize],
         origin_x: Twip,
         origin_y: Twip,
         out_lines: &mut Vec<(Twip, Twip, LineBox)>,
+        turned: &mut Vec<PlacedText>,
     ) -> Twip {
         let mut cur_y = origin_y;
         for (slice_pos, &r_idx) in row_indices.iter().enumerate() {
             let row = &laid.rows[r_idx];
-            let ry = cur_y;
             for cell in &row.cells {
-                let cx = origin_x + cell.x_rel;
-                let top = ry + laid.content_offset(cell, row_indices, slice_pos);
-                let left = cx + cell.margins.left;
+                if cell.lines.is_empty() && cell.nested_tables.is_empty() {
+                    continue;
+                }
+                let room = laid.room(cell, row_indices, slice_pos, origin_x, cur_y);
+                let left = room.frame.x;
+                let mut own = Vec::new();
                 for l in &cell.lines {
-                    out_lines.push((left, top + l.top, l.line.clone()));
+                    own.push((left, room.top + l.top, l.line.clone()));
                 }
                 for (nt, offset) in cell.nested_tables.iter().zip(&cell.nested_tops) {
                     let all_rows: Vec<usize> = (0..nt.rows.len()).collect();
-                    let x = left + nt.indent;
-                    Self::collect_rows_placed_lines(nt, &all_rows, x, top + *offset, out_lines);
+                    let (x, y) = (left + nt.indent, room.top + *offset);
+                    Self::collect_rows_placed_lines(nt, &all_rows, x, y, &mut own, turned);
+                }
+                if cell.direction == CellDirection::Across {
+                    out_lines.extend(own);
+                } else {
+                    let lines = own.into_iter();
+                    turned.push(PlacedText {
+                        float_id: 0,
+                        frame: room.frame,
+                        transform: room.transform,
+                        lines: lines
+                            .map(|(x, y, line)| PlacedLine { x, y, line })
+                            .collect(),
+                    });
                 }
             }
             cur_y += row.height;
@@ -422,8 +663,10 @@ impl TableLayouter {
 
     /// Emits `DrawCommand`s for a slice of rows of `laid` placed at `(origin_x, origin_y)`,
     /// applying OOXML §17.4.40 border conflict resolution across every shared edge (`TC-TBL-006`).
+    #[allow(clippy::too_many_arguments)]
     pub fn emit_rows_display_commands(
         doc: &Document,
+        fonts: &FontDatabase,
         body_rect: RectTwip,
         laid: &LaidOutTable,
         row_indices: &[usize],
@@ -431,146 +674,165 @@ impl TableLayouter {
         origin_y: Twip,
         out_cmds: &mut Vec<DrawCommand>,
     ) -> Twip {
-        let mut cur_y = origin_y;
-        // Track row top Y for vMerge continuation rendering
-        let mut row_tops: BTreeMap<usize, Twip> = BTreeMap::new();
-        for &r_idx in row_indices {
-            row_tops.insert(r_idx, cur_y);
-            cur_y += laid.rows[r_idx].height;
-        }
-        let total_slice_h = cur_y - origin_y;
-
         // Shading goes below everything, as text of merged cells can reach into the next rows.
+        let mut cur_y = origin_y;
         for r_idx in row_indices {
             let row = &laid.rows[*r_idx];
-            for cell in &row.cells {
+            for cell in row.cells.iter().filter(|c| !c.spacer) {
                 if let Some(color) = cell.shading {
                     let x = origin_x + cell.x_rel;
                     out_cmds.push(DrawCommand::FillRect {
-                        rect: RectTwip::new(x, row_tops[r_idx], cell.width, row.height),
+                        rect: RectTwip::new(x, cur_y, cell.width, row.height),
                         color,
                     });
                 }
             }
+            cur_y += row.height;
         }
+        let total_slice_h = cur_y - origin_y;
 
+        cur_y = origin_y;
         for (slice_pos, &r_idx) in row_indices.iter().enumerate() {
             let row = &laid.rows[r_idx];
-            let ry = row_tops[&r_idx];
-            let is_slice_first = slice_pos == 0;
-            let is_slice_last = slice_pos + 1 == row_indices.len();
-
-            for (c_idx, cell) in row.cells.iter().enumerate() {
+            for cell in &row.cells {
+                let height = laid.shown_height(cell, row_indices, slice_pos);
                 let cx = origin_x + cell.x_rel;
-                // Draw cell content (for vMerge::Continue at top of a continuation slice, show continuation cleanly)
-                let top = ry + laid.content_offset(cell, row_indices, slice_pos);
-                let left = cx + cell.margins.left;
+                if cell.v_merge != VMerge::Continue || slice_pos == 0 {
+                    let (l, t, r, b) = (cx, cur_y, cx + cell.width, cur_y + height);
+                    for (line, (y0, y1)) in cell.diagonals.iter().zip([(t, b), (b, t)]) {
+                        if let Some(line) = line {
+                            emit_border_line(l, y0, r, y1, line, &doc.theme, out_cmds);
+                        }
+                    }
+                }
+                if cell.lines.is_empty() && cell.nested_tables.is_empty() {
+                    continue;
+                }
+                let room = laid.room(cell, row_indices, slice_pos, origin_x, cur_y);
+                if row.exact {
+                    let shown = RectTwip::new(cx, cur_y, cell.width, height);
+                    out_cmds.push(DrawCommand::PushClip(shown));
+                }
+                let turned = cell.direction != CellDirection::Across;
+                if turned {
+                    out_cmds.push(DrawCommand::PushTransform {
+                        frame: room.frame,
+                        transform: room.transform,
+                    });
+                }
                 for l in &cell.lines {
                     let placed = PlacedLine {
-                        x: left,
-                        y: top + l.top,
+                        x: room.frame.x,
+                        y: room.top + l.top,
                         line: l.line.clone(),
                     };
-                    emit_placed_line_commands(doc, body_rect, &placed, out_cmds);
+                    emit_placed_line_commands(doc, fonts, body_rect, &placed, out_cmds);
                 }
                 for (nt, offset) in cell.nested_tables.iter().zip(&cell.nested_tops) {
                     let all_rows: Vec<usize> = (0..nt.rows.len()).collect();
                     Self::emit_rows_display_commands(
                         doc,
+                        fonts,
                         body_rect,
                         nt,
                         &all_rows,
-                        left + nt.indent,
-                        top + *offset,
+                        room.frame.x + nt.indent,
+                        room.top + *offset,
                         out_cmds,
                     );
                 }
-
-                // Resolve & emit cell borders (shared horizontal & vertical edge conflict resolution!)
-                let top_border = if cell.v_merge == VMerge::Continue && !is_slice_first {
-                    None // Interior of vertical merge: no horizontal divider!
-                } else {
-                    let above_bottom = if slice_pos > 0 {
-                        let prev_r = &laid.rows[row_indices[slice_pos - 1]];
-                        prev_r
-                            .cells
-                            .iter()
-                            .find(|c| c.grid_col == cell.grid_col)
-                            .and_then(|c| c.borders.bottom.as_ref())
-                    } else {
-                        None
-                    };
-                    resolve_border_conflict(cell.borders.top.as_ref(), above_bottom, &doc.theme)
-                };
-
-                let bottom_border = if is_slice_last {
-                    // Always close bottom border of a page slice cleanly (even mid-vMerge!) (`TC-TBL-004`)
-                    cell.borders
-                        .bottom
-                        .clone()
-                        .or_else(|| cell.borders.top.clone())
-                } else {
-                    let next_r = &laid.rows[row_indices[slice_pos + 1]];
-                    let next_cell = next_r.cells.iter().find(|c| c.grid_col == cell.grid_col);
-                    if next_cell.is_some_and(|c| c.v_merge == VMerge::Continue) {
-                        None
-                    } else {
-                        resolve_border_conflict(
-                            cell.borders.bottom.as_ref(),
-                            next_cell.and_then(|c| c.borders.top.as_ref()),
-                            &doc.theme,
-                        )
-                    }
-                };
-
-                let left_border = if c_idx == 0 {
-                    cell.borders.left.clone()
-                } else {
-                    resolve_border_conflict(
-                        cell.borders.left.as_ref(),
-                        row.cells[c_idx - 1].borders.right.as_ref(),
-                        &doc.theme,
-                    )
-                };
-                let right_border = if c_idx + 1 == row.cells.len() {
-                    cell.borders.right.clone()
-                } else {
-                    None // Emitted by right neighbor's resolved left_border to avoid double-drawing!
-                };
-
-                if let Some(b) = top_border {
-                    emit_border_line(cx, ry, cx + cell.width, ry, &b, &doc.theme, out_cmds);
+                if turned {
+                    out_cmds.push(DrawCommand::PopTransform);
                 }
-                if let Some(b) = bottom_border {
-                    emit_border_line(
-                        cx,
-                        ry + row.height,
-                        cx + cell.width,
-                        ry + row.height,
-                        &b,
-                        &doc.theme,
-                        out_cmds,
-                    );
+                if row.exact {
+                    out_cmds.push(DrawCommand::PopClip);
                 }
-                if let Some(b) = left_border {
-                    emit_border_line(cx, ry, cx, ry + row.height, &b, &doc.theme, out_cmds);
-                }
-                if let Some(b) = right_border {
-                    emit_border_line(
-                        cx + cell.width,
-                        ry,
-                        cx + cell.width,
-                        ry + row.height,
-                        &b,
-                        &doc.theme,
-                        out_cmds,
-                    );
+            }
+            cur_y += row.height;
+        }
+
+        for edge in laid.edges(row_indices, origin_x, origin_y, &doc.theme) {
+            if let Some(border) = &edge.border {
+                let ((x0, y0), (x1, y1)) = (edge.from, edge.to);
+                emit_border_line(x0, y0, x1, y1, border, &doc.theme, out_cmds);
+            }
+        }
+        total_slice_h
+    }
+}
+
+/// Lines in turned cells of rows without a height are at most this long.
+const MOST_TURNED: Twip = Twip(9_000);
+
+/// How wide the text of a cell is if no line is broken.
+fn natural_width(doc: &Document, cell: &TableCell, fonts: &FontDatabase) -> Twip {
+    text_widths(doc, cell, fonts).1
+}
+
+/// The widths of the longest word and of the longest line of a cell.
+fn text_widths(doc: &Document, cell: &TableCell, fonts: &FontDatabase) -> (Twip, Twip) {
+    let mut word = Twip::ZERO;
+    let mut widest = Twip::ZERO;
+    for block in &cell.blocks {
+        if let Block::Paragraph(id) = block
+            && let Some(p) = doc.paragraph(*id)
+        {
+            let laid = ParagraphLayouter::layout_paragraph(
+                doc,
+                p,
+                fonts,
+                Twip(100_000),
+                doc.settings.default_tab_stop,
+            );
+            let ppr = &laid.resolved_ppr;
+            let around = ppr.indent_left + ppr.indent_right + Twip(40);
+            for l in &laid.lines {
+                widest = widest.max(l.content_width + around);
+                word = word.max(longest_word(l) + around);
+            }
+        } else if let Block::Table(id) = block {
+            // A table keeps its own widths.
+            let wide = doc
+                .tables
+                .get(id)
+                .map(|t| t.grid_cols.iter().map(|w| w.0).sum());
+            let wide = Twip(wide.unwrap_or(0));
+            (word, widest) = (word.max(wide), widest.max(wide));
+        }
+    }
+    (word, widest)
+}
+
+/// The width of the longest piece of a line that has no space in it.
+fn longest_word(line: &LineBox) -> Twip {
+    let objects = line.images.iter().map(|i| i.width);
+    let formulas = line.math_boxes.iter().map(|m| m.math.width);
+    let mut longest = objects.chain(formulas).max().unwrap_or_default();
+    let mut word = 0;
+    for span in &line.spans {
+        let chars = span.text.chars().count();
+        if span.glyphs.len() == chars {
+            for (glyph, c) in span.glyphs.iter().zip(span.text.chars()) {
+                word = if c.is_whitespace() {
+                    0
+                } else {
+                    word + glyph.advance.0
+                };
+                longest = longest.max(Twip(word));
+            }
+        } else {
+            // Joined letters: shares of the whole are close enough.
+            let each = f64::from(span.width.0) / chars.max(1) as f64;
+            for piece in span.text.split_inclusive(char::is_whitespace) {
+                word += (piece.trim_end().chars().count() as f64 * each).ceil() as i32;
+                longest = longest.max(Twip(word));
+                if piece.ends_with(char::is_whitespace) {
+                    word = 0;
                 }
             }
         }
-
-        total_slice_h
     }
+    longest
 }
 
 fn solve_column_widths(
@@ -600,39 +862,31 @@ fn solve_column_widths(
         TableAutoFit::Contents | TableAutoFit::Window => {
             // Measure min & max content width per column across single-span cells
             let mut max_w = vec![Twip(360); col_count];
+            let mut min_w = vec![Twip(360); col_count];
             for row in &table.rows {
                 let mut col = 0_usize;
                 for cell in &row.cells {
                     let span = usize::from(cell.grid_span.max(1));
                     if span == 1 && col < col_count {
                         let margins = Sides::of(table, cell);
-                        let mut cell_max = Twip(240);
-                        for blk in &cell.blocks {
-                            if let Block::Paragraph(pid) = blk
-                                && let Some(p) = doc.paragraph(*pid)
-                            {
-                                let laid = ParagraphLayouter::layout_paragraph(
-                                    doc,
-                                    p,
-                                    fonts,
-                                    Twip(100_000), // unconstrained width to get natural content width
-                                    doc.settings.default_tab_stop,
-                                );
-                                for l in &laid.lines {
-                                    let w =
-                                        l.content_width + margins.left + margins.right + Twip(40);
-                                    if w > cell_max {
-                                        cell_max = w;
-                                    }
-                                }
-                            }
-                        }
+                        let (word, own) = text_widths(doc, cell, fonts);
+                        let across = cell.direction == CellDirection::Across;
+                        let own = if across {
+                            own
+                        } else {
+                            // The lines of a turned cell lie next to each other.
+                            let mut lists = ListCounterEvaluator::new();
+                            let width = own.min(MOST_TURNED).max(Twip(240));
+                            TableLayouter::layout_cell(doc, cell, fonts, width, 1, &mut lists)
+                                .height
+                        };
+                        let mut cell_max = (own + margins.left + margins.right).max(Twip(240));
                         if let Some(pct) = cell.width_pct {
                             cell_max = pct.apply_to(target_total).max(Twip(120));
                         }
-                        if cell_max > max_w[col] {
-                            max_w[col] = cell_max;
-                        }
+                        max_w[col] = max_w[col].max(cell_max);
+                        let least = if across { word } else { own };
+                        min_w[col] = min_w[col].max(least + margins.left + margins.right);
                     }
                     col += span;
                 }
@@ -642,19 +896,31 @@ fn solve_column_widths(
             let target = i64::from(target_total.0);
 
             if table.auto_fit == TableAutoFit::Contents && sum <= target {
-                max_w
-            } else {
-                // Scale proportionally to fit `target_total` cleanly (`AutoFit to Window` or overflow)
-                let mut scaled: Vec<Twip> = max_w
-                    .iter()
-                    .map(|w| Twip(((i64::from(w.0) * target) / sum).max(120) as i32))
-                    .collect();
-                let scaled_sum: i32 = scaled.iter().map(|w| w.0).sum();
-                if let Some(last) = scaled.last_mut() {
-                    last.0 = (last.0 + (target_total.0 - scaled_sum)).max(120);
-                }
-                scaled
+                return max_w;
             }
+            let least: i64 = min_w.iter().map(|w| i64::from(w.0)).sum();
+            let mut fitted: Vec<Twip> = if sum > target && least < target {
+                // Every column gets its longest word, and what is left goes to those with long
+                // lines.
+                let (free, wanted) = (target - least, (sum - least).max(1));
+                let columns = min_w.iter().zip(&max_w);
+                columns
+                    .map(|(min, max)| {
+                        let more = i64::from((max.0 - min.0).max(0)) * free / wanted;
+                        Twip(min.0 + more as i32)
+                    })
+                    .collect()
+            } else {
+                let scaled = max_w.iter();
+                scaled
+                    .map(|w| Twip(((i64::from(w.0) * target) / sum).max(120) as i32))
+                    .collect()
+            };
+            let total: i32 = fitted.iter().map(|w| w.0).sum();
+            if let Some(widest) = fitted.iter_mut().max_by_key(|w| w.0) {
+                widest.0 = (widest.0 + target_total.0 - total).max(120);
+            }
+            fitted
         }
     }
 }

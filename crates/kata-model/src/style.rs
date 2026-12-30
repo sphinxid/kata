@@ -4,6 +4,7 @@ use kata_primitives::{Color, EighthPt, HalfPt, Line240, Twip};
 use serde::{Deserialize, Serialize};
 
 use crate::numbering::ListRef;
+use crate::shape::TextEffects;
 
 /// OOXML boolean toggle property obeying Word's XOR inheritance rules.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -197,6 +198,77 @@ pub enum UnderlineStyle {
     Dotted,
     Dashed,
     Wave,
+    /// Under the words only, not under the room between them.
+    Words,
+    DottedHeavy,
+    DashedHeavy,
+    LongDash,
+    LongDashHeavy,
+    DotDash,
+    DotDashHeavy,
+    DotDotDash,
+    DotDotDashHeavy,
+    WaveHeavy,
+    WaveDouble,
+}
+
+impl UnderlineStyle {
+    /// Every style with its name in files and on the screen.
+    pub const ALL: [(Self, &'static str, &'static str); 18] = [
+        (Self::None, "none", "(none)"),
+        (Self::Words, "words", "Words only"),
+        (Self::Single, "single", "Single"),
+        (Self::Double, "double", "Double"),
+        (Self::Thick, "thick", "Thick"),
+        (Self::Dotted, "dotted", "Dotted"),
+        (Self::DottedHeavy, "dottedHeavy", "Dotted, thick"),
+        (Self::Dashed, "dash", "Dashes"),
+        (Self::DashedHeavy, "dashedHeavy", "Dashes, thick"),
+        (Self::LongDash, "dashLong", "Long dashes"),
+        (Self::LongDashHeavy, "dashLongHeavy", "Long dashes, thick"),
+        (Self::DotDash, "dotDash", "Dot dash"),
+        (Self::DotDashHeavy, "dashDotHeavy", "Dot dash, thick"),
+        (Self::DotDotDash, "dotDotDash", "Dot dot dash"),
+        (
+            Self::DotDotDashHeavy,
+            "dashDotDotHeavy",
+            "Dot dot dash, thick",
+        ),
+        (Self::Wave, "wave", "Wave"),
+        (Self::WaveHeavy, "wavyHeavy", "Wave, thick"),
+        (Self::WaveDouble, "wavyDouble", "Double wave"),
+    ];
+
+    pub fn word_name(self) -> &'static str {
+        let found = Self::ALL.iter().find(|(style, ..)| *style == self);
+        found.map_or("single", |(_, name, _)| name)
+    }
+
+    pub fn from_word_name(name: &str) -> Self {
+        let found = Self::ALL.iter().find(|(_, word, _)| *word == name);
+        found.map_or(Self::Single, |(style, ..)| *style)
+    }
+}
+
+/// A small mark above or below each character, as used for stress in Chinese and Japanese.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmphasisMark {
+    #[default]
+    None,
+    Dot,
+    Comma,
+    Circle,
+    UnderDot,
+}
+
+impl EmphasisMark {
+    pub const ALL: [(Self, &'static str, &'static str); 5] = [
+        (Self::None, "none", "(none)"),
+        (Self::Dot, "dot", "Dot above"),
+        (Self::Comma, "comma", "Comma above"),
+        (Self::Circle, "circle", "Circle above"),
+        (Self::UnderDot, "underDot", "Dot below"),
+    ];
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -229,6 +301,38 @@ pub struct RunProps {
     /// Extra room after every character; negative moves them closer together.
     #[serde(default)]
     pub spacing: Option<Twip>,
+    #[serde(default)]
+    pub effects: Option<Box<TextEffects>>,
+    /// Width of the letters in percent.
+    #[serde(default)]
+    pub scale: Option<u16>,
+    /// How far the text is above the baseline.
+    #[serde(default)]
+    pub raise: Option<Twip>,
+    #[serde(default)]
+    pub border: Option<BorderSpec>,
+    /// `Auto` takes away the shading of a style.
+    #[serde(default)]
+    pub shading: Option<ColorValue>,
+    #[serde(default)]
+    pub emphasis: Option<EmphasisMark>,
+    #[serde(default)]
+    pub emboss: ToggleProp,
+    #[serde(default)]
+    pub engrave: ToggleProp,
+    #[serde(default)]
+    pub outline: ToggleProp,
+    #[serde(default)]
+    pub shadow: ToggleProp,
+    /// Font for Chinese, Japanese and Korean characters.
+    #[serde(default)]
+    pub asian_font: Option<FontRef>,
+    /// Font for scripts such as Arabic and Hebrew.
+    #[serde(default)]
+    pub complex_font: Option<FontRef>,
+    /// Settings that are kept for other programs: the name of the element and its attributes.
+    #[serde(default)]
+    pub extras: BTreeMap<String, String>,
 }
 
 impl RunProps {
@@ -276,6 +380,13 @@ impl RunProps {
         }
         if delta.color.is_some() {
             self.color.clone_from(&delta.color);
+            // A plain colour takes the place of a gradient.
+            if let Some(effects) = &mut self.effects {
+                effects.fill = None;
+            }
+        }
+        if delta.effects.is_some() {
+            self.effects.clone_from(&delta.effects);
         }
         if delta.highlight.is_some() {
             self.highlight = delta.highlight;
@@ -288,6 +399,40 @@ impl RunProps {
         }
         if delta.spacing.is_some() {
             self.spacing = delta.spacing;
+        }
+        if delta.scale.is_some() {
+            self.scale = delta.scale;
+        }
+        if delta.raise.is_some() {
+            self.raise = delta.raise;
+        }
+        if delta.border.is_some() {
+            self.border.clone_from(&delta.border);
+        }
+        if delta.shading.is_some() {
+            self.shading.clone_from(&delta.shading);
+        }
+        if delta.emphasis.is_some() {
+            self.emphasis = delta.emphasis;
+        }
+        for (own, new) in [
+            (&mut self.emboss, delta.emboss),
+            (&mut self.engrave, delta.engrave),
+            (&mut self.outline, delta.outline),
+            (&mut self.shadow, delta.shadow),
+        ] {
+            if new != ToggleProp::Inherit {
+                *own = new;
+            }
+        }
+        if delta.asian_font.is_some() {
+            self.asian_font.clone_from(&delta.asian_font);
+        }
+        if delta.complex_font.is_some() {
+            self.complex_font.clone_from(&delta.complex_font);
+        }
+        for (name, value) in &delta.extras {
+            self.extras.insert(name.clone(), value.clone());
         }
     }
 }
@@ -312,6 +457,44 @@ pub struct ResolvedRunProps {
     pub lang: String,
     #[serde(default)]
     pub spacing: Twip,
+    #[serde(default)]
+    pub effects: Option<Box<TextEffects>>,
+    /// Width of the letters in percent.
+    #[serde(default = "whole")]
+    pub scale: u16,
+    #[serde(default)]
+    pub raise: Twip,
+    #[serde(default)]
+    pub border: Option<ResolvedBorder>,
+    #[serde(default)]
+    pub shading: Option<Color>,
+    #[serde(default)]
+    pub emphasis: EmphasisMark,
+    #[serde(default)]
+    pub emboss: bool,
+    #[serde(default)]
+    pub engrave: bool,
+    #[serde(default)]
+    pub outline: bool,
+    #[serde(default)]
+    pub shadow: bool,
+    /// Empty: the same as the other text.
+    #[serde(default)]
+    pub asian_font: String,
+    #[serde(default)]
+    pub complex_font: String,
+}
+
+fn whole() -> u16 {
+    100
+}
+
+/// A line around text.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ResolvedBorder {
+    pub style: BorderStyle,
+    pub width: EighthPt,
+    pub color: Color,
 }
 
 impl ResolvedRunProps {
@@ -333,6 +516,18 @@ impl ResolvedRunProps {
             vertical_align: VerticalAlign::Baseline,
             lang: "en-US".to_string(),
             spacing: Twip::ZERO,
+            effects: None,
+            scale: 100,
+            raise: Twip::ZERO,
+            border: None,
+            shading: None,
+            emphasis: EmphasisMark::None,
+            emboss: false,
+            engrave: false,
+            outline: false,
+            shadow: false,
+            asian_font: String::new(),
+            complex_font: String::new(),
         }
     }
 
@@ -366,6 +561,13 @@ impl ResolvedRunProps {
         }
         if let Some(c) = &layer.color {
             self.color = c.resolve(theme, Color::BLACK);
+            // A plain colour takes the place of a gradient.
+            if let Some(effects) = &mut self.effects {
+                effects.fill = None;
+            }
+        }
+        if let Some(effects) = &layer.effects {
+            self.effects = Some(effects.clone()).filter(|e| !e.is_none());
         }
         if let Some(uc) = &layer.underline_color {
             self.underline_color = uc.resolve(theme, self.color);
@@ -373,7 +575,8 @@ impl ResolvedRunProps {
             self.underline_color = self.color;
         }
         if let Some(h) = layer.highlight {
-            self.highlight = Some(h);
+            // A colour that cannot be seen takes the highlighting away.
+            self.highlight = Some(h).filter(|c| c.a > 0);
         }
         if let Some(va) = layer.vertical_align {
             self.vertical_align = va;
@@ -384,6 +587,57 @@ impl ResolvedRunProps {
         if let Some(spacing) = layer.spacing {
             self.spacing = spacing;
         }
+        if let Some(scale) = layer.scale {
+            self.scale = scale.clamp(1, 600);
+        }
+        if let Some(raise) = layer.raise {
+            self.raise = raise;
+        }
+        if let Some(border) = &layer.border {
+            self.border = (border.style != BorderStyle::None).then(|| ResolvedBorder {
+                style: border.style,
+                width: border.width,
+                color: border.color.resolve(theme, self.color),
+            });
+        }
+        if let Some(shading) = &layer.shading {
+            self.shading = match shading {
+                ColorValue::Auto => None,
+                color => Some(color.resolve(theme, Color::WHITE)),
+            };
+        }
+        if let Some(emphasis) = layer.emphasis {
+            self.emphasis = emphasis;
+        }
+        for (own, layer) in [
+            (&mut self.emboss, layer.emboss),
+            (&mut self.engrave, layer.engrave),
+            (&mut self.outline, layer.outline),
+            (&mut self.shadow, layer.shadow),
+        ] {
+            *own = if use_xor {
+                ToggleProp::apply_style_xor(*own, layer)
+            } else {
+                ToggleProp::apply_direct(*own, layer)
+            };
+        }
+        if let Some(font) = &layer.asian_font {
+            self.asian_font = font.resolve(theme).to_string();
+        }
+        if let Some(font) = &layer.complex_font {
+            self.complex_font = font.resolve(theme).to_string();
+        }
+    }
+
+    /// Whether the letters are drawn as outlines and not simply as text.
+    #[must_use]
+    pub fn needs_outlines(&self) -> bool {
+        self.effects.is_some()
+            || self.scale != 100
+            || self.emboss
+            || self.engrave
+            || self.outline
+            || self.shadow
     }
 }
 
@@ -457,6 +711,25 @@ pub struct BorderSpec {
     pub space_pt: u16,
 }
 
+impl Default for BorderSpec {
+    /// The thin line that Word begins with.
+    fn default() -> Self {
+        Self {
+            style: BorderStyle::Single,
+            width: EighthPt(4),
+            color: ColorValue::Auto,
+            space_pt: 0,
+        }
+    }
+}
+
+/// What the style of a table says about the text in one of its cells.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CellText {
+    pub ppr: ParagraphProps,
+    pub rpr: RunProps,
+}
+
 /// Sparse paragraph formatting properties participating in style inheritance.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ParagraphProps {
@@ -481,13 +754,39 @@ pub struct ParagraphProps {
     pub outline_level: Option<u8>,
     pub list_ref: Option<ListRef>,
     pub rpr_mark: Option<RunProps>,
+    #[serde(default)]
+    pub no_line_numbers: Option<bool>,
+    #[serde(default)]
+    pub no_hyphenation: Option<bool>,
+    #[serde(default)]
+    pub drop_cap: Option<DropCap>,
+    /// Settings that are kept for other programs: the name of the element and its attributes.
+    #[serde(default)]
+    pub extras: BTreeMap<String, String>,
+    /// The paragraph starts a table of contents, an index or another list that is made anew. This
+    /// says how: `TOC \\o "1-3"`.
+    #[serde(default)]
+    pub list_code: Option<Box<str>>,
+}
+
+/// A paragraph with a large letter next to the one after it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DropCap {
+    pub lines: u8,
+    /// In the margin and not in the text.
+    pub in_margin: bool,
+    /// Room between the letter and the text.
+    pub distance: Twip,
 }
 
 impl ParagraphProps {
     pub fn clear_direct_keeping_style(&mut self) {
         let style = self.style_id.take();
+        let list_code = self.list_code.take();
         *self = Self {
             style_id: style,
+            // It says what the list is and not how it looks.
+            list_code,
             ..Self::default()
         };
     }
@@ -553,6 +852,18 @@ impl ParagraphProps {
         if delta.rpr_mark.is_some() {
             self.rpr_mark.clone_from(&delta.rpr_mark);
         }
+        if delta.no_line_numbers.is_some() {
+            self.no_line_numbers = delta.no_line_numbers;
+        }
+        if delta.no_hyphenation.is_some() {
+            self.no_hyphenation = delta.no_hyphenation;
+        }
+        if delta.drop_cap.is_some() {
+            self.drop_cap = delta.drop_cap;
+        }
+        for (name, value) in &delta.extras {
+            self.extras.insert(name.clone(), value.clone());
+        }
     }
 }
 
@@ -578,6 +889,12 @@ pub struct ResolvedParagraphProps {
     pub borders: Option<crate::CellBorders>,
     pub outline_level: Option<u8>,
     pub list_ref: Option<ListRef>,
+    #[serde(default)]
+    pub no_line_numbers: bool,
+    #[serde(default)]
+    pub no_hyphenation: bool,
+    #[serde(default)]
+    pub drop_cap: Option<DropCap>,
 }
 
 impl Default for ResolvedParagraphProps {
@@ -602,6 +919,9 @@ impl Default for ResolvedParagraphProps {
             borders: None,
             outline_level: None,
             list_ref: None,
+            no_line_numbers: false,
+            no_hyphenation: false,
+            drop_cap: None,
         }
     }
 }
@@ -663,22 +983,34 @@ impl ResolvedParagraphProps {
             self.borders = Some(b.clone());
         }
         if let Some(lvl) = layer.outline_level {
-            self.outline_level = Some(lvl);
+            // Nine is body text.
+            self.outline_level = Some(lvl).filter(|l| *l < 9);
+        }
+        if let Some(v) = layer.no_line_numbers {
+            self.no_line_numbers = v;
+        }
+        if let Some(v) = layer.no_hyphenation {
+            self.no_hyphenation = v;
+        }
+        if layer.drop_cap.is_some() {
+            self.drop_cap = layer.drop_cap;
         }
         if let Some(lr) = layer.list_ref {
-            self.list_ref = Some(lr);
+            // Zero takes away the list of a style.
+            self.list_ref = Some(lr).filter(|l| l.num_id != 0);
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StyleKind {
+    #[default]
     Paragraph,
     Character,
     Table,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleDef {
     pub id: String,
     pub name: String,
@@ -690,6 +1022,23 @@ pub struct StyleDef {
     pub is_default: bool,
     pub ppr: ParagraphProps,
     pub rpr: RunProps,
+    /// Shows in the gallery of the ribbon.
+    #[serde(default)]
+    pub quick: bool,
+    /// Lower ones come first in lists.
+    #[serde(default)]
+    pub priority: Option<u16>,
+    /// Does not show in lists.
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub show_when_used: bool,
+    /// Changes along with text that is formatted by hand.
+    #[serde(default)]
+    pub automatic: bool,
+    /// Not to be used in a document that only allows some styles.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -719,13 +1068,13 @@ impl StyleRegistry {
                 next: Some("Normal".to_string()),
                 linked_style: None,
                 is_default: true,
+                // Its spacing is in the defaults of the document, where table styles can change it.
                 ppr: ParagraphProps {
-                    space_after: Some(Twip(160)),
-                    line_spacing: Some(LineSpacing::Auto(Line240::ONE_POINT_ONE_FIVE)),
                     widow_control: Some(true),
                     ..ParagraphProps::default()
                 },
                 rpr: RunProps::default(),
+                ..StyleDef::default()
             },
         );
 
@@ -741,6 +1090,7 @@ impl StyleRegistry {
                 is_default: true,
                 ppr: ParagraphProps::default(),
                 rpr: RunProps::default(),
+                ..StyleDef::default()
             },
         );
 
@@ -778,6 +1128,7 @@ impl StyleRegistry {
                         ..ParagraphProps::default()
                     },
                     rpr: rpr.clone(),
+                    ..StyleDef::default()
                 },
             );
             styles.insert(
@@ -792,6 +1143,7 @@ impl StyleRegistry {
                     is_default: false,
                     ppr: ParagraphProps::default(),
                     rpr,
+                    ..StyleDef::default()
                 },
             );
         }
@@ -816,6 +1168,7 @@ impl StyleRegistry {
                     size: Some(HalfPt(56)), // 28pt
                     ..RunProps::default()
                 },
+                ..StyleDef::default()
             },
         );
 
@@ -834,6 +1187,7 @@ impl StyleRegistry {
                     bold: ToggleProp::ToggleOn,
                     ..RunProps::default()
                 },
+                ..StyleDef::default()
             },
         );
 
@@ -852,6 +1206,7 @@ impl StyleRegistry {
                     italic: ToggleProp::ToggleOn,
                     ..RunProps::default()
                 },
+                ..StyleDef::default()
             },
         );
 
@@ -875,8 +1230,12 @@ impl StyleRegistry {
                     underline: Some(UnderlineStyle::Single),
                     ..RunProps::default()
                 },
+                ..StyleDef::default()
             },
         );
+
+        let hints = StyleDef::hints();
+        styles.insert(hints.id.clone(), hints);
 
         Self {
             doc_default_ppr: ParagraphProps {
@@ -949,7 +1308,7 @@ impl StyleRegistry {
     pub fn resolve_paragraph_props(
         &self,
         direct_ppr: &ParagraphProps,
-        table_style_id: Option<&str>,
+        cell: Option<&CellText>,
         theme: &Theme,
     ) -> ResolvedParagraphProps {
         let mut res = ResolvedParagraphProps::default();
@@ -958,10 +1317,8 @@ impl StyleRegistry {
         res.apply_layer(&self.doc_default_ppr, theme);
 
         // 2. Table style (if inside a table)
-        if let Some(tid) = table_style_id {
-            for def in self.inheritance_chain(tid) {
-                res.apply_layer(&def.ppr, theme);
-            }
+        if let Some(cell) = cell {
+            res.apply_layer(&cell.ppr, theme);
         }
 
         // 3. Paragraph style chain
@@ -982,7 +1339,7 @@ impl StyleRegistry {
         &self,
         direct_ppr: &ParagraphProps,
         direct_rpr: &RunProps,
-        table_style_id: Option<&str>,
+        cell: Option<&CellText>,
         theme: &Theme,
     ) -> ResolvedRunProps {
         let mut res = ResolvedRunProps::base_default(theme);
@@ -991,10 +1348,8 @@ impl StyleRegistry {
         res.apply_layer(&self.doc_default_rpr, theme, false);
 
         // 2. Table style (if inside a table)
-        if let Some(tid) = table_style_id {
-            for def in self.inheritance_chain(tid) {
-                res.apply_layer(&def.rpr, theme, true);
-            }
+        if let Some(cell) = cell {
+            res.apply_layer(&cell.rpr, theme, true);
         }
 
         // 3. Paragraph style chain (XOR toggle semantics)
@@ -1013,5 +1368,24 @@ impl StyleRegistry {
         // 5. Direct run formatting (explicit override)
         res.apply_layer(direct_rpr, theme, false);
         res
+    }
+}
+
+impl StyleDef {
+    /// Grey text that says what to fill in.
+    pub fn hints() -> Self {
+        Self {
+            id: crate::HINT_STYLE.into(),
+            name: "Placeholder Text".into(),
+            kind: StyleKind::Character,
+            based_on: Some("DefaultParagraphFont".into()),
+            priority: Some(99),
+            hidden: true,
+            rpr: RunProps {
+                color: Some(ColorValue::Rgb(Color::rgb(0x66, 0x66, 0x66))),
+                ..RunProps::default()
+            },
+            ..Self::default()
+        }
     }
 }

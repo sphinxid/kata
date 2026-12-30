@@ -1,14 +1,27 @@
 #![forbid(unsafe_code)]
 
 mod capture;
+mod chart_xml;
+pub mod compound;
+mod control_xml;
+mod diagram_xml;
+mod doc_parts;
 mod drawing;
+mod encrypt;
+mod graphic_parts;
+mod ink_xml;
 pub mod math_xml;
+mod merge_xml;
+pub mod ole;
 pub mod parts;
 pub mod reader;
+mod shape_xml;
+pub mod sheet;
 mod stories;
 mod tables;
 pub mod template;
 pub mod writer;
+mod xml_tree;
 
 use std::fs::File;
 use std::io::Write;
@@ -17,11 +30,12 @@ use std::path::Path;
 use kata_model::Document;
 use thiserror::Error;
 
-pub use reader::{SecurityLimits, read_docx_bytes, read_docx_bytes_with_limits};
-pub use template::{
-    decrypt_ooxml_package, encrypt_ooxml_package, is_dotx_package, open_dotx_as_new_document,
-    write_dotx_bytes,
+pub use encrypt::{
+    decrypt_ooxml_package, encrypt_ooxml_package, hash_editing_password, is_editing_password,
+    is_encrypted_package,
 };
+pub use reader::{SecurityLimits, read_docx_bytes, read_docx_bytes_with_limits};
+pub use template::{is_dotx_package, open_dotx_as_new_document, write_dotx_bytes};
 pub use writer::write_docx_bytes;
 
 #[derive(Debug, Error)]
@@ -38,8 +52,10 @@ pub enum OoxmlError {
     ResourceLimitExceeded(String),
     #[error("invalid font obfuscation GUID: `{0}`")]
     InvalidFontKey(String),
-    #[error("invalid password or corrupted encrypted OOXML package")]
+    #[error("the password is wrong")]
     InvalidPassword,
+    #[error("{0}")]
+    Compound(String),
 }
 
 pub fn read_docx_file(path: &Path) -> Result<Document, OoxmlError> {

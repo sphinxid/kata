@@ -139,10 +139,17 @@ fn the_file_menu_opens_dialogs_at_once() {
     for label in ["Open", "Save", "Save As", "Print", "Export to PDF"] {
         assert!(labels.iter().any(|l| l == label), "{label} is missing");
     }
-    // One click leads to the list of files, without anything to type.
+    // One click leads to the list of files. The name is the only thing one can type.
     click(&mut ctrl, 1, |a| *a == WidgetAction::FileOpenDialog);
     assert!(ctrl.file_browser.is_some() && !ctrl.backstage_open);
-    assert_eq!(fields(&ctrl), 0, "opening has a text field");
+    assert_eq!(fields(&ctrl), 1, "opening has the box for the name");
+    assert_eq!(browser(&mut ctrl).file_name(), "");
+    let labels = shown(&ctrl);
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l.contains("Height") || l.contains("Width"))
+    );
     press(&mut ctrl, UiKey::Escape);
     assert!(ctrl.file_browser.is_none());
 
@@ -525,4 +532,68 @@ fn undo_counts_as_a_change() {
     );
     assert_eq!(body(&ctrl), "");
     assert!(ctrl.dirty_since_save);
+}
+
+#[test]
+fn a_file_is_opened_by_typing_its_name() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Letters")).unwrap();
+    std::fs::write(dir.path().join("Letters/Anna.txt"), "Dear Anna").unwrap();
+    std::fs::write(dir.path().join("Bob.txt"), "Dear Bob").unwrap();
+    let dialog = || {
+        let mut ctrl = app();
+        press_with(&mut ctrl, UiKey::Char('o'), CTRL);
+        browser(&mut ctrl).navigate_to(dir.path().to_path_buf());
+        ctrl
+    };
+    // A click on a file fills in its name.
+    let mut ctrl = dialog();
+    let bob = row(&mut ctrl, "Bob.txt");
+    click(&mut ctrl, 1, |a| {
+        *a == WidgetAction::FileBrowserClickEntry(bob)
+    });
+    assert_eq!(browser(&mut ctrl).file_name(), "Bob.txt");
+    assert!(shown(&ctrl).iter().any(|t| t == "File name:"));
+
+    // A name without its end, one with a folder, and a whole path
+    let whole = dir.path().join("Letters/Anna.txt").display().to_string();
+    for (typed, wanted) in [
+        ("Bob", "Dear Bob"),
+        ("Letters/Anna.txt", "Dear Anna"),
+        (whole.as_str(), "Dear Anna"),
+    ] {
+        let mut ctrl = dialog();
+        let name = |a: &WidgetAction| {
+            matches!(
+                a,
+                WidgetAction::ClickField {
+                    id: FieldId::FileName,
+                    ..
+                }
+            )
+        };
+        // The start of a path needs no click on the box.
+        if !typed.starts_with('/') {
+            click(&mut ctrl, 1, name);
+        }
+        type_text(&mut ctrl, typed);
+        press(&mut ctrl, UiKey::Enter);
+        assert_eq!(body(&ctrl), wanted, "{typed}");
+    }
+
+    // A folder is shown, and what is not there is said.
+    let mut ctrl = dialog();
+    type_text(&mut ctrl, "/");
+    press_with(&mut ctrl, UiKey::Char('a'), CTRL);
+    type_text(&mut ctrl, "Letters");
+    press(&mut ctrl, UiKey::Enter);
+    assert!(browser(&mut ctrl).current_dir.ends_with("Letters"));
+    assert_eq!(browser(&mut ctrl).file_name(), "");
+    type_text(&mut ctrl, "Carl.txt");
+    press(&mut ctrl, UiKey::Enter);
+    assert!(
+        shown(&ctrl)
+            .iter()
+            .any(|t| t.contains("Could not find Carl.txt"))
+    );
 }

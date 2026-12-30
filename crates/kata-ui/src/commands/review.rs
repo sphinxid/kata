@@ -1,16 +1,12 @@
 //! Comments, tracked changes, comparing and spelling.
 
-use kata_model::{Comment, DocOp, DocPos, RevisionKind, Selection, Transaction};
+use kata_model::{
+    Change, ChangePart, ChangeView, Comment, DocOp, DocPos, Paragraph, Selection, Transaction,
+};
 use kata_primitives::NodeId;
 
 use crate::controller::AppController;
-
-/// Neighbouring text that was changed in the same way by the same person.
-struct Change {
-    para: NodeId,
-    start: usize,
-    end: usize,
-}
+use crate::object_geometry::ObjectRef;
 
 pub(crate) fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
@@ -141,97 +137,191 @@ impl AppController {
         }
     }
 
+    /// Where text from one place to another is on the pages.
+    pub(crate) fn span_rects(
+        &self,
+        from: (NodeId, usize),
+        to: (NodeId, usize),
+    ) -> Vec<(usize, kata_primitives::RectTwip)> {
+        if from.0 == to.0 {
+            return self.layout.range_rects(from.0, from.1, to.1);
+        }
+        let sel = Selection {
+            anchor: DocPos::body(from.0, from.1),
+            head: DocPos::body(to.0, to.1),
+        };
+        self.layout.selection_rects(&self.doc, sel)
+    }
+
     // --- Changes ---
 
-    fn changes(&self) -> Vec<Change> {
-        let mut out: Vec<Change> = Vec::new();
-        for p in self.doc.all_editable_paragraph_ids() {
-            let Some(p) = self.doc.paragraph(p) else {
-                continue;
-            };
-            let mut at = 0;
-            let mut before: Option<(RevisionKind, &str)> = None;
-            for run in &p.runs {
-                let end = at + run.logical_len();
-                let kind = run
-                    .revision
-                    .as_ref()
-                    .map(|r| (r.kind, r.meta.author.as_str()));
-                match out.last_mut() {
-                    Some(last) if kind.is_some() && kind == before => last.end = end,
-                    _ if kind.is_some() => out.push(Change {
-                        para: p.id,
-                        start: at,
-                        end,
-                    }),
-                    _ => {}
-                }
-                before = kind;
-                at = end;
+    /// Selects a change, so that one sees what it is about.
+    pub(crate) fn go_to_change(&mut self, change: &Change, back: bool) {
+        let mut ends = change.parts.iter().filter_map(|part| match *part {
+            ChangePart::Text { para, start, end } => Some((para, start, end)),
+            ChangePart::Mark(para) => {
+                let len = self.doc.paragraph(para)?.logical_len();
+                Some((para, len, len))
             }
-        }
-        out
+            ChangePart::Format(para) => Some((para, 0, self.doc.paragraph(para)?.logical_len())),
+            ChangePart::Row { .. } | ChangePart::Object(_) => None,
+        });
+        let Some(first) = ends.next() else {
+            if let Some((para, at)) = change.place(&self.doc) {
+                self.go_to(DocPos::body(para, at));
+            }
+            if let Some(ChangePart::Object(id)) = change.parts.first() {
+                self.select_object(ObjectRef::Float(*id));
+            }
+            return;
+        };
+        let last = ends.next_back().unwrap_or(first);
+        let from = DocPos::body(first.0, first.1);
+        let to = DocPos::body(last.0, last.2);
+        self.go_to(if back { from } else { to });
+        // The end that is compared with other changes has to be the cursor.
+        let (anchor, head) = if back { (to, from) } else { (from, to) };
+        self.doc.selection = Selection { anchor, head };
     }
 
     pub(super) fn go_to_next_change(&mut self, back: bool) {
-        let changes = self.changes();
+        let changes = self.doc.changes();
         let places: Vec<DocPos> = changes
             .iter()
-            .map(|c| DocPos::body(c.para, if back { c.start } else { c.end }))
+            .filter_map(|c| {
+                let place = c.place(&self.doc)?;
+                let end = match c.parts.last()? {
+                    ChangePart::Text { para, end, .. } => (*para, *end),
+                    ChangePart::Mark(para) | ChangePart::Format(para) => {
+                        (*para, self.doc.paragraph(*para)?.logical_len())
+                    }
+                    _ => place,
+                };
+                let (para, at) = if back { place } else { end };
+                Some(DocPos::body(para, at))
+            })
             .collect();
         if let Some(i) = self.go_to_next(&places, back, "There are no tracked changes") {
-            let change = &changes[i];
-            // The end that `go_to_next` compares with has to be the cursor.
-            let (from, to) = if back {
-                (change.end, change.start)
-            } else {
-                (change.start, change.end)
-            };
-            self.doc.selection = Selection {
-                anchor: DocPos::body(change.para, from),
-                head: DocPos::body(change.para, to),
-            };
+            self.go_to_change(&changes[i], back);
         }
     }
 
-    /// Accepts or rejects the changes in the selection, or the one at the cursor, and goes on.
-    pub(super) fn resolve_change_here(&mut self, accept: bool) {
+    /// The changes in the selection, or the one at the cursor.
+    fn changes_here(&self) -> Vec<Change> {
         let sel = self.doc.selection;
         let paras = self.selected_paragraphs();
         let one = sel.anchor.paragraph == sel.head.paragraph;
         let (a, b) = (sel.anchor.byte_offset, sel.head.byte_offset);
         let (lo, hi) = (a.min(b), a.max(b));
-        let picked: Vec<Change> = self
-            .changes()
-            .into_iter()
-            .filter(|c| paras.contains(&c.para))
-            .filter(|c| {
-                !one || if lo == hi {
-                    (c.start..=c.end).contains(&lo)
-                } else {
-                    c.start < hi && c.end > lo
-                }
-            })
-            .collect();
-        if picked.is_empty() {
+        let touches = |para: NodeId, start: usize, end: usize| {
+            paras.contains(&para)
+                && (!one
+                    || if lo == hi {
+                        (start..=end).contains(&lo)
+                    } else {
+                        start < hi && end > lo || start == end && (lo..=hi).contains(&start)
+                    })
+        };
+        let place = self.doc.cell_place(sel.head.paragraph);
+        let is_here = |part: &ChangePart| match *part {
+            ChangePart::Text { para, start, end } => touches(para, start, end),
+            ChangePart::Mark(para) => {
+                let len = self.doc.paragraph(para).map_or(0, Paragraph::logical_len);
+                touches(para, len, len)
+            }
+            ChangePart::Format(para) => paras.contains(&para),
+            ChangePart::Row { table, row } => {
+                place.is_some_and(|(t, r, _)| (t, r) == (table, row))
+                    || paras.iter().any(|p| {
+                        let place = self.doc.cell_place(*p);
+                        !one && place.is_some_and(|(t, r, _)| (t, r) == (table, row))
+                    })
+            }
+            ChangePart::Object(id) => self.selected_float == Some(id),
+        };
+        let mut found = self.doc.changes();
+        found.retain(|c| c.parts.iter().any(is_here));
+        // A cursor between two changes means the more exact one.
+        if one && lo == hi && found.len() > 1 {
+            let exact = |c: &Change| !matches!(c.parts[..], [ChangePart::Format(_)]);
+            if found.iter().any(exact) {
+                found.retain(exact);
+            }
+        }
+        found
+    }
+
+    /// Accepts or rejects some changes.
+    pub(crate) fn settle_changes(
+        &mut self,
+        changes: &[Change],
+        accept: bool,
+        through: bool,
+    ) -> bool {
+        let parts: Vec<ChangePart> = changes.iter().flat_map(|c| c.parts.clone()).collect();
+        match self.doc.settle(accept, &parts, through) {
+            Ok(true) => {
+                self.edited();
+                true
+            }
+            Ok(false) => false,
+            Err(why) => {
+                self.say(format!("This change is not possible here ({why})"));
+                false
+            }
+        }
+    }
+
+    /// Accepts or rejects the changes in the selection, or the one at the cursor, and goes on.
+    pub(super) fn resolve_change_here(&mut self, accept: bool, go_on: bool) {
+        let picked = self.changes_here();
+        let Some(place) = picked.first().and_then(|c| c.place(&self.doc)) else {
             self.go_to_next_change(false);
             return;
-        }
-        let inside = |para: NodeId, start: usize, end: usize| {
-            let holds = |c: &Change| c.para == para && start >= c.start && end <= c.end;
-            picked.iter().any(holds)
         };
-        let settled = self
-            .doc
-            .settle_revisions(accept, |para, start, end, _| inside(para, start, end));
-        if settled.is_ok_and(|any| any) {
-            self.edited();
+        if !self.settle_changes(&picked, accept, false) {
+            return;
         }
-        self.go_to(DocPos::body(picked[0].para, picked[0].start));
-        if self.changes().is_empty() {
+        if self.doc.paragraph(place.0).is_some() {
+            self.go_to(DocPos::body(place.0, place.1));
+        }
+        if self.doc.changes().is_empty() {
             self.say("That was the last change");
-        } else {
+        } else if go_on {
             self.go_to_next_change(false);
+        }
+    }
+
+    /// Looks of tracked changes. They belong to the program and not to the document.
+    pub(crate) fn show_changes_as(&mut self, view: ChangeView) {
+        if view != self.doc.change_view {
+            self.doc.change_view = view;
+            self.doc.mark_all_dirty();
+            self.relayout();
+        }
+    }
+
+    /// Gives an opened document the user's name and looks of changes.
+    pub(crate) fn use_change_view(&mut self) {
+        self.doc.change_view = self.settings.change_view.clone();
+        self.doc.numerals = self.settings.numerals;
+        if !self.settings.user_name.is_empty() {
+            self.doc.track_author.clone_from(&self.settings.user_name);
+        }
+        self.doc.list_people();
+    }
+
+    /// Accepts or rejects all changes that are shown, or all there are.
+    pub(crate) fn settle_all_changes(&mut self, accept: bool, only_shown: bool) {
+        let mut changes = self.doc.changes();
+        if only_shown {
+            changes.retain(|c| crate::review_panes::is_marked(self, c));
+        }
+        if changes.is_empty() {
+            self.say("There are no tracked changes");
+        } else if self.settle_changes(&changes, accept, !only_shown) {
+            let word = if accept { "Accepted" } else { "Rejected" };
+            self.say(format!("{word} {} change(s)", changes.len()));
         }
     }
 

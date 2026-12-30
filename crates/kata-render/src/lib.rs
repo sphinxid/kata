@@ -1,19 +1,27 @@
 #![deny(unsafe_code)]
 
 pub mod picture;
+pub mod picture_effects;
 
-use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
 use kata_layout::ImageCrop;
-use kata_layout::{DrawCommand, FontDatabase, FontId, PageDisplayList};
+use kata_layout::soft::soft_mask;
+use kata_layout::{
+    DrawCommand, FontDatabase, FontId, PageDisplayList, Paint, PathOp, PathStroke, PictureTint,
+    SoftShape,
+};
 use kata_primitives::Color;
-use peniko::color::{AlphaColor, Srgb};
-use peniko::kurbo::{Affine, BezPath, Rect, RoundedRect, RoundedRectRadii, Stroke};
-use peniko::{Blob, FontData, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler};
+use peniko::color::{AlphaColor, DynamicColor, Srgb};
+use peniko::kurbo::{Affine, BezPath, Cap, Join, Rect, RoundedRect, RoundedRectRadii, Stroke};
+use peniko::{
+    Blob, ColorStop, FontData, Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat,
+    ImageSampler,
+};
 use thiserror::Error;
 use vello_cpu::{ImageSource, Level, Pixmap, RenderContext, RenderSettings, Resources};
 
@@ -30,6 +38,8 @@ pub enum RenderError {
         expected: (u32, u32),
         actual: (u32, u32),
     },
+    #[error("picture encoding error: {0}")]
+    Encode(#[from] image::ImageError),
     #[error("GPU initialization error: {0}")]
     GpuInit(String),
 }
@@ -67,6 +77,17 @@ pub struct ImageDiffMetrics {
     pub max_channel_delta: u8,
     pub mean_abs_error: f64,
     pub changed_ratio: f64,
+}
+
+/// A page and where it goes in the window.
+#[derive(Copy, Clone, Debug)]
+pub struct PagePlace<'a> {
+    pub page: &'a PageDisplayList,
+    pub x: f32,
+    pub y: f32,
+    pub dpi: f32,
+    /// Left, top, width and height of what may be drawn on.
+    pub clip: Option<[f32; 4]>,
 }
 
 /// Rich UI vector draw command rendered identically on `vello_cpu` and GPU `vello`.
@@ -131,6 +152,14 @@ pub enum UiDrawCmd {
         h: f32,
     },
     PopClip,
+    /// Parts of a page, such as the picture of a shape on a button.
+    Drawing {
+        x: f32,
+        y: f32,
+        /// Pixels for an inch.
+        dpi: f32,
+        commands: Vec<DrawCommand>,
+    },
 }
 
 /// Pure-Rust `vello_cpu` software renderer.
@@ -144,7 +173,11 @@ pub struct CpuPageRenderer {
     cached_ctx: Option<(u16, u16, RenderContext)>,
     cached_pixmap: Option<(u16, u16, Pixmap)>,
     image_cache: BTreeMap<ImageKey, Option<(ImageSource, u32, u32)>>,
+    soft_cache: HashMap<u64, Option<SoftImage>>,
 }
+
+/// A mask in its colour, its place on the page in EMU and its size in pixels.
+type SoftImage = (ImageSource, [f64; 4], u32, u32);
 
 /// Identifies decoded pixels. The fingerprint guards against another document reusing a media name.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -155,11 +188,12 @@ struct ImageKey {
 }
 
 impl ImageKey {
-    fn new(media_id: &str, raw: &[u8], crop: ImageCrop) -> Self {
+    fn new(media_id: &str, raw: &[u8], crop: ImageCrop, tint: PictureTint) -> Self {
         // Hashing whole photos every frame is too slow, so sample both ends and an even spread.
         const EDGE: usize = 4096;
         let mut h = DefaultHasher::new();
         raw.len().hash(&mut h);
+        tint.hash(&mut h);
         raw[..raw.len().min(EDGE)].hash(&mut h);
         raw[raw.len().saturating_sub(EDGE)..].hash(&mut h);
         for byte in raw.iter().step_by((raw.len() / 1024).max(1)) {
@@ -194,6 +228,7 @@ impl CpuPageRenderer {
             cached_ctx: None,
             cached_pixmap: None,
             image_cache: BTreeMap::new(),
+            soft_cache: HashMap::new(),
         }
     }
 
@@ -208,6 +243,7 @@ impl CpuPageRenderer {
             cached_ctx: None,
             cached_pixmap: None,
             image_cache: BTreeMap::new(),
+            soft_cache: HashMap::new(),
         }
     }
 
@@ -245,18 +281,38 @@ impl CpuPageRenderer {
         media_id: &str,
         raw: &[u8],
         crop: ImageCrop,
+        tint: PictureTint,
     ) -> Option<(ImageSource, u32, u32)> {
         const MAX_CACHED: usize = 64;
-        let key = ImageKey::new(media_id, raw, crop);
+        let key = ImageKey::new(media_id, raw, crop, tint);
         if let Some(hit) = self.image_cache.get(&key) {
             return hit.clone();
         }
         if self.image_cache.len() >= MAX_CACHED {
             self.image_cache.clear();
         }
-        let decoded = decode_cropped(raw, crop);
+        let decoded = decode_cropped(raw, crop, tint);
         self.image_cache.insert(key, decoded.clone());
         decoded
+    }
+
+    fn get_soft(&mut self, shape: &SoftShape) -> Option<SoftImage> {
+        const MAX_CACHED: usize = 128;
+        let mut hasher = DefaultHasher::new();
+        shape.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(hit) = self.soft_cache.get(&key) {
+            return hit.clone();
+        }
+        if self.soft_cache.len() >= MAX_CACHED {
+            self.soft_cache.clear();
+        }
+        let image = soft_mask(shape).map(|mask| {
+            let image = image_source(mask.pixels(shape), mask.width, mask.height);
+            (image, mask.frame, mask.width, mask.height)
+        });
+        self.soft_cache.insert(key, image.clone());
+        image
     }
 
     fn get_font_data(&mut self, fonts: &FontDatabase, font_id: FontId) -> Option<FontData> {
@@ -291,7 +347,7 @@ impl CpuPageRenderer {
         let px_h = (page.height.to_px_f32(dpi).ceil() as u32).clamp(1, u32::from(u16::MAX)) as u16;
         let mut ctx = self.take_or_create_ctx(px_w, px_h);
 
-        self.encode_display_list(&mut ctx, page, fonts, media, 0.0, 0.0, dpi);
+        self.encode_commands(&mut ctx, &page.commands, fonts, media, 0.0, 0.0, dpi);
 
         ctx.flush();
         let mut pixmap = self.take_or_create_pixmap(px_w, px_h);
@@ -310,7 +366,7 @@ impl CpuPageRenderer {
         height: u32,
         bg: Color,
         ui_behind: &[UiDrawCmd],
-        pages: &[(&PageDisplayList, f32, f32, f32)],
+        pages: &[PagePlace<'_>],
         ui_front: &[UiDrawCmd],
         fonts: &FontDatabase,
     ) -> RgbaImage {
@@ -337,7 +393,7 @@ impl CpuPageRenderer {
         height: u32,
         bg: Color,
         ui_behind: &[UiDrawCmd],
-        pages: &[(&PageDisplayList, f32, f32, f32)],
+        pages: &[PagePlace<'_>],
         page_overlays: &[UiDrawCmd],
         ui_front: &[UiDrawCmd],
         fonts: &FontDatabase,
@@ -375,7 +431,7 @@ impl CpuPageRenderer {
         height: u32,
         bg: Color,
         ui_behind: &[UiDrawCmd],
-        pages: &[(&PageDisplayList, f32, f32, f32)],
+        pages: &[PagePlace<'_>],
         page_overlays: &[UiDrawCmd],
         ui_front: &[UiDrawCmd],
         fonts: &FontDatabase,
@@ -416,7 +472,7 @@ impl CpuPageRenderer {
         h: u16,
         bg: Color,
         ui_behind: &[UiDrawCmd],
-        pages: &[(&PageDisplayList, f32, f32, f32)],
+        pages: &[PagePlace<'_>],
         page_overlays: &[UiDrawCmd],
         ui_front: &[UiDrawCmd],
         fonts: &FontDatabase,
@@ -425,12 +481,19 @@ impl CpuPageRenderer {
         ctx.set_paint(to_alpha_color(bg));
         ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
 
-        self.encode_ui_cmds(ctx, ui_behind, fonts);
-        for (page, ox, oy, dpi) in pages {
-            self.encode_display_list(ctx, page, fonts, media, *ox, *oy, *dpi);
+        self.encode_ui_cmds(ctx, ui_behind, fonts, media);
+        for place in pages {
+            if let Some([x, y, w, h]) = place.clip.map(|c| c.map(f64::from)) {
+                ctx.push_clip_rect(&Rect::new(x, y, x + w, y + h));
+            }
+            let (x, y, dpi) = (place.x, place.y, place.dpi);
+            self.encode_commands(ctx, &place.page.commands, fonts, media, x, y, dpi);
+            if place.clip.is_some() {
+                ctx.pop_clip();
+            }
         }
-        self.encode_ui_cmds(ctx, page_overlays, fonts);
-        self.encode_ui_cmds(ctx, ui_front, fonts);
+        self.encode_ui_cmds(ctx, page_overlays, fonts, media);
+        self.encode_ui_cmds(ctx, ui_front, fonts, media);
     }
 
     fn encode_ui_cmds(
@@ -438,10 +501,17 @@ impl CpuPageRenderer {
         ctx: &mut RenderContext,
         cmds: &[UiDrawCmd],
         fonts: &FontDatabase,
+        media: &BTreeMap<String, Vec<u8>>,
     ) {
         let mut clip_depth = 0_usize;
         for cmd in cmds {
             match cmd {
+                UiDrawCmd::Drawing {
+                    x,
+                    y,
+                    dpi,
+                    commands,
+                } => self.encode_commands(ctx, commands, fonts, media, *x, *y, *dpi),
                 UiDrawCmd::FillRect { x, y, w, h, color } => {
                     if color.a == 0 || *w <= 0.0 || *h <= 0.0 {
                         continue;
@@ -634,10 +704,11 @@ impl CpuPageRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_display_list(
+    #[allow(clippy::too_many_arguments)]
+    fn encode_commands(
         &mut self,
         ctx: &mut RenderContext,
-        page: &PageDisplayList,
+        commands: &[DrawCommand],
         fonts: &FontDatabase,
         media: &BTreeMap<String, Vec<u8>>,
         offset_x_px: f32,
@@ -647,8 +718,82 @@ impl CpuPageRenderer {
         let mut clip_depth = 0_usize;
         let mut transforms: Vec<Affine> = Vec::new();
         let mut base = Affine::IDENTITY;
-        for cmd in &page.commands {
+        let space = EmuSpace {
+            x: f64::from(offset_x_px),
+            y: f64::from(offset_y_px),
+            scale: f64::from(dpi) / 914_400.0,
+        };
+        for cmd in commands {
             match cmd {
+                DrawCommand::DrawPath {
+                    path,
+                    paint,
+                    stroke,
+                } => {
+                    ctx.set_transform(base);
+                    match paint {
+                        Paint::Solid(color) => ctx.set_paint(to_alpha_color(*color)),
+                        Paint::Picture {
+                            media_id,
+                            frame,
+                            tint,
+                        } => {
+                            let raw = media.get(media_id);
+                            let image = raw.and_then(|raw| {
+                                self.get_image(media_id, raw, ImageCrop::default(), *tint)
+                            });
+                            let Some((image, w, h)) = image else {
+                                continue;
+                            };
+                            let x = f64::from(offset_x_px + frame.x.to_px_f32(dpi));
+                            let y = f64::from(offset_y_px + frame.y.to_px_f32(dpi));
+                            let sx = f64::from(frame.width.to_px_f32(dpi)) / f64::from(w);
+                            let sy = f64::from(frame.height.to_px_f32(dpi)) / f64::from(h);
+                            ctx.set_paint_transform(
+                                Affine::translate((x, y)) * Affine::scale_non_uniform(sx, sy),
+                            );
+                            ctx.set_paint(ImageBrush {
+                                image,
+                                sampler: ImageSampler::default(),
+                            });
+                        }
+                        gradient => match space.gradient(gradient) {
+                            Some(gradient) => ctx.set_paint(gradient),
+                            None => continue,
+                        },
+                    }
+                    let path = space.path(path);
+                    if let Some(stroke) = stroke {
+                        ctx.set_stroke(space.stroke(stroke));
+                        ctx.stroke_path(&path);
+                    } else {
+                        ctx.fill_path(&path);
+                    }
+                    ctx.reset_paint_transform();
+                }
+                DrawCommand::DrawSoft(shape) => {
+                    let Some((image, [x, y, w, h], pw, ph)) = self.get_soft(shape) else {
+                        continue;
+                    };
+                    let (x, y) = (space.x + x * space.scale, space.y + y * space.scale);
+                    let (w, h) = (w * space.scale, h * space.scale);
+                    ctx.set_transform(base);
+                    ctx.set_paint_transform(
+                        Affine::translate((x, y))
+                            * Affine::scale_non_uniform(w / f64::from(pw), h / f64::from(ph)),
+                    );
+                    ctx.set_paint(ImageBrush {
+                        image,
+                        sampler: ImageSampler::default(),
+                    });
+                    ctx.fill_rect(&Rect::new(x, y, x + w, y + h));
+                    ctx.reset_paint_transform();
+                }
+                DrawCommand::PushClipPath(path) => {
+                    ctx.set_transform(base);
+                    ctx.push_clip_path(&space.path(path));
+                    clip_depth += 1;
+                }
                 DrawCommand::FillRect { rect, color } => {
                     if color.a == 0 {
                         continue;
@@ -725,6 +870,7 @@ impl CpuPageRenderer {
                     dest,
                     crop,
                     transform,
+                    tint,
                 } => {
                     let x0 = f64::from(offset_x_px + dest.x.to_px_f32(dpi));
                     let y0 = f64::from(offset_y_px + dest.y.to_px_f32(dpi));
@@ -741,7 +887,7 @@ impl CpuPageRenderer {
                     ctx.set_transform(placed);
                     let decoded = media
                         .get(media_id)
-                        .and_then(|raw| self.get_image(media_id, raw, *crop));
+                        .and_then(|raw| self.get_image(media_id, raw, *crop, *tint));
                     if let Some((source, cw, ch)) = decoded {
                         let brush = ImageBrush {
                             image: source,
@@ -802,7 +948,11 @@ impl CpuPageRenderer {
 
 /// Probes whether a `wgpu` GPU adapter suitable for `vello` compute shaders is available;
 /// returns `RenderBackend::CpuVello` automatically if unavailable (`TC-UI-008`).
-fn decode_cropped(raw: &[u8], crop: ImageCrop) -> Option<(ImageSource, u32, u32)> {
+fn decode_cropped(
+    raw: &[u8],
+    crop: ImageCrop,
+    tint: PictureTint,
+) -> Option<(ImageSource, u32, u32)> {
     let rgba = image::load_from_memory(raw).ok()?.to_rgba8();
     let (iw, ih) = rgba.dimensions();
     let inset = |permille: u16, side: u32| (u64::from(permille) * u64::from(side) / 1000) as u32;
@@ -814,20 +964,110 @@ fn decode_cropped(raw: &[u8], crop: ImageCrop) -> Option<(ImageSource, u32, u32)
     let cy1 = ih
         .saturating_sub(inset(crop.bottom_permille, ih))
         .max(cy0 + 1);
-    let cropped = if crop == ImageCrop::default() {
+    let mut cropped = if crop == ImageCrop::default() {
         rgba
     } else {
         image::imageops::crop_imm(&rgba, cx0, cy0, cx1 - cx0, cy1 - cy0).to_image()
     };
     let (width, height) = cropped.dimensions();
+    tint.apply(&mut cropped, width, height);
+    Some((
+        image_source(cropped.into_raw(), width, height),
+        width,
+        height,
+    ))
+}
+
+fn image_source(pixels: Vec<u8>, width: u32, height: u32) -> ImageSource {
     let data = ImageData {
-        data: Blob::new(Arc::new(cropped.into_raw())),
+        data: Blob::new(Arc::new(pixels)),
         format: ImageFormat::Rgba8,
         alpha_type: ImageAlphaType::Alpha,
         width,
         height,
     };
-    Some((ImageSource::from_peniko_image_data(&data), width, height))
+    ImageSource::from_peniko_image_data(&data)
+}
+
+/// Places things given in EMU on a page of which only a part may be shown.
+#[derive(Copy, Clone)]
+struct EmuSpace {
+    x: f64,
+    y: f64,
+    scale: f64,
+}
+
+impl EmuSpace {
+    fn point(self, [x, y]: [i32; 2]) -> (f64, f64) {
+        (
+            self.x + f64::from(x) * self.scale,
+            self.y + f64::from(y) * self.scale,
+        )
+    }
+
+    fn path(self, ops: &[PathOp]) -> BezPath {
+        let mut path = BezPath::new();
+        let mut started = false;
+        for op in ops {
+            match *op {
+                PathOp::Move(p) => path.move_to(self.point(p)),
+                _ if !started => path.move_to((self.x, self.y)),
+                PathOp::Line(p) => path.line_to(self.point(p)),
+                PathOp::Cubic([a, b, c, d, x, y]) => {
+                    path.curve_to(self.point([a, b]), self.point([c, d]), self.point([x, y]));
+                }
+                PathOp::Close => path.close_path(),
+            }
+            started = true;
+        }
+        path
+    }
+
+    fn stroke(self, stroke: &PathStroke) -> Stroke {
+        let width = (f64::from(stroke.width) * self.scale).max(0.75);
+        let cap = if stroke.round { Cap::Round } else { Cap::Butt };
+        let line = Stroke::new(width).with_caps(cap).with_join(Join::Miter);
+        if stroke.dash.is_empty() {
+            return line;
+        }
+        // Round ends reach into the gaps.
+        let ends = if stroke.round { width } else { 0.0 };
+        let dashes = stroke.dash.iter().enumerate().map(|(n, part)| {
+            let length = f64::from(*part) * self.scale;
+            if n % 2 == 0 {
+                (length - ends).max(0.01)
+            } else {
+                length + ends
+            }
+        });
+        line.with_dashes(0.0, dashes)
+    }
+
+    fn gradient(self, paint: &Paint) -> Option<Gradient> {
+        let (gradient, stops) = match paint {
+            Paint::Linear { from, to, stops } => (
+                Gradient::new_linear(self.point(*from), self.point(*to)),
+                stops,
+            ),
+            Paint::Radial {
+                center,
+                radius,
+                stops,
+            } => {
+                let radius = (f64::from(*radius) * self.scale) as f32;
+                (Gradient::new_radial(self.point(*center), radius), stops)
+            }
+            Paint::Solid(_) | Paint::Picture { .. } => return None,
+        };
+        let stops: Vec<ColorStop> = stops
+            .iter()
+            .map(|(at, color)| ColorStop {
+                offset: f32::from(*at) / 1000.0,
+                color: DynamicColor::from_alpha_color(to_alpha_color(*color)),
+            })
+            .collect();
+        Some(gradient.with_stops(stops.as_slice()))
+    }
 }
 
 pub fn resolve_runtime_backend(preferred: RenderBackend) -> RenderBackend {
@@ -896,6 +1136,29 @@ fn pixmap_to_rgba(pixmap: &Pixmap) -> RgbaImage {
     }
 }
 
+/// Writes a page as PNG, or as JPEG if the name ends so.
+pub fn save_page_image(img: &RgbaImage, path: &Path) -> Result<(), RenderError> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg") {
+        return save_rgba_png(img, path);
+    }
+    let rgb: Vec<u8> = img
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| {
+            // What is transparent shows paper.
+            let over = |c: u8| 255 - (u32::from(255 - c) * u32::from(p[3]) / 255) as u8;
+            [over(p[0]), over(p[1]), over(p[2])]
+        })
+        .collect();
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 92);
+    encoder.encode(&rgb, img.width, img.height, image::ExtendedColorType::Rgb8)?;
+    Ok(())
+}
+
 pub fn save_rgba_png(img: &RgbaImage, path: &Path) -> Result<(), RenderError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -909,6 +1172,18 @@ pub fn save_rgba_png(img: &RgbaImage, path: &Path) -> Result<(), RenderError> {
     let mut writer = encoder.write_header()?;
     writer.write_image_data(&img.pixels)?;
     Ok(())
+}
+
+/// The picture as the bytes of a PNG file.
+pub fn png_bytes(img: &RgbaImage) -> Result<Vec<u8>, RenderError> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&img.pixels)?;
+    writer.finish()?;
+    Ok(out)
 }
 
 pub fn load_rgba_png(path: &Path) -> Result<RgbaImage, RenderError> {

@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use kata_io::{export_pdf_bytes, import_pdf_bytes};
 use kata_layout::{DrawCommand, LayoutEngine, LayoutSnapshot};
 use kata_model::{
-    Alignment, Block, BorderStyle, CellBorders, ColorValue, Document, FloatContent, Paragraph,
-    ParagraphProps, Table, UnderlineStyle,
+    Alignment, Block, BorderStyle, CellBorders, ColorValue, Document, Paragraph, ParagraphProps,
+    Table, UnderlineStyle,
 };
 use kata_ooxml::{read_docx_bytes, write_docx_bytes};
 use kata_primitives::{Color, Twip};
@@ -340,14 +340,8 @@ fn a_line_near_no_text_moves_with_the_paragraph_it_was_near() {
     let doc = open(&invoice());
     let line = doc.floats.values().next().expect("signature line");
     assert_eq!(doc.floats.len(), 1);
-    assert!(matches!(
-        &line.content,
-        FloatContent::TextBox {
-            fill: Some(_),
-            border: None,
-            ..
-        }
-    ));
+    let shape = line.shape().expect("a drawn line");
+    assert!(!shape.fill.is_none() && shape.line.is_none());
     let anchor = doc.paragraph(line.anchor_para).unwrap();
     assert!(anchor.plain_text().contains("Some Person"));
     // Word and LibreOffice measure from different places if there is space above the paragraph.

@@ -1,12 +1,13 @@
 use std::path::Path;
 
 use kata_render::{CpuPageRenderer, save_rgba_png};
+use kata_ui::gallery::Gallery;
 use kata_ui::widgets::{
     ActivePopover, BackstageSection, InlineModalKind, WidgetAction, build_word_ui_frame,
 };
 use kata_ui::{
-    AppController, ModalDialogKind, Modifiers, RibbonTab, StarterTemplate, UiEvent, UiKey, UiTheme,
-    build_template_document,
+    AppController, FormAction, FormKind, ModalDialogKind, Modifiers, RibbonTab, StarterTemplate,
+    Target, UiEvent, UiKey, UiTheme, WordCommand, build_template_document,
 };
 use tempfile::tempdir;
 
@@ -352,19 +353,21 @@ fn wordcraft_parity_dialogs_palette_context_menu_mailings_and_multiparagraph() {
         timestamp_ms: 220,
     });
     assert!(!ctrl.command_palette_open);
-    assert_eq!(ctrl.modal_dialog, Some(ModalDialogKind::Font));
+    let open = |ctrl: &AppController| ctrl.form.as_ref().map(|f| f.kind);
+    assert_eq!(open(&ctrl), Some(FormKind::Font(Target::Selection)));
     if let Some(dir) = &dump_dir {
         let img = ctrl.render_frame_rgba(&mut renderer);
         save_rgba_png(&img, &Path::new(dir).join("word_ui_font_dialog.png")).unwrap();
     }
     // Toggle ALL CAPS inside Font dialog, then close with Escape
-    click_action(&mut ctrl, |a| matches!(a, WidgetAction::ToggleAllCaps));
+    let toggle = |key| WidgetAction::Form(Box::new(FormAction::Toggle(key)));
+    click_action(&mut ctrl, |a| *a == toggle("all_caps"));
     ctrl.handle_event(UiEvent::KeyDown {
         key: UiKey::Escape,
         mods: Modifiers::default(),
         timestamp_ms: 230,
     });
-    assert_eq!(ctrl.modal_dialog, None);
+    assert_eq!(open(&ctrl), None);
 
     // 4. Verify Paragraph, Page Setup, Word Count (Ctrl+Shift+G), Shortcuts (Ctrl+/), Hyperlink (Ctrl+K)
     ctrl.handle_event(UiEvent::KeyDown {
@@ -378,15 +381,15 @@ fn wordcraft_parity_dialogs_palette_context_menu_mailings_and_multiparagraph() {
     });
     assert_eq!(ctrl.modal_dialog, Some(ModalDialogKind::WordCount));
     let _ = ctrl.render_frame_rgba(&mut renderer);
-    ctrl.modal_dialog = Some(ModalDialogKind::Paragraph);
-    let _ = ctrl.render_frame_rgba(&mut renderer);
-    click_action(&mut ctrl, |a| matches!(a, WidgetAction::ToggleKeepWithNext));
-    ctrl.modal_dialog = Some(ModalDialogKind::PageSetup);
-    let _ = ctrl.render_frame_rgba(&mut renderer);
-    click_action(&mut ctrl, |a| {
-        matches!(a, WidgetAction::MarginDelta { side: 0, .. })
-    });
     ctrl.modal_dialog = None;
+    for kind in [FormKind::Paragraph(Target::Selection), FormKind::PageSetup] {
+        ctrl.dispatch_widget_action(WidgetAction::OpenForm(kind), 0.0, 0.0);
+        let _ = ctrl.render_frame_rgba(&mut renderer);
+        assert_eq!(open(&ctrl), Some(kind));
+        let ok = WidgetAction::Form(Box::new(FormAction::Ok));
+        click_action(&mut ctrl, |a| *a == ok);
+        assert_eq!(open(&ctrl), None);
+    }
     ctrl.handle_event(UiEvent::KeyDown {
         key: UiKey::Char('/'),
         mods: Modifiers {
@@ -454,10 +457,14 @@ fn wordcraft_parity_dialogs_palette_context_menu_mailings_and_multiparagraph() {
         text: "Dear ".into(),
         timestamp_ms: 320,
     });
-    click_action(&mut mail_ctrl, |a| {
-        matches!(a, WidgetAction::MailLoadSampleData)
-    });
-    assert_eq!(mail_ctrl.mail_merge_records.len(), 3);
+    mail_ctrl.mail.list = kata_io::parse_csv_list(
+        "Name,Company\nAda Lovelace,Engines\nAlan Turing,Bletchley\nGrace Hopper,COBOL",
+    );
+    let fields = ActivePopover::Gallery(Gallery::MergeFields);
+    click_action(
+        &mut mail_ctrl,
+        |a| matches!(a, WidgetAction::TogglePopover(p) if *p == fields),
+    );
     click_action(
         &mut mail_ctrl,
         |a| matches!(a, WidgetAction::MailInsertField(f) if f == "Name"),
@@ -468,15 +475,19 @@ fn wordcraft_parity_dialogs_palette_context_menu_mailings_and_multiparagraph() {
     });
     click_action(
         &mut mail_ctrl,
+        |a| matches!(a, WidgetAction::TogglePopover(p) if *p == fields),
+    );
+    click_action(
+        &mut mail_ctrl,
         |a| matches!(a, WidgetAction::MailInsertField(f) if f == "Company"),
     );
     if let Some(dir) = &dump_dir {
         let img = mail_ctrl.render_frame_rgba(&mut renderer);
         save_rgba_png(&img, &Path::new(dir).join("word_ui_mailings.png")).unwrap();
     }
-    click_action(&mut mail_ctrl, |a| {
-        matches!(a, WidgetAction::MailFinishMerge)
-    });
+    mail_ctrl.dirty_since_save = false;
+    mail_ctrl.open_form(FormKind::FinishMerge { print: false });
+    mail_ctrl.dispatch_widget_action(WidgetAction::Form(Box::new(FormAction::Ok)), 0.0, 0.0);
     let all_text: String = mail_ctrl
         .doc
         .ordered_paragraph_ids()
@@ -788,21 +799,18 @@ fn groups_1_2_3_home_tools_extra_dialogs_and_contextual_tabs() {
     );
     assert!(ctrl.doc.paragraph(pids[1]).unwrap().props.borders.is_some());
 
-    ctrl.dispatch_widget_action(
-        WidgetAction::OpenModalDialog(ModalDialogKind::Tabs),
-        0.0,
-        0.0,
-    );
-    click_action(&mut ctrl, |a| {
-        matches!(
-            a,
-            WidgetAction::TabsSetAlign(kata_model::TabAlignment::Right)
-        )
+    let press = |ctrl: &mut AppController, action| {
+        let action = WidgetAction::Form(Box::new(action));
+        click_action(ctrl, |a| *a == action);
+    };
+    let tabs = FormKind::Tabs(Target::Selection);
+    ctrl.dispatch_widget_action(WidgetAction::OpenForm(tabs), 0.0, 0.0);
+    ctrl.handle_event(UiEvent::TextInput {
+        text: "3\"".into(),
+        timestamp_ms: 200,
     });
-    click_action(&mut ctrl, |a| {
-        matches!(a, WidgetAction::TabsSetLeader(kata_model::TabLeader::Dot))
-    });
-    click_action(&mut ctrl, |a| matches!(a, WidgetAction::TabsAdd));
+    press(&mut ctrl, FormAction::Press("set"));
+    press(&mut ctrl, FormAction::Ok);
     assert_eq!(ctrl.doc.paragraph(pids[1]).unwrap().props.tabs.len(), 1);
 
     ctrl.dispatch_widget_action(
@@ -834,29 +842,20 @@ fn groups_1_2_3_home_tools_extra_dialogs_and_contextual_tabs() {
             .contains('Ω')
     );
 
-    ctrl.dispatch_widget_action(
-        WidgetAction::OpenModalDialog(ModalDialogKind::ModifyStyle),
-        0.0,
-        0.0,
-    );
-    click_action(&mut ctrl, |a| matches!(a, WidgetAction::StyleToggleItalic));
+    let modify = WidgetAction::OpenForm(FormKind::ModifyStyle);
+    ctrl.dispatch_widget_action(modify, 0.0, 0.0);
+    press(&mut ctrl, FormAction::Toggle("italic"));
+    press(&mut ctrl, FormAction::Ok);
     assert_eq!(
-        ctrl.doc.styles.styles.get("Heading1").unwrap().rpr.italic,
+        ctrl.doc.styles.styles["Normal"].rpr.italic,
         kata_model::ToggleProp::ToggleOn
     );
 
-    ctrl.dispatch_widget_action(
-        WidgetAction::OpenModalDialog(ModalDialogKind::CustomWatermark),
-        0.0,
-        0.0,
-    );
-    click_action(
-        &mut ctrl,
-        |a| matches!(a, WidgetAction::WatermarkSetPresetText(t) if t == "DRAFT"),
-    );
-    click_action(&mut ctrl, |a| {
-        matches!(a, WidgetAction::WatermarkApplyCustom)
-    });
+    let watermark = WidgetAction::OpenForm(FormKind::Watermark);
+    ctrl.dispatch_widget_action(watermark, 0.0, 0.0);
+    let form = ctrl.form.as_mut().unwrap();
+    form.set_text("text", "DRAFT");
+    press(&mut ctrl, FormAction::Ok);
     assert_eq!(
         ctrl.doc.sections[0].props.watermark.as_ref().unwrap().text,
         "DRAFT"
@@ -885,7 +884,7 @@ fn groups_1_2_3_home_tools_extra_dialogs_and_contextual_tabs() {
     ctrl.dispatch_widget_action(WidgetAction::InsertTable { rows: 2, cols: 2 }, 0.0, 0.0);
     ctrl.active_tab = RibbonTab::TableDesign;
     click_action(&mut ctrl, |a| {
-        matches!(a, WidgetAction::TableApplyStyle("AccentBlue"))
+        matches!(a, WidgetAction::Word(WordCommand::TableStyle(_)))
     });
     ctrl.active_tab = RibbonTab::TableLayout;
     click_action(&mut ctrl, |a| {
@@ -893,22 +892,21 @@ fn groups_1_2_3_home_tools_extra_dialogs_and_contextual_tabs() {
     });
     let tid = *ctrl.doc.tables.keys().next().unwrap();
     assert_eq!(ctrl.doc.tables.get(&tid).unwrap().grid_cols.len(), 3);
-    click_action(&mut ctrl, |a| matches!(a, WidgetAction::TableAutoFit));
+    click_action(&mut ctrl, |a| {
+        matches!(a, WidgetAction::Word(WordCommand::DistributeColumns))
+    });
 
     // Group 3: Picture Format contextual tab + 8-point canvas handles + resize
     ctrl.dispatch_widget_action(WidgetAction::InsertTextBox, 0.0, 0.0);
     assert!(ctrl.selected_float.is_some());
-    assert_eq!(ctrl.active_tab, RibbonTab::PictureFormat);
+    assert_eq!(ctrl.active_tab, RibbonTab::ShapeFormat);
     if let Some(dir) = &dump_dir {
         let img = ctrl.render_frame_rgba(&mut renderer);
         save_rgba_png(&img, &Path::new(dir).join("word_ui_picture_handles.png")).unwrap();
     }
     let fid = ctrl.selected_float.unwrap();
     let w_before = ctrl.doc.floats.get(&fid).unwrap().width;
-    click_action(
-        &mut ctrl,
-        |a| matches!(a, WidgetAction::ObjectScale(percent) if *percent > 100),
-    );
+    ctrl.dispatch_widget_action(WidgetAction::ObjectScale(110), 0.0, 0.0);
     assert!(ctrl.doc.floats.get(&fid).unwrap().width > w_before);
 
     // Group 3: Header & Footer contextual tab
@@ -926,12 +924,8 @@ fn groups_1_2_3_home_tools_extra_dialogs_and_contextual_tabs() {
     assert!(!ctrl.editing_header_footer);
 
     // Group 3: Equation contextual tab
-    ctrl.editing_equation = true;
-    ctrl.active_tab = RibbonTab::Equation;
-    click_action(
-        &mut ctrl,
-        |a| matches!(a, WidgetAction::EquationInsertSnippet(s) if s.contains("\\int")),
-    );
+    ctrl.run_word_command(kata_ui::commands::WordCommand::NewEquation);
+    assert_eq!(ctrl.active_tab, RibbonTab::Equation);
     if let Some(dir) = &dump_dir {
         let img = ctrl.render_frame_rgba(&mut renderer);
         save_rgba_png(&img, &Path::new(dir).join("word_ui_equation_tab.png")).unwrap();
@@ -1151,7 +1145,7 @@ fn table_edit_resize_multicell_selection_and_cursor_below_table() {
     assert_ne!(cell_00, below_para);
     assert!(find_cell(&ctrl.doc, cell_00).is_some());
 
-    // 2. Type in cell (0, 0) and press Enter -> must create a multi-line SoftBreak inside the cell
+    // 2. Type in cell (0, 0) and press Enter -> must start a new paragraph inside the cell
     ctrl.handle_event(UiEvent::TextInput {
         text: "Header 1".to_string(),
         timestamp_ms: 20,
@@ -1165,16 +1159,17 @@ fn table_edit_resize_multicell_selection_and_cursor_below_table() {
         text: "Line 2".to_string(),
         timestamp_ms: 30,
     });
+    let second = ctrl.doc.selection.head.paragraph;
+    assert_ne!(second, cell_00);
     assert_eq!(
-        ctrl.doc.selection.head.paragraph, cell_00,
-        "Enter inside table cell should keep caret in the cell with SoftBreak"
+        find_cell(&ctrl.doc, second),
+        find_cell(&ctrl.doc, cell_00),
+        "Enter inside a table cell keeps the caret in the cell"
     );
-    assert!(
-        ctrl.doc
-            .paragraph(cell_00)
-            .unwrap()
-            .plain_text()
-            .contains("Header 1\nLine 2")
+    let text = |id| ctrl.doc.paragraph(id).unwrap().plain_text();
+    assert_eq!(
+        (text(cell_00).as_str(), text(second).as_str()),
+        ("Header 1", "Line 2")
     );
 
     // 3. Tab across cells & type labels

@@ -1,11 +1,9 @@
 //! Things put into the document: breaks, headers, notes, fields, dates and other files.
 
-use std::collections::BTreeMap;
-
 use kata_model::{
     Block, ContentsLine, DocOp, DocPos, Document, HeaderFooterStory, InlineKind, NoteStory,
-    Paragraph, ParagraphProps, RevisionKind, Run, RunProps, SectionBreakType, SectionProps,
-    Selection, Table, Transaction,
+    Paragraph, ParagraphProps, Run, RunProps, SectionBreakType, SectionProps, Selection,
+    Transaction,
 };
 use kata_primitives::{Color, NodeId, RectTwip};
 
@@ -54,6 +52,13 @@ enum SlotKind {
 }
 
 const SLOTS: [SlotKind; 3] = [SlotKind::Default, SlotKind::First, SlotKind::Even];
+
+/// Takes the headers or footers from a section.
+pub(crate) fn clear_margin_slots(props: &mut SectionProps, is_header: bool) {
+    for kind in SLOTS {
+        *slot(props, is_header, kind) = None;
+    }
+}
 
 impl AppController {
     // --- Sections ---
@@ -114,7 +119,7 @@ impl AppController {
         }
     }
 
-    pub(super) fn insert_section_break(&mut self, kind: SectionBreakType) {
+    pub(crate) fn insert_section_break(&mut self, kind: SectionBreakType) {
         let head = self.doc.selection.head;
         let Some((section_idx, block_idx)) = self.doc.find_paragraph_location(head.paragraph)
         else {
@@ -198,7 +203,7 @@ impl AppController {
 
     // --- Text ---
 
-    pub(super) fn insert_text(&mut self, text: &str) {
+    pub(crate) fn insert_text(&mut self, text: &str) {
         self.insert_text_at_selection(text, 0, false);
     }
 
@@ -260,40 +265,6 @@ impl AppController {
         // The cursor goes to the new page.
         self.doc.selection = sel;
         self.ensure_caret_visible();
-    }
-
-    pub(super) fn insert_cover_page(&mut self) {
-        let mut paragraph = |text: &str, style: &str, space: i32| {
-            let props = ParagraphProps {
-                style_id: Some(style.into()),
-                space_before: Some(kata_primitives::Twip(space)),
-                alignment: Some(kata_model::Alignment::Center),
-                ..ParagraphProps::default()
-            };
-            Paragraph::with_text(self.doc.alloc_node_id(), text, props)
-        };
-        let title = paragraph("Document title", "Title", 4000);
-        let subtitle = paragraph("Subtitle", "Normal", 240);
-        let mut date = paragraph(&today(), "Normal", 240);
-        date.runs.push(Run {
-            content: InlineKind::PageBreak,
-            ..Run::text("", RunProps::default())
-        });
-        let sel = Selection {
-            anchor: DocPos::body(title.id, 0),
-            head: DocPos::body(title.id, title.logical_len()),
-        };
-        let ops = [title, subtitle, date]
-            .into_iter()
-            .enumerate()
-            .map(|(block_idx, paragraph)| DocOp::InsertParagraph {
-                section_idx: 0,
-                block_idx,
-                paragraph,
-            })
-            .collect();
-        let tx = Transaction::new("Cover Page", ops);
-        self.commit_tx(tx.with_selections(self.doc.selection, sel));
     }
 
     pub(super) fn remove_link(&mut self) {
@@ -622,7 +593,7 @@ impl AppController {
     // --- Notes ---
 
     /// The note a paragraph belongs to: its id, and whether it is an endnote.
-    fn note_of(&self, para: NodeId) -> Option<(u32, bool)> {
+    pub(crate) fn note_of(&self, para: NodeId) -> Option<(u32, bool)> {
         let holds = |note: &&NoteStory| note.blocks.contains(&Block::Paragraph(para));
         let foot = self
             .doc
@@ -635,6 +606,11 @@ impl AppController {
 
     /// Adds a note at the cursor and goes to it, ready to type.
     pub(crate) fn insert_note(&mut self, endnote: bool) {
+        self.insert_marked_note(endnote, None);
+    }
+
+    /// `own` is a mark that is not counted, such as an asterisk.
+    pub(crate) fn insert_marked_note(&mut self, endnote: bool, own: Option<String>) {
         let sel = self.doc.selection;
         if self.block_location(sel.head.paragraph).is_none() {
             self.say("Notes can be added to the text itself only");
@@ -650,6 +626,7 @@ impl AppController {
         let note = NoteStory {
             id,
             blocks: vec![Block::Paragraph(para)],
+            mark: own,
         };
         let owned_paragraphs = vec![Paragraph::new(para, ParagraphProps::default())];
         // The mark goes behind the selected words.
@@ -703,7 +680,7 @@ impl AppController {
     }
 
     /// Goes to the next of some places, starting over at the end.
-    pub(super) fn go_to_next(
+    pub(crate) fn go_to_next(
         &mut self,
         places: &[DocPos],
         back: bool,
@@ -772,7 +749,7 @@ impl AppController {
 
     // --- Fields ---
 
-    pub(super) fn fields(&self) -> Vec<(NodeId, usize, usize, String)> {
+    pub(crate) fn fields(&self) -> Vec<(NodeId, usize, usize, String)> {
         let mut out = Vec::new();
         let mut ids = self.doc.all_editable_paragraph_ids();
         let head = self.doc.selection.head.paragraph;
@@ -792,7 +769,7 @@ impl AppController {
     }
 
     /// Paragraph, start and code of the field at the cursor.
-    pub(super) fn field_here(&self) -> Option<(NodeId, usize, String)> {
+    pub(crate) fn field_here(&self) -> Option<(NodeId, usize, String)> {
         let head = self.doc.selection.head;
         self.fields()
             .into_iter()
@@ -811,62 +788,22 @@ impl AppController {
         self.go_to_next(&places, back, "The document has no fields");
     }
 
-    pub(super) fn insert_field(&mut self, code: &str) {
+    pub(crate) fn insert_field(&mut self, code: &str) {
         let code = code.trim().trim_matches(['{', '}']).trim();
-        let name = code
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let cached_result = match name.as_str() {
-            "PAGE" | "NUMPAGES" | "SECTION" => "1".to_string(),
-            "DATE" | "TIME" | "CREATEDATE" | "SAVEDATE" | "PRINTDATE" => today(),
-            "AUTHOR" | "USERNAME" => self.doc.track_author.clone(),
-            "FILENAME" => self.save_file_name(),
-            _ => format!("{{{code}}}"),
-        };
-        let item = InlineKind::Field {
-            code: code.to_string(),
-            cached_result,
-        };
-        self.insert_inline("Insert Field", item);
-        self.refresh_fields();
-        let head = self.doc.selection.head;
-        let end = self
-            .fields()
-            .into_iter()
-            .find(|(para, start, ..)| *para == head.paragraph && *start < head.byte_offset)
-            .map(|(_, _, end, _)| end);
-        if let Some(end) = end.filter(|end| *end > head.byte_offset) {
-            self.doc.selection = Selection::caret(DocPos::body(head.paragraph, end));
+        if !code.is_empty() {
+            self.insert_fresh_field("Insert Field", code, Vec::new(), None);
         }
-    }
-
-    pub(super) fn insert_cross_reference(&mut self, name: &str) -> bool {
-        let known = self.doc.bookmarks.values().any(|b| b.name == name);
-        if known {
-            self.insert_field(&format!("REF {name} \\h"));
-        }
-        known
     }
 
     pub(super) fn change_field_code(&mut self, code: &str) {
         let Some((para, start, _)) = self.field_here() else {
             return;
         };
-        let code = code.to_string();
-        self.edit_runs("Edit Field", &[para], |_, at, run| {
-            if at == start
-                && let InlineKind::Field { code: old, .. } = &mut run.content
-            {
-                old.clone_from(&code);
-            }
-        });
-        self.refresh_fields();
+        self.set_field_code(para, start, code);
     }
 
     /// Changes the runs of some paragraphs as one step. `edit` gets paragraph, offset and run.
-    pub(super) fn edit_runs(
+    pub(crate) fn edit_runs(
         &mut self,
         label: &str,
         paras: &[NodeId],
@@ -896,19 +833,70 @@ impl AppController {
     }
 
     /// Fields in the selection, or the one at the cursor, stay as the text they show.
-    pub(super) fn unlink_fields(&mut self) {
+    /// Whether a run is selected, or at the cursor if nothing is selected.
+    fn run_chooser(&self) -> impl Fn(NodeId, usize, usize) -> bool + use<> {
         let sel = self.doc.selection;
-        let here = self.field_here();
-        let paras = self.selected_paragraphs();
+        let here = self.field_here().map(|(para, start, _)| (para, start));
         let one_paragraph = sel.anchor.paragraph == sel.head.paragraph;
         let (a, b) = (sel.anchor.byte_offset, sel.head.byte_offset);
-        let changed = self.edit_runs("Unlink Fields", &paras, |para, at, run| {
-            let inside = if sel.is_collapsed() {
-                here.as_ref()
-                    .is_some_and(|(p, start, _)| *p == para && *start == at)
+        move |para, at, len| {
+            if sel.is_collapsed() {
+                here == Some((para, at))
             } else {
-                !one_paragraph || (at < a.max(b) && at + run.logical_len() > a.min(b))
+                !one_paragraph || (at < a.max(b) && at + len > a.min(b))
+            }
+        }
+    }
+
+    /// Keeps the results of the selected fields as they are, or lets them be updated again.
+    pub(super) fn lock_fields(&mut self, lock: bool) {
+        let (paras, chosen) = (self.selected_paragraphs(), self.run_chooser());
+        let mut count = 0;
+        self.edit_runs("Lock Fields", &paras, |para, at, run| {
+            let len = run.logical_len();
+            if let InlineKind::Field { flags, .. } = &mut run.content
+                && chosen(para, at, len)
+            {
+                flags.locked = lock;
+                count += 1;
+            }
+        });
+        self.say(match (count, lock) {
+            (0, _) => "There is no field here".to_string(),
+            (n, true) => format!("{n} field(s) keep their results from now on"),
+            (n, false) => format!("{n} field(s) are updated again"),
+        });
+    }
+
+    /// Shows the code of the fields here instead of their results, or the other way round.
+    pub(super) fn toggle_codes_here(&mut self) {
+        let (paras, chosen) = (self.selected_paragraphs(), self.run_chooser());
+        let mut to = None;
+        for para in paras {
+            let mut at = 0;
+            let Some(p) = self.doc.paragraphs.get_mut(&para) else {
+                continue;
             };
+            for run in &mut p.runs {
+                let len = run.logical_len();
+                if let InlineKind::Field { flags, .. } = &mut run.content
+                    && chosen(para, at, len)
+                {
+                    flags.show_code = *to.get_or_insert(!flags.show_code);
+                }
+                at += len;
+            }
+        }
+        if to.is_none() {
+            self.say("There is no field here");
+        }
+        self.relayout();
+    }
+
+    pub(crate) fn unlink_fields(&mut self) {
+        let (paras, chosen) = (self.selected_paragraphs(), self.run_chooser());
+        let changed = self.edit_runs("Unlink Fields", &paras, |para, at, run| {
+            let inside = chosen(para, at, run.logical_len());
             if inside && let InlineKind::Field { cached_result, .. } = &run.content {
                 run.content = InlineKind::Text(cached_result.clone());
             }
@@ -928,7 +916,7 @@ impl AppController {
             Some(label.trim_matches('"').to_string())
         });
         let label = label.unwrap_or_else(|| "Figure".into());
-        self.insert_list(&List::Captions { label }, None);
+        self.insert_list(&List::captions(&label), None, 1);
     }
 
     pub(super) fn remove_toc(&mut self) {
@@ -966,7 +954,7 @@ impl AppController {
             return;
         }
         let sel = self.doc.selection;
-        self.commit_tx(Transaction::new("Remove Table of Contents", ops));
+        self.commit_tx(Transaction::new("Remove Table of Contents", ops).untracked());
         self.keep_selection_valid(sel);
     }
 
@@ -979,257 +967,5 @@ impl AppController {
             Selection::caret(DocPos::body(self.doc.first_paragraph_id(), 0))
         };
         self.ensure_caret_visible();
-    }
-
-    // --- Other files ---
-
-    /// Puts the text of another document after the paragraph at the cursor.
-    pub(crate) fn insert_document_text(&mut self, other: &Document) {
-        let head = self.doc.selection.head.paragraph;
-        let Some((section_idx, block_idx)) = self.block_location(head) else {
-            self.say("Text from a file needs a place in the text itself");
-            return;
-        };
-        let mut copy = TextCopy {
-            source: other,
-            skipped: !other.floats.is_empty(),
-            ..TextCopy::default_for(other)
-        };
-        let mut inserts = Vec::new();
-        let mut end = None;
-        for block in other.sections.iter().flat_map(|s| &s.blocks) {
-            let block_idx = block_idx + 1 + inserts.len();
-            match *block {
-                Block::Paragraph(id) => {
-                    let Some(paragraph) = copy.paragraph(self, id) else {
-                        continue;
-                    };
-                    end = Some(DocPos::body(paragraph.id, paragraph.logical_len()));
-                    inserts.push(DocOp::InsertParagraph {
-                        section_idx,
-                        block_idx,
-                        paragraph,
-                    });
-                }
-                Block::Table(id) => {
-                    let mut owned_paragraphs = Vec::new();
-                    let mut owned_nested_tables = Vec::new();
-                    let table =
-                        copy.table(self, id, &mut owned_paragraphs, &mut owned_nested_tables);
-                    let Some(table) = table else { continue };
-                    inserts.push(DocOp::InsertTable {
-                        section_idx,
-                        block_idx,
-                        table,
-                        owned_paragraphs,
-                        owned_nested_tables,
-                    });
-                }
-            }
-        }
-        let skipped = copy.skipped;
-        let mut ops = copy.ops;
-        if copy.numbering != self.doc.numbering && !copy.lists.is_empty() {
-            ops.push(DocOp::SetNumberingRegistry {
-                numbering: copy.numbering,
-            });
-        }
-        ops.extend(inserts);
-        let sel = self.doc.selection;
-        let after = end.map_or(sel, Selection::caret);
-        self.commit_tx(Transaction::new("Text from File", ops).with_selections(sel, after));
-        self.say(if skipped {
-            "Inserted the text. Notes and floating objects were left out."
-        } else {
-            "Inserted the text"
-        });
-    }
-
-    // --- Printing and zoom ---
-
-    pub(super) fn zoom_to_one_page(&mut self) {
-        let Some(page) = self.layout.pages.first() else {
-            return;
-        };
-        let room = self.viewport_height as f32 - Self::RIBBON_H - Self::STATUS_H;
-        let height = page.height.to_px_f32(96.0) + 2.0 * Self::PAGE_GAP_PX;
-        self.zoom_percent = (room / height * 100.0).floor().clamp(10.0, 500.0) as u16;
-        self.ensure_caret_visible();
-    }
-}
-
-/// Copies text from one document to another with ids, styles, lists and pictures that fit there.
-struct TextCopy<'a> {
-    source: &'a Document,
-    ops: Vec<DocOp>,
-    styles: Vec<String>,
-    media: BTreeMap<String, String>,
-    lists: BTreeMap<u32, u32>,
-    numbering: kata_model::NumberingRegistry,
-    skipped: bool,
-}
-
-impl<'a> TextCopy<'a> {
-    fn default_for(source: &'a Document) -> Self {
-        Self {
-            source,
-            ops: Vec::new(),
-            styles: Vec::new(),
-            media: BTreeMap::new(),
-            lists: BTreeMap::new(),
-            numbering: kata_model::NumberingRegistry::default(),
-            skipped: false,
-        }
-    }
-
-    fn style(&mut self, ctrl: &AppController, id: &str) {
-        let known = ctrl.doc.styles.styles.contains_key(id);
-        if known || self.styles.iter().any(|s| s == id) {
-            return;
-        }
-        let Some(style) = self.source.styles.styles.get(id).cloned() else {
-            return;
-        };
-        self.styles.push(id.to_string());
-        if let Some(base) = &style.based_on {
-            self.style(ctrl, base);
-        }
-        self.ops.push(DocOp::UpsertStyle { style });
-    }
-
-    fn list(&mut self, ctrl: &AppController, num_id: u32) -> Option<u32> {
-        if let Some(known) = self.lists.get(&num_id) {
-            return Some(*known);
-        }
-        let mut num = self.source.numbering.nums.get(&num_id)?.clone();
-        let mut kind = self
-            .source
-            .numbering
-            .abstract_nums
-            .get(&num.abstract_num_id)?
-            .clone();
-        if self.lists.is_empty() {
-            self.numbering = ctrl.doc.numbering.clone();
-        }
-        kind.id = self
-            .numbering
-            .abstract_nums
-            .keys()
-            .max()
-            .map_or(1, |m| m + 1);
-        num.id = self.numbering.nums.keys().max().map_or(1, |m| m + 1);
-        num.abstract_num_id = kind.id;
-        let id = num.id;
-        self.numbering.abstract_nums.insert(kind.id, kind);
-        self.numbering.nums.insert(id, num);
-        self.lists.insert(num_id, id);
-        Some(id)
-    }
-
-    fn picture(&mut self, ctrl: &AppController, id: &str) -> Option<String> {
-        if let Some(known) = self.media.get(id) {
-            return Some(known.clone());
-        }
-        let bytes = self.source.media.get(id)?.clone();
-        let taken = |name: &String| {
-            ctrl.doc.media.get(name).is_some_and(|b| *b != bytes)
-                || self.media.values().any(|used| used == name)
-        };
-        let mut name = id.to_string();
-        let mut n = 1;
-        while taken(&name) {
-            n += 1;
-            name = format!("copy{n}-{id}");
-        }
-        if !ctrl.doc.media.contains_key(&name) {
-            self.ops.push(DocOp::AddMedia {
-                media_id: name.clone(),
-                bytes,
-            });
-        }
-        self.media.insert(id.to_string(), name.clone());
-        Some(name)
-    }
-
-    fn paragraph(&mut self, ctrl: &mut AppController, id: NodeId) -> Option<Paragraph> {
-        let mut p = self.source.paragraph(id)?.clone();
-        p.id = ctrl.doc.alloc_node_id();
-        p.passthrough = None;
-        if let Some(style) = p.props.style_id.clone() {
-            self.style(ctrl, &style);
-        }
-        if let Some(list) = &mut p.props.list_ref {
-            match self.list(ctrl, list.num_id) {
-                Some(num_id) => list.num_id = num_id,
-                None => p.props.list_ref = None,
-            }
-        }
-        let mut runs = Vec::with_capacity(p.runs.len());
-        for mut run in std::mem::take(&mut p.runs) {
-            let deleted = run
-                .revision
-                .take()
-                .is_some_and(|r| r.kind == RevisionKind::Delete);
-            run.passthrough = None;
-            if let Some(style) = run.props.char_style.clone() {
-                self.style(ctrl, &style);
-            }
-            match &mut run.content {
-                InlineKind::FootnoteRef(_) | InlineKind::EndnoteRef(_) => {
-                    self.skipped = true;
-                    continue;
-                }
-                InlineKind::InlineImage { media_id, .. } => {
-                    *media_id = self.picture(ctrl, media_id)?;
-                }
-                _ => {}
-            }
-            if !deleted {
-                runs.push(run);
-            }
-        }
-        p.runs = runs;
-        // Links point at positions, which stay right only when nothing was left out.
-        let len = p.logical_len();
-        let same = self.source.paragraph(id).map(Paragraph::logical_len) == Some(len);
-        if !same {
-            p.hyperlinks.clear();
-        }
-        Some(p)
-    }
-
-    fn table(
-        &mut self,
-        ctrl: &mut AppController,
-        id: NodeId,
-        paragraphs: &mut Vec<Paragraph>,
-        nested: &mut Vec<Table>,
-    ) -> Option<Table> {
-        let mut table = self.source.tables.get(&id)?.clone();
-        table.id = ctrl.doc.alloc_node_id();
-        table.passthrough = None;
-        for cell in table.rows.iter_mut().flat_map(|r| &mut r.cells) {
-            let mut blocks = Vec::with_capacity(cell.blocks.len());
-            for block in std::mem::take(&mut cell.blocks) {
-                match block {
-                    Block::Paragraph(p) => {
-                        let p = self.paragraph(ctrl, p);
-                        let p = p.unwrap_or_else(|| {
-                            Paragraph::new(ctrl.doc.alloc_node_id(), ParagraphProps::default())
-                        });
-                        blocks.push(Block::Paragraph(p.id));
-                        paragraphs.push(p);
-                    }
-                    Block::Table(t) => {
-                        if let Some(inner) = self.table(ctrl, t, paragraphs, nested) {
-                            blocks.push(Block::Table(inner.id));
-                            nested.push(inner);
-                        }
-                    }
-                }
-            }
-            cell.blocks = blocks;
-        }
-        Some(table)
     }
 }

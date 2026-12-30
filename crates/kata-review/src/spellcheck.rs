@@ -611,6 +611,18 @@ impl SpellChecker {
         close.sort_by_key(first);
         scored.sort_by_key(|(d, s)| (*d, first(s)));
         close.extend(scored.into_iter().map(|(_, s)| s.clone()));
+        // "Teh" becomes "The".
+        let mut letters = word.chars();
+        if letters.next().is_some_and(char::is_uppercase) && letters.all(char::is_lowercase) {
+            for better in &mut close {
+                let mut rest = better.chars();
+                if let Some(c) = rest.next().filter(|c| c.is_lowercase()) {
+                    *better = c.to_uppercase().chain(rest).collect();
+                }
+            }
+            let mut known = HashSet::new();
+            close.retain(|w| known.insert(w.clone()));
+        }
         close.truncate(limit);
         close
     }

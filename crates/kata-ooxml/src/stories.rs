@@ -6,13 +6,13 @@ use std::fmt::Write as _;
 use kata_model::{
     Block, Document, HeaderFooterStory, NoteStory, RawRelationship, SectionProps, Watermark,
 };
-use kata_primitives::Color;
+use kata_primitives::{Color, Twip};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::OoxmlError;
 use crate::capture::root_children;
-use crate::drawing::{DRAWING_NAMESPACES, WriteCtx};
+use crate::drawing::{DRAWING_NAMESPACES, WriteCtx, media_name};
 use crate::math_xml::M_NS;
 use crate::reader::{SecurityLimits, attr_val, local_name, parse_blocks, parse_relationships};
 use crate::writer::{R_NS, W_NS, write_blocks, xml_escape};
@@ -119,11 +119,15 @@ fn read_rels(
     Ok(rels.into_iter().map(|r| (r.id.clone(), r)).collect())
 }
 
+/// Marks that notes have instead of a number, by kind (endnotes) and id.
+pub(crate) type NoteMarks = BTreeMap<(bool, u32), String>;
+
 /// Reads all stories. Runs after the body, whose sections refer to them.
 pub(crate) fn read_stories(
     parts: &Parts,
     rels: &Rels,
     doc: &mut Document,
+    marks: &NoteMarks,
     limits: SecurityLimits,
 ) -> Result<(), OoxmlError> {
     let mut watermarks: BTreeMap<u32, Watermark> = BTreeMap::new();
@@ -135,7 +139,9 @@ pub(crate) fn read_stories(
         let own_rels = read_rels(parts, &part, format!("{}{id}", kind.name()), doc, limits)?;
         let blocks = parse_blocks(bytes, &own_rels, doc, limits, false)?;
         if kind == Kind::Header
-            && let Some(mark) = blocks.iter().find_map(|b| find_watermark(doc, b))
+            && let Some(mark) = blocks
+                .iter()
+                .find_map(|b| find_watermark(doc, b, &own_rels))
         {
             watermarks.insert(id, mark);
         }
@@ -193,7 +199,12 @@ pub(crate) fn read_stories(
                 continue;
             }
             let blocks = parse_blocks(note.xml.as_bytes(), &own_rels, doc, limits, false)?;
-            let story = NoteStory { id, blocks };
+            let mut story = NoteStory {
+                id,
+                blocks,
+                mark: None,
+            };
+            take_own_mark(doc, &mut story, endnotes, marks);
             if endnotes {
                 doc.endnotes.insert(id, story);
             } else {
@@ -204,14 +215,56 @@ pub(crate) fn read_stories(
     Ok(())
 }
 
-const WATERMARK_ID: &str = "PowerPlusWaterMarkObject";
+/// Takes a mark of its own away from the start of a note; it is drawn like the numbers.
+fn take_own_mark(doc: &mut Document, note: &mut NoteStory, endnotes: bool, marks: &NoteMarks) {
+    let Some(mark) = marks.get(&(endnotes, note.id)) else {
+        return;
+    };
+    note.mark = Some(mark.clone());
+    let first = note.blocks.first();
+    let Some(Block::Paragraph(id)) = first else {
+        return;
+    };
+    let Some(p) = doc.paragraphs.get_mut(id) else {
+        return;
+    };
+    let Some(kata_model::InlineKind::Text(text)) = p.runs.first_mut().map(|r| &mut r.content)
+    else {
+        return;
+    };
+    if let Some(rest) = text.strip_prefix(mark.as_str()) {
+        *text = rest.trim_start().to_string();
+        if text.is_empty() {
+            p.runs.remove(0);
+        }
+        let blank = matches!(p.runs.first().map(|r| &r.content),
+            Some(kata_model::InlineKind::Text(t)) if t == " ");
+        if blank {
+            p.runs.remove(0);
+        }
+    }
+}
 
-fn find_watermark(doc: &Document, block: &Block) -> Option<Watermark> {
+const WATERMARK_ID: &str = "PowerPlusWaterMarkObject";
+const PICTURE_ID: &str = "WordPictureWatermark";
+
+fn find_watermark(doc: &Document, block: &Block, rels: &Rels) -> Option<Watermark> {
     let Block::Paragraph(id) = block else {
         return None;
     };
     let bag = doc.paragraph(*id)?.passthrough.as_ref()?;
-    bag.raw_children.iter().find_map(|xml| parse_watermark(xml))
+    let mark = bag
+        .raw_children
+        .iter()
+        .find_map(|xml| parse_watermark(xml))?;
+    let Some(rid) = &mark.media_id else {
+        return Some(mark);
+    };
+    let name = media_name(&rels.get(rid)?.target)?.to_string();
+    doc.media.contains_key(&name).then_some(Watermark {
+        media_id: Some(name),
+        ..mark
+    })
 }
 
 fn remove_watermark(doc: &mut Document, header: u32) {
@@ -234,22 +287,43 @@ fn remove_watermark(doc: &mut Document, header: u32) {
 }
 
 /// Reads one `name:value` pair of a VML style attribute.
-fn css<'a>(style: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn css<'a>(style: &'a str, name: &str) -> Option<&'a str> {
     style.split(';').find_map(|pair| {
         let (key, value) = pair.split_once(':')?;
         (key.trim() == name).then(|| value.trim().trim_matches(['"', '\'']))
     })
 }
 
+/// Reads a length of a VML style attribute.
+pub(crate) fn points(text: &str) -> Option<Twip> {
+    let split = text.find(|c: char| c.is_alphabetic()).unwrap_or(text.len());
+    let value: f64 = text[..split].trim().parse().ok()?;
+    let unit = match &text[split..] {
+        "in" => 1440.0,
+        "cm" => 566.93,
+        "mm" => 56.693,
+        "px" => 15.0,
+        _ => 20.0,
+    };
+    Some(Twip((value * unit).round() as i32)).filter(|t| t.0 > 0)
+}
+
+/// The frame of a text watermark whose size is not set.
+fn usual_frame(text: &str) -> (Twip, Twip) {
+    (Twip(580 * text.chars().count().max(1) as i32), Twip(960))
+}
+
 fn parse_watermark(xml: &str) -> Option<Watermark> {
-    if !xml.contains(WATERMARK_ID) {
+    if !xml.contains(WATERMARK_ID) && !xml.contains(PICTURE_ID) {
         return None;
     }
     let mut reader = Reader::from_reader(xml.as_bytes());
     let mut buf = Vec::new();
     let mut color = Color::rgb(0xC0, 0xC0, 0xC0);
     let mut diagonal = false;
-    let mut found = None;
+    let mut found: Option<Watermark> = None;
+    let mut frame = None;
+    let mut see_through = false;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e) | Event::Empty(ref e)) => {
@@ -257,6 +331,8 @@ fn parse_watermark(xml: &str) -> Option<Watermark> {
                     "shape" => {
                         let style = attr_val(e, "style").unwrap_or_default();
                         diagonal = css(&style, "rotation").is_some_and(|r| r != "0");
+                        let length = |name| css(&style, name).and_then(points);
+                        frame = length("width").zip(length("height"));
                         color = attr_val(e, "fillcolor")
                             .and_then(|c| Color::from_hex(c.split(' ').next().unwrap_or("")))
                             .unwrap_or(color);
@@ -265,14 +341,33 @@ fn parse_watermark(xml: &str) -> Option<Watermark> {
                         if let Some(text) = attr_val(e, "string") {
                             let style = attr_val(e, "style").unwrap_or_default();
                             found = Some(Watermark {
-                                text,
+                                text: text.clone(),
                                 color,
                                 font_family: css(&style, "font-family")
                                     .unwrap_or("Calibri")
                                     .to_string(),
                                 diagonal,
+                                see_through,
+                                frame: frame.filter(|f| *f != usual_frame(&text)),
+                                ..Watermark::default()
                             });
                         }
+                    }
+                    "fill" => {
+                        see_through = attr_val(e, "opacity").is_some_and(|o| o != "1");
+                        if let Some(mark) = &mut found {
+                            mark.see_through = see_through;
+                        }
+                    }
+                    // The relationship is looked up by the caller.
+                    "imagedata" => {
+                        found = attr_val(e, "id").map(|rid| Watermark {
+                            media_id: Some(rid),
+                            frame,
+                            washout: attr_val(e, "gain").is_some(),
+                            diagonal: false,
+                            ..Watermark::default()
+                        });
                     }
                     _ => {}
                 }
@@ -356,7 +451,7 @@ impl Stories {
                 let watermark = sp
                     .watermark
                     .as_ref()
-                    .filter(|w| kind == Kind::Header && shown && !w.text.is_empty());
+                    .filter(|w| kind == Kind::Header && shown && !w.is_empty());
                 if story.is_none() && watermark.is_none() && !filled[slot] {
                     continue;
                 }
@@ -373,11 +468,12 @@ impl Stories {
                     let rid = alloc_rid();
                     let blocks = story.map_or(&[][..], |id| stories[&id].blocks.as_slice());
                     if let Some(mark) = watermark {
-                        ctx.set_paragraph_lead(watermark_xml(mark, out.parts.len()));
+                        ctx.set_paragraph_lead(watermark_xml(mark, out.parts.len(), ctx));
                     }
                     let mut body = String::new();
-                    write_blocks(doc, blocks, ctx, &mut body);
                     let key = story.map(|id| format!("{}{id}", kind.name()));
+                    start_part(doc, ctx, key.as_deref());
+                    write_blocks(doc, blocks, ctx, &mut body);
                     let part = finish_part(
                         doc,
                         ctx,
@@ -411,6 +507,7 @@ impl Stories {
             if notes.is_empty() {
                 continue;
             }
+            start_part(doc, ctx, Some(kind));
             let [line, continued] = separator_ids(notes);
             let mut body = format!(
                 concat!(
@@ -422,12 +519,20 @@ impl Stories {
             );
             for note in notes.values() {
                 let _ = write!(body, r#"<w:{tag} w:id="{}">"#, note.id);
-                ctx.set_paragraph_lead(format!(
-                    concat!(
-                        r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr>"#,
-                        r#"<w:{}Ref/><w:t xml:space="preserve"> </w:t></w:r>"#
+                let number = match &note.mark {
+                    Some(mark) => format!(
+                        concat!(
+                            r#"<w:t>{0}</w:t></w:r><w:r>"#,
+                            r#"<w:t xml:space="preserve"> </w:t></w:r>"#
+                        ),
+                        xml_escape(mark)
                     ),
-                    tag
+                    None => {
+                        format!(r#"<w:{tag}Ref/><w:t xml:space="preserve"> </w:t></w:r>"#)
+                    }
+                };
+                ctx.set_paragraph_lead(format!(
+                    r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr>{number}"#
                 ));
                 write_blocks(doc, &note.blocks, ctx, &mut body);
                 let _ = write!(body, "</w:{tag}>");
@@ -467,6 +572,12 @@ fn free_name(doc: &Document, kind: &str, from: usize) -> String {
     }
 }
 
+/// Charts of a story may still be in the parts they were read from.
+fn start_part(doc: &Document, ctx: &WriteCtx, key: Option<&str>) {
+    let rels = key.and_then(|key| doc.passthrough.story_rels.get(key));
+    ctx.graphics.start_part(rels.map_or(&[], Vec::as_slice));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_part(
     doc: &Document,
@@ -478,6 +589,7 @@ fn finish_part(
     body: &str,
     rels_key: Option<&str>,
 ) -> StoryPart {
+    let own = ctx.graphics.rels.take();
     let mut rels = String::new();
     let mut add = |id: &str, rel_type: &str, target: &str, external: bool| {
         if body.contains(&format!("\"{id}\"")) {
@@ -505,6 +617,9 @@ fn finish_part(
     }
     for (id, target) in &ctx.media.new_rels {
         add(id, &format!("{REL_BASE}/image"), target, false);
+    }
+    for (id, kind, target) in &own {
+        add(id, kind, target, false);
     }
     for ((para, link), id) in &ctx.link_rids {
         let link = doc
@@ -535,8 +650,41 @@ fn finish_part(
 }
 
 /// The `WordArt` shape Word itself inserts for a text watermark, sized like Kata draws it.
-fn watermark_xml(mark: &Watermark, index: usize) -> String {
-    let width = 29 * mark.text.chars().count().max(1);
+fn watermark_xml(mark: &Watermark, index: usize, ctx: &WriteCtx) -> String {
+    let points = |t: Twip| f64::from(t.0) / 20.0;
+    if let Some(media) = &mark.media_id {
+        let (width, height) = mark.frame.unwrap_or((Twip(7200), Twip(7200)));
+        let pale = if mark.washout {
+            r#" gain="19661f" blacklevel="22938f""#
+        } else {
+            ""
+        };
+        return format!(
+            concat!(
+                r##"<w:r><w:rPr><w:noProof/></w:rPr><w:pict>"##,
+                r##"<v:shape id="{id}{n}" o:spid="_x0000_s{spid}" type="#_x0000_t75" "##,
+                r##"style="position:absolute;margin-left:0;margin-top:0;width:{width}pt;"##,
+                r##"height:{height}pt;z-index:-251658752;"##,
+                r##"mso-position-horizontal:center;mso-position-horizontal-relative:page;"##,
+                r##"mso-position-vertical:center;mso-position-vertical-relative:page" "##,
+                r##"o:allowincell="f"><v:imagedata r:id="{rid}" o:title=""{pale}/></v:shape>"##,
+                r##"</w:pict></w:r>"##
+            ),
+            id = PICTURE_ID,
+            n = index + 1,
+            spid = 2049 + index,
+            width = points(width),
+            height = points(height),
+            rid = xml_escape(ctx.media.rid(media).unwrap_or_default()),
+            pale = pale,
+        );
+    }
+    let (width, height) = mark.frame.unwrap_or_else(|| usual_frame(&mark.text));
+    let fill = if mark.see_through {
+        r#"<v:fill opacity=".5"/>"#
+    } else {
+        ""
+    };
     let rotation = if mark.diagonal { "rotation:315;" } else { "" };
     let n = index + 1;
     format!(
@@ -555,17 +703,19 @@ fn watermark_xml(mark: &Watermark, index: usize) -> String {
             r##"<o:lock v:ext="edit" text="t" shapetype="t"/></v:shapetype>"##,
             r##"<v:shape id="{id}{n}" o:spid="_x0000_s{spid}" type="#_x0000_t136" "##,
             r##"style="position:absolute;margin-left:0;margin-top:0;width:{width}pt;"##,
-            r##"height:48pt;{rotation}z-index:-251658752;"##,
+            r##"height:{height}pt;{rotation}z-index:-251658752;"##,
             r##"mso-position-horizontal:center;mso-position-horizontal-relative:page;"##,
             r##"mso-position-vertical:center;mso-position-vertical-relative:page" "##,
-            r##"o:allowincell="f" fillcolor="#{color}" stroked="f">"##,
+            r##"o:allowincell="f" fillcolor="#{color}" stroked="f">{fill}"##,
             r##"<v:textpath style="font-family:&quot;{font}&quot;;font-size:1pt" "##,
             r##"string="{text}"/></v:shape></w:pict></w:r>"##
         ),
         id = WATERMARK_ID,
         n = n,
         spid = 2048 + n,
-        width = width,
+        width = points(width),
+        height = points(height),
+        fill = fill,
         rotation = rotation,
         color = mark.color.to_hex_rgb(),
         font = xml_escape(&mark.font_family),

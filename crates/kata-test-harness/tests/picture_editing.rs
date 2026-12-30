@@ -2,7 +2,7 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use kata_model::{DocOp, DocPos, Document, FloatContent, InlineKind, Selection, WrapMode};
+use kata_model::{DocOp, DocPos, Document, InlineKind, Selection, WrapMode};
 use kata_primitives::Twip;
 use kata_render::{CpuPageRenderer, save_rgba_png};
 use kata_ui::object_geometry::{ObjectState, ScreenFrame};
@@ -381,17 +381,16 @@ fn text_boxes_rotate_and_cut_never_eats_body_text() {
             .unwrap()
             .plain_text()
     };
+    // The cursor is in the new box; Escape goes from its text to the box.
+    press(&mut ctrl, UiKey::Escape, NONE);
     press(&mut ctrl, UiKey::Char('x'), CTRL);
     assert_eq!(text(&ctrl), "Body text stays");
     press(&mut ctrl, UiKey::Backspace, NONE);
     assert_eq!(text(&ctrl), "Body text stays");
     assert!(ctrl.doc.floats.is_empty());
     undo(&mut ctrl);
-    let FloatContent::TextBox { blocks, .. } = &ctrl.doc.floats.values().next().unwrap().content
-    else {
-        panic!("text box expected");
-    };
-    assert_eq!(blocks.len(), 1);
+    let shape = ctrl.doc.floats.values().next().unwrap().shape();
+    assert_eq!(shape.expect("a text box").blocks.len(), 1);
     ctrl.doc.assert_invariants();
 }
 

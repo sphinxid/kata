@@ -335,32 +335,73 @@ impl Color {
         format!("{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 
-    /// Applies OOXML `themeTint` (blend toward white) and `themeShade` (blend toward black).
-    pub fn apply_tint_shade(self, tint: Option<u8>, shade: Option<u8>) -> Self {
-        let mut r = f32::from(self.r);
-        let mut g = f32::from(self.g);
-        let mut b = f32::from(self.b);
-
-        if let Some(t) = tint {
-            let factor = f32::from(t) / 255.0;
-            r = r * factor + 255.0 * (1.0 - factor);
-            g = g * factor + 255.0 * (1.0 - factor);
-            b = b * factor + 255.0 * (1.0 - factor);
-        }
-        if let Some(s) = shade {
-            let factor = f32::from(s) / 255.0;
-            r *= factor;
-            g *= factor;
-            b *= factor;
-        }
-
-        Self::rgba(
-            r.round().clamp(0.0, 255.0) as u8,
-            g.round().clamp(0.0, 255.0) as u8,
-            b.round().clamp(0.0, 255.0) as u8,
-            self.a,
-        )
+    /// Red, green and blue from 0 to 1.
+    #[must_use]
+    pub fn parts(self) -> [f64; 3] {
+        [self.r, self.g, self.b].map(|v| f64::from(v) / 255.0)
     }
+
+    #[must_use]
+    pub fn from_parts(parts: [f64; 3]) -> Self {
+        let [r, g, b] = parts.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
+        Self::rgb(r, g, b)
+    }
+
+    /// Applies `themeTint` and `themeShade`: they scale the lightness and keep the hue.
+    #[must_use]
+    pub fn apply_tint_shade(self, tint: Option<u8>, shade: Option<u8>) -> Self {
+        if tint.is_none() && shade.is_none() {
+            return self;
+        }
+        let [h, s, mut l] = rgb_to_hsl(self.parts());
+        if let Some(tint) = tint {
+            let keep = f64::from(tint) / 255.0;
+            l = l * keep + 1.0 - keep;
+        }
+        if let Some(shade) = shade {
+            l *= f64::from(shade) / 255.0;
+        }
+        Self {
+            a: self.a,
+            ..Self::from_parts(hsl_to_rgb([h, s, l]))
+        }
+    }
+}
+
+/// Hue, saturation and lightness, all from 0 to 1.
+#[must_use]
+pub fn rgb_to_hsl([r, g, b]: [f64; 3]) -> [f64; 3] {
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let light = f64::midpoint(max, min);
+    let spread = max - min;
+    if spread < 1e-9 {
+        return [0.0, 0.0, light];
+    }
+    let saturation = spread / (1.0 - (2.0 * light - 1.0).abs()).max(1e-9);
+    let sector = if r >= g && r >= b {
+        ((g - b) / spread).rem_euclid(6.0)
+    } else if g >= b {
+        (b - r) / spread + 2.0
+    } else {
+        (r - g) / spread + 4.0
+    };
+    [sector / 6.0, saturation.min(1.0), light]
+}
+
+#[must_use]
+pub fn hsl_to_rgb([h, s, l]: [f64; 3]) -> [f64; 3] {
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let sector = h.rem_euclid(1.0) * 6.0;
+    let second = chroma * (1.0 - (sector.rem_euclid(2.0) - 1.0).abs());
+    let parts = match sector as u8 {
+        0 => [chroma, second, 0.0],
+        1 => [second, chroma, 0.0],
+        2 => [0.0, chroma, second],
+        3 => [0.0, second, chroma],
+        4 => [second, 0.0, chroma],
+        _ => [chroma, 0.0, second],
+    };
+    parts.map(|v| v + l - chroma / 2.0)
 }
 
 impl Default for Color {
@@ -398,6 +439,24 @@ impl RectTwip {
             width,
             height,
         }
+    }
+
+    #[must_use]
+    pub const fn translate(self, dx: Twip, dy: Twip) -> Self {
+        Self {
+            x: self.x.saturating_add(dx),
+            y: self.y.saturating_add(dy),
+            ..self
+        }
+    }
+
+    /// The smallest rectangle around both.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Self::new(x, y, right - x, bottom - y)
     }
 
     #[inline]
@@ -506,5 +565,25 @@ mod tests {
         assert!(darker.r < blue.r && darker.b < blue.b);
         let lighter = blue.apply_tint_shade(Some(128), None);
         assert!(lighter.r > blue.r && lighter.b > blue.b);
+    }
+
+    /// Shades as Word shows them for "Lighter 60%" and the like.
+    #[test]
+    fn shades_of_theme_colors_match_word() {
+        for (base, tint, shade, word) in [
+            ("44546A", Some(0x99), None, "8496B0"),
+            ("44546A", Some(0x66), None, "ADB9CA"),
+            ("44546A", None, Some(0x80), "222A35"),
+            ("4472C4", Some(0x66), None, "B4C6E7"),
+            ("4472C4", None, Some(0xBF), "2F5496"),
+            ("000000", Some(0xA6), None, "595959"),
+            ("FFFFFF", None, Some(0xD9), "D9D9D9"),
+        ] {
+            let ours = Color::from_hex(base).unwrap().apply_tint_shade(tint, shade);
+            let word = Color::from_hex(word).unwrap();
+            for (a, b) in ours.parts().into_iter().zip(word.parts()) {
+                assert!((a - b).abs() < 1.5 / 255.0, "{base}: {ours:?} {word:?}");
+            }
+        }
     }
 }

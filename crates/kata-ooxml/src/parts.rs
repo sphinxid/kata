@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 
-use kata_model::{AbstractNum, Comment, Document, NumFmt, NumInstance, NumLevel};
+use kata_model::{
+    AbstractNum, Comment, Document, NumAlign, NumFmt, NumFollow, NumInstance, NumLevel,
+};
+use kata_primitives::Twip;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -243,6 +246,7 @@ pub fn parse_numbering(
     let mut cur_lvl: Option<NumLevel> = None;
     let mut cur_num: Option<NumInstance> = None;
     let mut cur_override_ilvl: Option<u8> = None;
+    let mut in_rpr = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -271,8 +275,9 @@ pub fn parse_numbering(
                             fmt: NumFmt::Decimal,
                             lvl_text: format!("%{}.", ilvl + 1),
                             lvl_restart: None,
-                            indent_left: kata_primitives::Twip(720 * (i32::from(ilvl) + 1)),
-                            hanging: kata_primitives::Twip(360),
+                            indent_left: Twip(720 * (i32::from(ilvl) + 1)),
+                            hanging: Twip(360),
+                            ..NumLevel::default()
                         });
                     }
                     "num" => {
@@ -285,6 +290,7 @@ pub fn parse_numbering(
                             start_overrides: BTreeMap::new(),
                         });
                     }
+                    "rPr" if cur_lvl.is_some() => in_rpr = true,
                     "lvlOverride" if cur_num.is_some() => {
                         cur_override_ilvl = attr_val(e, "ilvl").and_then(|s| s.parse::<u8>().ok());
                     }
@@ -311,9 +317,38 @@ pub fn parse_numbering(
                                 lvl.lvl_text = v;
                             }
                         }
+                        "ind" => {
+                            let number = |name| {
+                                let value: Option<String> = attr_val(e, name);
+                                value.and_then(|s| s.parse::<i32>().ok()).map(Twip)
+                            };
+                            if let Some(left) = number("left").or_else(|| number("start")) {
+                                lvl.indent_left = left;
+                            }
+                            lvl.hanging = number("hanging")
+                                .or_else(|| number("firstLine").map(|first| -first))
+                                .unwrap_or(lvl.hanging);
+                        }
+                        "suff" => {
+                            lvl.follow = match attr_val(e, "val").as_deref() {
+                                Some("space") => NumFollow::Space,
+                                Some("nothing") => NumFollow::Nothing,
+                                _ => NumFollow::Tab,
+                            };
+                        }
+                        "lvlJc" => {
+                            lvl.align = match attr_val(e, "val").as_deref() {
+                                Some("center") => NumAlign::Center,
+                                Some("right" | "end") => NumAlign::Right,
+                                _ => NumAlign::Left,
+                            };
+                        }
+                        "pStyle" => lvl.style = attr_val(e, "val"),
+                        _ if in_rpr => crate::reader::apply_rpr_element(e, &mut lvl.props),
                         "lvlRestart" => {
                             if let Some(v) = attr_val(e, "val").and_then(|s| s.parse::<u8>().ok()) {
-                                lvl.lvl_restart = Some(v.saturating_sub(1));
+                                // Zero: the level goes on counting through all others.
+                                lvl.lvl_restart = Some(v.wrapping_sub(1));
                             }
                         }
                         _ => {}
@@ -351,6 +386,7 @@ pub fn parse_numbering(
                             doc.numbering.abstract_nums.insert(abs.id, abs);
                         }
                     }
+                    "rPr" => in_rpr = false,
                     "lvlOverride" => cur_override_ilvl = None,
                     "num" => {
                         if let Some(num) = cur_num.take() {
@@ -376,18 +412,50 @@ pub fn serialize_numbering_xml(doc: &Document) -> String {
 "#,
     );
     for abs in doc.numbering.abstract_nums.values() {
-        let _ = writeln!(s, r#"  <w:abstractNum w:abstractNumId="{}">"#, abs.id);
+        let _ = writeln!(
+            s,
+            r#"  <w:abstractNum w:abstractNumId="{}"><w:multiLevelType w:val="multilevel"/>"#,
+            abs.id
+        );
         for lvl in abs.levels.values() {
             let fmt = lvl.fmt.word_name();
             let _ = write!(
                 s,
-                r#"    <w:lvl w:ilvl="{}"><w:start w:val="{}"/><w:numFmt w:val="{fmt}"/><w:lvlText w:val="{}"/>"#,
-                lvl.ilvl,
-                lvl.start,
-                xml_escape(&lvl.lvl_text)
+                r#"    <w:lvl w:ilvl="{}"><w:start w:val="{}"/><w:numFmt w:val="{fmt}"/>"#,
+                lvl.ilvl, lvl.start,
             );
             if let Some(r) = lvl.lvl_restart {
-                let _ = write!(s, r#"<w:lvlRestart w:val="{}"/>"#, r + 1);
+                let _ = write!(s, r#"<w:lvlRestart w:val="{}"/>"#, r.wrapping_add(1));
+            }
+            if let Some(style) = &lvl.style {
+                let _ = write!(s, r#"<w:pStyle w:val="{}"/>"#, xml_escape(style));
+            }
+            match lvl.follow {
+                NumFollow::Tab => {}
+                NumFollow::Space => s.push_str(r#"<w:suff w:val="space"/>"#),
+                NumFollow::Nothing => s.push_str(r#"<w:suff w:val="nothing"/>"#),
+            }
+            let align = match lvl.align {
+                NumAlign::Left => "left",
+                NumAlign::Center => "center",
+                NumAlign::Right => "right",
+            };
+            let first = if lvl.hanging.0 < 0 {
+                "firstLine"
+            } else {
+                "hanging"
+            };
+            let _ = write!(
+                s,
+                r#"<w:lvlText w:val="{}"/><w:lvlJc w:val="{align}"/><w:pPr><w:ind w:left="{}" w:{first}="{}"/></w:pPr>"#,
+                xml_escape(&lvl.lvl_text),
+                lvl.indent_left.0,
+                lvl.hanging.0.abs()
+            );
+            if lvl.props != kata_model::RunProps::default() {
+                s.push_str("<w:rPr>");
+                crate::writer::write_rpr_inner(&lvl.props, &doc.theme, &mut s);
+                s.push_str("</w:rPr>");
             }
             s.push_str("</w:lvl>\n");
         }

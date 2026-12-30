@@ -12,32 +12,32 @@ numbers below are right.
 
 | Area | yes | partly | no | all |
 |---|---|---|---|---|
-| File | 8 | 4 | 12 | 24 |
-| Quick Access | 3 | 1 | 1 | 5 |
+| File | 23 | 0 | 1 | 24 |
+| Quick Access | 5 | 0 | 0 | 5 |
 | Title Bar | 1 | 0 | 0 | 1 |
-| Home | 69 | 10 | 30 | 109 |
-| Insert | 28 | 4 | 21 | 53 |
-| Draw | 0 | 0 | 11 | 11 |
-| Design | 1 | 5 | 4 | 10 |
-| Layout | 10 | 4 | 10 | 24 |
-| References | 11 | 5 | 9 | 25 |
-| Mailings | 6 | 2 | 15 | 23 |
-| Review | 20 | 3 | 10 | 33 |
-| View | 10 | 4 | 15 | 29 |
-| Read Mode | 0 | 0 | 3 | 3 |
-| Developer | 0 | 0 | 11 | 11 |
-| Table Design | 1 | 3 | 4 | 8 |
-| Table Layout | 21 | 4 | 8 | 33 |
-| Equation | 7 | 2 | 13 | 22 |
-| Outlining | 4 | 2 | 7 | 13 |
-| Picture Format | 4 | 2 | 8 | 14 |
-| Shape Format | 0 | 0 | 13 | 13 |
-| SmartArt Design | 0 | 0 | 7 | 7 |
-| Chart Design | 0 | 0 | 5 | 5 |
-| Header & Footer | 4 | 0 | 1 | 5 |
-| Editing | 35 | 0 | 6 | 41 |
-| Tools | 1 | 0 | 6 | 7 |
-| **All** | **244** | **55** | **230** | **529** |
+| Home | 106 | 2 | 1 | 109 |
+| Insert | 43 | 5 | 5 | 53 |
+| Draw | 10 | 0 | 1 | 11 |
+| Design | 8 | 1 | 1 | 10 |
+| Layout | 23 | 1 | 0 | 24 |
+| References | 24 | 0 | 1 | 25 |
+| Mailings | 21 | 2 | 0 | 23 |
+| Review | 31 | 0 | 2 | 33 |
+| View | 26 | 1 | 2 | 29 |
+| Read Mode | 3 | 0 | 0 | 3 |
+| Developer | 11 | 0 | 0 | 11 |
+| Table Design | 8 | 0 | 0 | 8 |
+| Table Layout | 33 | 0 | 0 | 33 |
+| Equation | 21 | 0 | 1 | 22 |
+| Outlining | 13 | 0 | 0 | 13 |
+| Picture Format | 12 | 2 | 0 | 14 |
+| Shape Format | 11 | 2 | 0 | 13 |
+| SmartArt Design | 7 | 0 | 0 | 7 |
+| Chart Design | 5 | 0 | 0 | 5 |
+| Header & Footer | 5 | 0 | 0 | 5 |
+| Editing | 41 | 0 | 0 | 41 |
+| Tools | 6 | 1 | 0 | 7 |
+| **All** | **497** | **17** | **15** | **529** |
 
 ## Not in the list
 
@@ -56,34 +56,34 @@ numbers below are right.
 | Backstage | Save As | yes | `Save As...` |
 | Backstage | Print | yes | `Print...`: preview, page range, copies, both sides, pages per sheet; Linux and macOS only so far |
 | Backstage | Print Markup | yes | A check box on the Print page; comments are listed on a page of their own |
-| Backstage | Close | partly | Close the window; one document per window |
+| Backstage | Close | yes | `Close Document` |
 | Backstage | Info | yes | `Info` |
-| Backstage | Properties | no |  |
+| Backstage | Properties | yes | `Document Properties...`, or File > Info |
 | Backstage | Export PDF | yes | `Export to PDF...` |
-| Backstage | Export Image | no |  |
-| Backstage | Options | no |  |
-| Options | Numerals | no |  |
-| Options | Reset Default Formatting | no |  |
+| Backstage | Export Image | yes | `Export Pages as Pictures...`: PNG or JPEG |
+| Backstage | Options | yes | `Options...` |
+| Options | Numerals | yes | `Numerals: Arabic-Indic`, `Numerals: As the Text Around` |
+| Options | Reset Default Formatting | yes | `Reset Default Formatting` |
 | Backstage | Share | no |  |
-| Backstage | Protect Document | no |  |
-| Backstage | Inspect Document | no |  |
-| Backstage | Check Accessibility | partly | `Check Accessibility (next)`: alt text, heading levels, table headers |
-| Backstage | Check Compatibility | no |  |
-| Backstage | Version History | no |  |
-| Backstage | Recover Unsaved | partly | Offered when the same file is opened after a crash |
-| Backstage | New from Template | partly | `Executive Report`, `Modern Resume`, `Academic Paper`; no templates of one's own |
-| Backstage | Save as Template | no |  |
-| Backstage | Personal Templates | no |  |
+| Backstage | Protect Document | yes | `Protect`, or File > Info |
+| Backstage | Inspect Document | yes | `Inspect Document...` |
+| Backstage | Check Accessibility | yes | `Check Accessibility`: a list of places at the right |
+| Backstage | Check Compatibility | yes | `Check Compatibility` |
+| Backstage | Version History | yes | `Version History...`: copies on this computer, made at each save |
+| Backstage | Recover Unsaved | yes | `Recover Unsaved Documents...` |
+| Backstage | New from Template | yes | File > New: `Executive Report`, `Modern Resume`, `Academic Paper`, and your own templates |
+| Backstage | Save as Template | yes | `Save as Template...` |
+| Backstage | Personal Templates | yes | File > New, "Your Templates" |
 
 ## Quick Access
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
 | Toolbar | Undo | yes | Ctrl+Z |
-| Toolbar | Undo List | no |  |
+| Toolbar | Undo List | yes | `Undo List...` |
 | Toolbar | Redo | yes | Ctrl+Y |
 | Toolbar | Repeat | yes | `Repeat Last Action` |
-| Toolbar | AutoSave | partly | A recovery copy is kept; the file itself is only saved on request |
+| Toolbar | AutoSave | yes | `AutoSave (on/off)`, or in the title bar; for .docx files |
 
 ## Title Bar
 
@@ -98,61 +98,61 @@ numbers below are right.
 | Clipboard | Paste | yes | Ctrl+V |
 | Clipboard | Paste Keep Text Only | yes | `Paste: Keep Text Only` |
 | Clipboard | Paste Merge Formatting | yes | `Paste: Merge Formatting` |
-| Clipboard | Paste Special | no |  |
+| Clipboard | Paste Special | yes | `Paste Special...` |
 | Clipboard | Cut | yes | Ctrl+X |
 | Clipboard | Copy | yes | Ctrl+C |
 | Clipboard | Format Painter | yes | `Format Painter` |
-| Clipboard | Copy Formatting | no |  |
-| Clipboard | Paste Formatting | no |  |
-| Clipboard | Clipboard Pane | no |  |
+| Clipboard | Copy Formatting | yes | `Copy Formatting` |
+| Clipboard | Paste Formatting | yes | `Paste Formatting` |
+| Clipboard | Clipboard Pane | yes | `Clipboard Pane`: the last 24 pieces |
 | Font | Font | yes | `Font Family` |
 | Font | Font Size | yes | `Font Size` |
 | Font | Increase Font Size | yes | `Increase Font Size` |
 | Font | Decrease Font Size | yes | `Decrease Font Size` |
 | Font | Change Case | yes | `Change Case (next)` |
 | Font | Clear All Formatting | yes | `Clear Direct Formatting` |
-| Font | Set As Default (Font dialog) | partly | `Use This Font as Default`, for this document only |
+| Font | Set As Default (Font dialog) | yes | `Set As Default...` in the font dialog, for this or all new documents |
 | Font | Bold | yes | `Bold` |
 | Font | Italic | yes | `Italic` |
 | Font | Underline | yes | `Underline` |
 | Font | Double Underline | yes | `Double Underline` |
-| Font | Underline Color | partly | `Underline Colour: Red`, `Underline Colour: Blue`; no free choice |
+| Font | Underline Color | yes | Any colour in `Font Dialog...` |
 | Font | Strikethrough | yes | `Strikethrough` |
 | Font | Subscript | yes | `Subscript` |
 | Font | Superscript | yes | `Superscript` |
-| Font | Text Effects Outline | no |  |
-| Font | Text Effects Shadow | no |  |
-| Font | Text Effects and Typography | no |  |
+| Font | Text Effects Outline | yes | `Text Outline` |
+| Font | Text Effects Shadow | yes | `Text Shadow` |
+| Font | Text Effects and Typography | partly | `Font Dialog...`: outline, shadow, emboss, and the effects of WordArt; ligatures and number forms are kept but not shown |
 | Font | Text Highlight Color | yes | `Text Highlight Color` |
 | Font | Font Color | yes | `Font Color` |
-| Font | Character Shading | no |  |
+| Font | Character Shading | yes | `Character Shading` |
 | Font | Font Dialog | yes | `Font Dialog...` |
 | Font | Double Strikethrough | yes | `Double Strikethrough` |
 | Font | Small Caps | yes | `Small Caps` |
-| Font | Emphasis Mark | no |  |
+| Font | Emphasis Mark | yes | `Emphasis Mark`; four kinds in the font dialog |
 | Font | All Caps | yes | `All Caps` |
 | Font | Hidden | yes | `Hidden Text` |
-| Font | Emboss | no |  |
-| Font | Engrave | no |  |
+| Font | Emboss | yes | `Emboss` |
+| Font | Engrave | yes | `Engrave` |
 | Font | Character Spacing | yes | `Character Spacing...` |
-| Font | Character Scale | no |  |
-| Font | Character Position | no |  |
-| Font | Character Border | no |  |
-| Font | Phonetic Guide | no |  |
-| Font | Enclose Characters | no |  |
+| Font | Character Scale | yes | `Font Dialog...`, tab Advanced |
+| Font | Character Position | yes | `Font Dialog...`, tab Advanced |
+| Font | Character Border | yes | `Character Border` |
+| Font | Phonetic Guide | yes | `Phonetic Guide...` |
+| Font | Enclose Characters | yes | `Enclose Characters...` |
 | Paragraph | Bullets | yes | `Bulleted List` |
 | Paragraph | Numbering | yes | `Numbered List` |
 | Paragraph | Multilevel List | yes | `Multilevel Outline List` |
-| Paragraph | Define New Multilevel List | no |  |
-| Paragraph | Multilevel List Library | no |  |
+| Paragraph | Define New Multilevel List | yes | `Define New Multilevel List...` |
+| Paragraph | Multilevel List Library | yes | `Multilevel List...` |
 | Paragraph | Change List Level | yes | `Promote`, `Demote` |
 | Paragraph | Restart Numbering | yes | `Restart Numbering`, `Continue Numbering` |
-| Paragraph | Define New Bullet | no |  |
-| Paragraph | Define New Number Format | no |  |
-| Paragraph | Set Numbering Value | no |  |
+| Paragraph | Define New Bullet | yes | `Define New Bullet...` |
+| Paragraph | Define New Number Format | yes | `Define New Number Format...` |
+| Paragraph | Set Numbering Value | yes | `Set Numbering Value...` |
 | Paragraph | Decrease Indent | yes | `Decrease Indent` |
 | Paragraph | Increase Indent | yes | `Increase Indent` |
-| Paragraph | Sort | partly | `Sort Paragraphs (A to Z)`; by text only |
+| Paragraph | Sort | yes | `Sort...`: up to three keys, by text, number or date |
 | Paragraph | Show/Hide Marks | yes | `Toggle Formatting Marks (Pilcrow)` |
 | Paragraph | Align Left | yes | `Align Left` |
 | Paragraph | Center | yes | `Align Center` |
@@ -166,72 +166,72 @@ numbers below are right.
 | Paragraph | Borders | yes | `Borders and Shading Dialog...` |
 | Paragraph | Horizontal Line | yes | `Horizontal Line` |
 | Paragraph | Paragraph Dialog | yes | `Paragraph Dialog...` |
-| Paragraph | Set As Default (Paragraph dialog) | no |  |
+| Paragraph | Set As Default (Paragraph dialog) | yes | `Set As Default...` in the paragraph dialog |
 | Paragraph | Tabs | yes | `Tabs & Leaders Dialog...` |
-| Paragraph | Keep with Next | yes | `Keep Next` in the paragraph dialog |
-| Paragraph | Keep Lines Together | yes | `Keep Lines` in the paragraph dialog |
+| Paragraph | Keep with Next | yes | `Keep with next` in the paragraph dialog |
+| Paragraph | Keep Lines Together | yes | `Keep lines together` in the paragraph dialog |
 | Paragraph | Page Break Before | yes | In the paragraph dialog |
-| Paragraph | Widow/Orphan Control | yes | `Widow/Orphan` in the paragraph dialog |
-| Paragraph | Outline Level | partly | From heading styles; cannot be set on its own |
+| Paragraph | Widow/Orphan Control | yes | `Widow/Orphan control` in the paragraph dialog |
+| Paragraph | Outline Level | yes | `Outline level:` in the paragraph dialog |
 | Paragraph | Hanging Indent | yes | `Hanging Indent` |
 | Paragraph | Right-to-Left Text Direction | yes | `Right-to-Left Text Direction` |
 | Paragraph | Left-to-Right Text Direction | yes | `Left-to-Right Text Direction` |
-| Paragraph | Asian Typography | no |  |
-| Styles | Styles Gallery | partly | Five styles on the ribbon; the others through `Modify Document Styles...` |
+| Paragraph | Asian Typography | partly | `Paragraph Dialog...`, tab Asian Typography: kept in the file for Word; Kata breaks lines by the usual rules |
+| Styles | Styles Gallery | yes | `Styles Gallery...` |
 | Styles | Normal | yes | `Apply Normal Style` |
 | Styles | Heading 1 | yes | `Apply Heading 1 Style` |
 | Styles | Heading 2 | yes | `Apply Heading 2 Style` |
 | Styles | Heading 3 | yes | `Apply Heading 3 Style` |
 | Styles | Create a Style | yes | `Create a Style...` |
-| Styles | Modify Style | partly | `Modify Document Styles...`: font, size, bold, italic, alignment, colour |
-| Styles | New Documents Based on This Template | no |  |
+| Styles | Modify Style | yes | `Modify Style...` |
+| Styles | New Documents Based on This Template | yes | In `New Style...` and `Modify Style...` |
 | Styles | Update Style to Match | yes | `Update Style to Match Selection` |
 | Styles | Delete Style | yes | `Delete Style` |
-| Styles | Styles Pane | no |  |
-| Styles | Style Inspector | no |  |
-| Styles | Manage Styles | no |  |
-| Styles | Apply Styles | no |  |
-| Styles | Character Style | no |  |
+| Styles | Styles Pane | yes | `Styles Pane` |
+| Styles | Style Inspector | yes | `Style Inspector...` |
+| Styles | Manage Styles | yes | `Manage Styles...` |
+| Styles | Apply Styles | yes | `Apply Styles...` |
+| Styles | Character Style | yes | `New Style...`, type Character |
 | Editing | Find | yes | `Find in Document` |
 | Editing | Find Next | yes | `Next Match` |
 | Editing | Find Previous | yes | `Previous Match` |
-| Editing | Advanced Find | partly | `Match Case`, `Word Wildcards`; no search for formatting |
+| Editing | Advanced Find | yes | `Advanced Find...`: also by font format and style |
 | Editing | Replace | yes | `Find and Replace` |
 | Editing | Replace All | yes | `Replace All` |
 | Editing | Go To | yes | `Go To Page / Paragraph / Bookmark...` |
 | Editing | Select All | yes | Ctrl+A |
-| Editing | Select Objects | partly | Click a picture or text box; one at a time |
-| Editing | Select Similar Formatting | partly | `Select Next Similar Text`, one place at a time |
+| Editing | Select Objects | yes | `Select Objects`: drag a frame around objects; Shift+click adds one, `Select All Objects` |
+| Editing | Select Similar Formatting | yes | `Select All Text with Similar Formatting` |
 | Voice | Dictate | no |  |
-| Editor | Editor | partly | Spelling only |
+| Editor | Editor | yes | `Spelling and Grammar...`: rules for common mistakes, no advice on style |
 
 ## Insert
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Pages | Cover Page | partly | `Cover Page`: one design |
+| Pages | Cover Page | yes | `Cover Page...`: six designs, `Remove Cover Page` |
 | Pages | Blank Page | yes | `Blank Page` |
 | Pages | Page Break | yes | `Insert Page Break` |
-| Tables | Insert Table | yes | `Insert table` |
-| Tables | Draw Table | no |  |
+| Tables | Insert Table | yes | `Insert table`, `Insert Table...` |
+| Tables | Draw Table | yes | `Draw Table` |
 | Tables | Convert Text to Table | yes | `Convert Text to Table` |
-| Tables | Excel Spreadsheet | no |  |
-| Tables | Quick Tables | no |  |
+| Tables | Excel Spreadsheet | partly | `Excel Spreadsheet...`: a sheet of plain cells typed in Kata; workbooks with formulas or formats open in the spreadsheet program |
+| Tables | Quick Tables | yes | `Quick Tables...`: five of them |
 | Illustrations | Pictures | yes | `Insert Picture...` |
 | Illustrations | Online Pictures | no |  |
-| Illustrations | Shapes | no |  |
-| Illustrations | Icons | no |  |
+| Illustrations | Shapes | yes | `Shapes...`, then drag on the page; `Draw Curve`, `Draw Freeform`, `Draw Scribble` |
+| Illustrations | Icons | partly | `Icons...`: 58 icons, without the online library |
 | Illustrations | 3D Models | no |  |
-| Illustrations | SmartArt | no |  |
-| Illustrations | Chart | no |  |
-| Illustrations | Screenshot | no |  |
-| Illustrations | Drawing Canvas | no |  |
+| Illustrations | SmartArt | partly | `SmartArt...`: the common layouts of each kind; other layouts of Word files are shown as saved |
+| Illustrations | Chart | partly | `Chart...`: column, bar, line, area, pie, doughnut, scatter, bubble and radar; other kinds stay in the file but are not shown |
+| Illustrations | Screenshot | yes | `Screenshot`: the whole screen or a part of it |
+| Illustrations | Drawing Canvas | yes | `New Drawing Canvas` |
 | Add-ins | Get Add-ins | no |  |
 | Media | Online Video | no |  |
 | Links | Link | yes | `Insert Hyperlink...` |
 | Links | Remove Link | yes | `Remove Link` |
 | Links | Bookmark | yes | `Insert Bookmark...` |
-| Links | Cross-reference | partly | `Cross-reference...` to bookmarks; not to headings or captions |
+| Links | Cross-reference | yes | `Cross-reference...`: headings, numbered items, bookmarks, notes and captions |
 | Comments | Comment | yes | `Add New Comment...` |
 | Header & Footer | Header | yes | `Edit Header`, or double-click the margin |
 | Header & Footer | Footer | yes | `Edit Footer`, or double-click the margin |
@@ -246,17 +246,17 @@ numbers below are right.
 | Header & Footer | Different Odd & Even | yes | `Toggle Different Odd & Even Pages` |
 | Header & Footer | Link to Previous | yes | `Link to Previous` |
 | Text | Text Box | yes | `Insert Floating Text Box` |
-| Text | Quick Parts | no |  |
-| Text | AutoText | no |  |
-| Text | Document Property | no |  |
-| Text | Field | partly | `Field...`: any code is kept, and the common ones are updated |
-| Text | WordArt | no |  |
-| Text | Drop Cap | no |  |
-| Text | Signature Line | no |  |
-| Text | Date & Time | partly | `Date & Time`: one format; others as a DATE field with \@ |
-| Text | Object | no |  |
+| Text | Quick Parts | yes | `Quick Parts...`, F3 inserts one by its name |
+| Text | AutoText | yes | `AutoText...` |
+| Text | Document Property | yes | `Document Property...` |
+| Text | Field | yes | `Field...`: 41 fields with their options; Alt+F9 shows the codes |
+| Text | WordArt | yes | `WordArt...` |
+| Text | Drop Cap | yes | `Drop Cap...` |
+| Text | Signature Line | partly | `Signature Line...`: the line and its details; signing with a certificate is missing |
+| Text | Date & Time | yes | `Date and Time Formats...`: 17 formats, also updating by itself |
+| Text | Object | yes | `Object...`: any file, opened in its own program; also `Text from File...` |
 | Text | Text from File | yes | `Text from File...` |
-| Symbols | Equation | yes | `Insert Equation (OMML/LaTeX)...` |
+| Symbols | Equation | yes | `Insert New Equation` (Alt+=), `Equation Gallery...` |
 | Symbols | Ink Equation | no |  |
 | Symbols | Symbol | yes | `Insert Symbol (Omega)...` |
 | Symbols | Nonbreaking Space | yes | `Nonbreaking Space` |
@@ -267,32 +267,32 @@ numbers below are right.
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Tools | Select | no |  |
-| Tools | Lasso Select | no |  |
-| Tools | Eraser | no |  |
-| Pens | Pen | no |  |
-| Pens | Pencil | no |  |
-| Pens | Highlighter | no |  |
-| Pens | Add Pen | no |  |
-| Convert | Ink to Shape | no |  |
+| Tools | Select | yes | `Put Pens Away (Select)` or Esc |
+| Tools | Lasso Select | yes | `Lasso Select` |
+| Tools | Eraser | yes | `Stroke Eraser`, `Small Eraser`, `Medium Eraser`, `Large Eraser` |
+| Pens | Pen | yes | `Pen` |
+| Pens | Pencil | yes | `Pencil` |
+| Pens | Highlighter | yes | `Highlighter Pen` |
+| Pens | Add Pen | yes | `Add Pen`, `Add Pencil`, `Add Highlighter`; `Pen Color and Thickness...` |
+| Convert | Ink to Shape | yes | `Ink to Shape`: lines, arrows, rectangles, ellipses, triangles, diamonds and other straight-sided shapes |
 | Convert | Ink to Math | no |  |
-| Insert | Drawing Canvas | no |  |
-| Replay | Ink Replay | no |  |
+| Insert | Drawing Canvas | yes | `New Drawing Canvas` |
+| Replay | Ink Replay | yes | `Ink Replay` |
 
 ## Design
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
 | Document Formatting | Themes | partly | `Office`, `Classic`, `Slate`, `Warm` |
-| Document Formatting | Style Set | no |  |
-| Document Formatting | Colors | partly | Only together with a theme |
-| Document Formatting | Fonts | partly | Only together with a theme |
-| Document Formatting | Paragraph Spacing | no |  |
+| Document Formatting | Style Set | yes | `Style Sets...`: ten |
+| Document Formatting | Colors | yes | `Theme Colors...` |
+| Document Formatting | Fonts | yes | `Theme Fonts...` |
+| Document Formatting | Paragraph Spacing | yes | `Paragraph Spacing...` |
 | Document Formatting | Effects | no |  |
-| Document Formatting | Set as Default | no |  |
-| Page Background | Watermark | partly | `Custom Watermark...`: text, no picture |
+| Document Formatting | Set as Default | yes | `Set as Default for New Documents` |
+| Page Background | Watermark | yes | `Watermark...`: text or picture |
 | Page Background | Page Color | yes | `More Page Colours...` |
-| Page Background | Page Borders | partly | `Toggle Page Border Box`: one style |
+| Page Background | Page Borders | yes | `Page Borders...`: style, colour, width and sides |
 
 ## Layout
 
@@ -300,27 +300,27 @@ numbers below are right.
 |---|---|---|---|
 | Page Setup | Margins | yes | `Page Margins` |
 | Page Setup | Orientation | yes | `Toggle Portrait / Landscape` |
-| Page Setup | Size | partly | `US Letter`, `A4`; no free size |
+| Page Setup | Size | yes | `Paper Size...`: 22 sizes; any other in `Page Setup...` |
 | Page Setup | Columns | yes | `Number of Columns...`, `Line Between Columns`; equal widths |
 | Page Setup | Breaks | yes | `Section Break: Next Page`, `Column Break` |
 | Page Setup | Line Numbers | yes | `Line Numbers: Continuous` |
-| Page Setup | Hyphenation | no |  |
-| Page Setup | Fit One Page | no |  |
+| Page Setup | Hyphenation | yes | `Hyphenation: Automatic`, `Hyphenation Options...`; English |
+| Page Setup | Fit One Page | yes | `Fit One Page` |
 | Page Setup | Page Setup Dialog | yes | `Page Setup...` |
-| Page Setup | Set As Default (Page Setup dialog) | no |  |
-| Page Setup | Vertical Alignment | no |  |
-| Page Setup | Document Grid | no |  |
-| Page Setup | Section Direction | no |  |
-| Page Setup | Text Direction | no |  |
+| Page Setup | Set As Default (Page Setup dialog) | yes | `Set As Default...` in `Page Setup...` |
+| Page Setup | Vertical Alignment | yes | `Page Setup...`, tab Layout |
+| Page Setup | Document Grid | yes | `Page Setup...`, tab Document Grid |
+| Page Setup | Section Direction | yes | `Page Setup...`, tab Layout |
+| Page Setup | Text Direction | partly | `Text Direction: Vertical`: kept in the file for Word; Kata shows the lines horizontally |
 | Paragraph | Indent | yes | In the paragraph dialog and on the ruler |
 | Paragraph | Spacing | yes | `Increase Spacing Before`, `Increase Spacing After` |
-| Arrange | Position | partly | Drag the object; no presets |
+| Arrange | Position | yes | `Position on Page...` |
 | Arrange | Wrap Text | yes | `Choose how text flows around the object` |
-| Arrange | Bring Forward | partly | `In Front` of the text; no order among objects |
-| Arrange | Send Backward | partly | `Behind` the text; no order among objects |
-| Arrange | Selection Pane | no |  |
-| Arrange | Align | no |  |
-| Arrange | Group | no |  |
+| Arrange | Bring Forward | yes | `Bring Forward`, `Bring to Front`, `In Front` |
+| Arrange | Send Backward | yes | `Send Backward`, `Send to Back`, `Behind` |
+| Arrange | Selection Pane | yes | `Selection Pane` (Alt+F10) |
+| Arrange | Align | yes | `Align Objects Left` and the others of that menu |
+| Arrange | Group | yes | `Group Objects`, `Ungroup Objects` |
 | Arrange | Rotate | yes | Drag the round handle, `Type an exact angle`, `Flip H`, `Flip V` |
 
 ## References
@@ -328,68 +328,68 @@ numbers below are right.
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
 | Table of Contents | Table of Contents | yes | `Insert Table of Contents` |
-| Table of Contents | Add Text | partly | Through a heading style |
+| Table of Contents | Add Text | yes | `Add Text...` |
 | Table of Contents | Update Table | yes | `Update All Dynamic Fields`, F9 |
 | Table of Contents | Remove Table of Contents | yes | `Remove Table of Contents` |
 | Footnotes | Insert Footnote | yes | `Insert Footnote` |
 | Footnotes | Insert Endnote | yes | `Insert Endnote` |
 | Footnotes | Next Footnote | yes | `Next Note` |
 | Footnotes | Show Notes | yes | `Go Between Note and Text` |
-| Footnotes | Footnote Options | no |  |
+| Footnotes | Footnote Options | yes | `Footnote and Endnote Options...` |
 | Research | Researcher | no |  |
-| Citations | Insert Citation | no |  |
-| Citations | Manage Sources | no |  |
-| Citations | Style | no |  |
-| Citations | Bibliography | no |  |
-| Captions | Insert Caption | partly | `Insert Auto-Numbered Figure Caption`: figures only |
-| Captions | Insert Table of Figures | yes | `Insert Table of Figures` |
+| Citations | Insert Citation | yes | `Insert Citation...` |
+| Citations | Manage Sources | yes | `Manage Sources...` |
+| Citations | Style | yes | `Citation Style...`: 8 styles |
+| Citations | Bibliography | yes | `Bibliography...` |
+| Captions | Insert Caption | yes | `Insert Caption...` |
+| Captions | Insert Table of Figures | yes | `Insert Table of Figures...` |
 | Captions | Update Generated Lists | yes | `Update All Dynamic Fields`, F9 |
-| Captions | Cross-reference | partly | `Cross-reference...` to bookmarks only |
-| Index | Mark Entry | partly | `Mark Index Entry`; no sub-entries |
-| Index | Insert Index | partly | `Insert Index`: one level, one column |
+| Captions | Cross-reference | yes | `Cross-reference...` |
+| Index | Mark Entry | yes | `Mark Entry...` |
+| Index | Insert Index | yes | `Insert Index...` |
 | Index | Update Index | yes | `Update All Dynamic Fields`, F9 |
-| Table of Authorities | Mark Citation | no |  |
-| Table of Authorities | Insert Table of Authorities | no |  |
-| Table of Authorities | Update Table | no |  |
+| Table of Authorities | Mark Citation | yes | `Mark Citation...` |
+| Table of Authorities | Insert Table of Authorities | yes | `Insert Table of Authorities...` |
+| Table of Authorities | Update Table | yes | `Update All Dynamic Fields`, F9 |
 | Fields | Update Fields | yes | `Update All Dynamic Fields` |
 
 ## Mailings
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Create | Envelopes | no |  |
-| Create | Labels | no |  |
-| Start Mail Merge | Start Mail Merge | partly | Letters only |
-| Start Mail Merge | Select Recipients | partly | `Load CSV/JSON`; no Excel or address book |
-| Start Mail Merge | Edit Recipient List | no |  |
-| Start Mail Merge | Filter Recipients | no |  |
-| Start Mail Merge | Sort Recipients | no |  |
-| Write & Insert Fields | Highlight Merge Fields | no |  |
-| Write & Insert Fields | Address Block | no |  |
-| Write & Insert Fields | Greeting Line | no |  |
-| Write & Insert Fields | Insert Merge Field | yes | `Insert custom MERGEFIELD` |
-| Write & Insert Fields | Rules | no |  |
-| Write & Insert Fields | Match Fields | no |  |
-| Preview Results | Preview Results | yes | `Preview Active Recipient Data` |
-| Preview Results | Next Record | yes | `Next Mail Merge Record` |
-| Preview Results | Previous Record | yes | `Previous Mail Merge Record` |
-| Preview Results | First Record | no |  |
-| Preview Results | Last Record | no |  |
-| Preview Results | Go to Record | no |  |
-| Preview Results | Find Recipient | no |  |
-| Preview Results | Check for Errors | no |  |
-| Finish | Finish & Merge | yes | `Execute Mail Merge across all loaded records` |
+| Create | Envelopes | yes | `Envelopes...` |
+| Create | Labels | yes | `Labels...` |
+| Start Mail Merge | Start Mail Merge | partly | `Start Mail Merge: Letters`, envelopes, labels, directory; no e-mail messages and no wizard |
+| Start Mail Merge | Select Recipients | partly | `Select Recipients: Use an Existing List...` (Excel, CSV, Word, web page), `Select Recipients: Type a New List...`; no Outlook contacts |
+| Start Mail Merge | Edit Recipient List | yes | `Edit Recipient List...` |
+| Start Mail Merge | Filter Recipients | yes | `Edit Recipient List...`, Filter |
+| Start Mail Merge | Sort Recipients | yes | `Edit Recipient List...`, Sort or a click on a column |
+| Write & Insert Fields | Highlight Merge Fields | yes | `Highlight Merge Fields` |
+| Write & Insert Fields | Address Block | yes | `Address Block...` |
+| Write & Insert Fields | Greeting Line | yes | `Greeting Line...` |
+| Write & Insert Fields | Insert Merge Field | yes | `Insert Merge Field...` |
+| Write & Insert Fields | Rules | yes | `Rule: If...Then...Else...` and the others |
+| Write & Insert Fields | Match Fields | yes | `Match Fields...` |
+| Preview Results | Preview Results | yes | `Preview Results` |
+| Preview Results | Next Record | yes | `Next Record` |
+| Preview Results | Previous Record | yes | `Previous Record` |
+| Preview Results | First Record | yes | `First Record` |
+| Preview Results | Last Record | yes | `Last Record` |
+| Preview Results | Go to Record | yes | `Go to Record...` |
+| Preview Results | Find Recipient | yes | `Find Recipient...` |
+| Preview Results | Check for Errors | yes | `Check for Errors` |
+| Finish | Finish & Merge | yes | `Edit Individual Documents...` |
 | Finish | Print Documents | yes | `Print Merged Documents...` |
 
 ## Review
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Proofing | Spelling & Grammar | partly | `Next Spelling Error`; no grammar. Uses the Hunspell dictionaries installed on the computer |
-| Proofing | Thesaurus | no |  |
+| Proofing | Spelling & Grammar | yes | `Spelling and Grammar...`: uses the Hunspell dictionaries of the computer, and rules for common mistakes |
+| Proofing | Thesaurus | yes | `Thesaurus...`: the thesaurus files of the computer, else a small English list |
 | Proofing | Word Count | yes | `Word Count & Statistics` |
-| Speech | Read Aloud | no |  |
-| Accessibility | Check Accessibility | partly | `Check Accessibility (next)`: alt text, heading levels, table headers |
+| Speech | Read Aloud | yes | `Read Aloud (on/off)`, with the speech program of the system |
+| Accessibility | Check Accessibility | yes | `Check Accessibility` |
 | Accessibility | Alt Text | yes | `Alt Text...` |
 | Language | Translate | no |  |
 | Language | Language | yes | `Set Proofing Language...` |
@@ -399,96 +399,96 @@ numbers below are right.
 | Comments | Delete All Resolved Comments | yes | `Delete All Resolved Comments` |
 | Comments | Previous | yes | `Previous Comment` |
 | Comments | Next | yes | `Next Comment` |
-| Comments | Show Comments | yes | `Show/Hide Comments Pane` |
+| Comments | Show Comments | yes | `Show Pane` |
 | Comments | Resolve | yes | `Resolve or Reopen Comment` |
 | Comments | Reply | yes | `Reply to Comment...` |
-| Tracking | Track Changes | partly | `Toggle Track Changes`: typing, deleting and character formatting; not split or joined paragraphs, tables or pictures |
-| Tracking | Display for Review | yes | `Switch Markup Display Mode` |
-| Tracking | Show Markup | no |  |
-| Tracking | Reviewing Pane | no |  |
-| Tracking | Track Changes Options | no |  |
+| Tracking | Track Changes | yes | `Toggle Track Changes`: text, formats, paragraphs, tables, pictures |
+| Tracking | Display for Review | yes | The list "All Markup" on the Review tab |
+| Tracking | Show Markup | yes | `Show Markup...` |
+| Tracking | Reviewing Pane | yes | `Reviewing Pane` |
+| Tracking | Track Changes Options | yes | `Track Changes Options...` |
 | Changes | Accept | yes | `Accept This Change` |
 | Changes | Reject | yes | `Reject This Change` |
 | Changes | Accept All | yes | `Accept All Tracked Changes` |
 | Changes | Reject All | yes | `Reject All Tracked Changes` |
 | Changes | Previous Change | yes | `Previous Change` |
 | Changes | Next Change | yes | `Next Change` |
-| Compare | Compare | yes | `Compare with Another Version...` |
-| Compare | Combine | no |  |
-| Protect | Block Authors | no |  |
-| Protect | Restrict Editing | no |  |
-| Ink | Hide Ink | no |  |
+| Compare | Compare | yes | `Compare Documents...` |
+| Compare | Combine | yes | `Combine Documents...` |
+| Protect | Block Authors | no | Needs a server where several people edit at once |
+| Protect | Restrict Editing | yes | `Restrict Editing...` |
+| Ink | Hide Ink | yes | `Hide Ink` |
 
 ## View
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Views | Read Mode | no |  |
-| Views | Print Layout | yes | `Print Layout View` |
-| Views | Web Layout | yes | `Web Layout View` |
-| Views | Outline | no |  |
-| Views | Draft | no |  |
+| Views | Read Mode | yes | `Read Mode` |
+| Views | Print Layout | yes | `Print Layout` |
+| Views | Web Layout | yes | `Web Layout` |
+| Views | Outline | yes | `Outline` |
+| Views | Draft | yes | `Draft` |
 | Immersive | Focus | yes | `Toggle Focus Mode` |
-| Immersive | Immersive Reader | no |  |
+| Immersive | Immersive Reader | yes | `Immersive Reader` |
 | Page Movement | Vertical | yes | The only way pages are shown |
-| Page Movement | Side to Side | no |  |
-| Show | Ruler | partly | `Toggle Ruler`: horizontal only |
-| Show | Gridlines | no |  |
-| Show | Navigation Pane | partly | `Toggle Navigation Pane`: headings only |
+| Page Movement | Side to Side | yes | `Side to Side` |
+| Show | Ruler | yes | `Toggle Ruler` |
+| Show | Gridlines | yes | `Gridlines (on/off)` |
+| Show | Navigation Pane | yes | `Toggle Navigation Pane`: headings, pages and results |
 | Zoom | Zoom | yes | The slider at the bottom right |
-| Zoom | 100% | partly | With the slider or the zoom buttons |
+| Zoom | 100% | yes | `Zoom to 100%` |
 | Zoom | One Page | yes | `One Page` |
-| Zoom | Multiple Pages | no |  |
-| Zoom | Page Width | yes | `Fit Page Width` |
+| Zoom | Multiple Pages | yes | `Multiple Pages` |
+| Zoom | Page Width | yes | `Page Width` |
 | Zoom | Zoom In | yes | `Zoom In` |
 | Zoom | Zoom Out | yes | `Zoom Out` |
 | Dark Mode | Switch Modes | yes | `Dark`, `Dark Page`, `Contrast` |
-| Window | New Window | partly | Start Kata again |
-| Window | Arrange All | no |  |
-| Window | Split | no |  |
-| Window | View Side by Side | no |  |
-| Window | Synchronous Scrolling | no |  |
-| Window | Switch Windows | no |  |
+| Window | New Window | yes | `New Window` |
+| Window | Arrange All | yes | `Arrange All Windows` |
+| Window | Split | yes | `Split Window (on/off)` |
+| Window | View Side by Side | yes | `View Side by Side (on/off)` |
+| Window | Synchronous Scrolling | yes | `Synchronous Scrolling (on/off)` |
+| Window | Switch Windows | yes | `Switch Windows...` |
 | Macros | Macros | no |  |
 | Macros | Record Macro | no |  |
-| SharePoint | Properties | no |  |
+| SharePoint | Properties | partly | `Document Properties...`; no SharePoint server |
 
 ## Read Mode
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| View | Column Width | no |  |
-| View | Page Color | no |  |
-| View | Layout | no |  |
+| View | Column Width | yes | `Column Width: Narrow`, `Column Width: Normal`, `Column Width: Wide` |
+| View | Page Color | yes | `Reading Color: None`, `Reading Color: Sepia`, `Reading Color: Inverse` |
+| View | Layout | yes | `Reading Layout: Columns`, `Reading Layout: Paper` |
 
 ## Developer
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Controls | Rich Text Content Control | no |  |
-| Controls | Plain Text Content Control | no |  |
-| Controls | Picture Content Control | no |  |
-| Controls | Building Block Gallery Content Control | no |  |
-| Controls | Check Box Content Control | no |  |
-| Controls | Combo Box Content Control | no |  |
-| Controls | Drop-Down List Content Control | no |  |
-| Controls | Date Picker Content Control | no |  |
-| Controls | Repeating Section Content Control | no |  |
-| Controls | Design Mode | no |  |
-| Controls | Properties | no |  |
+| Controls | Rich Text Content Control | yes | `Rich Text Content Control` |
+| Controls | Plain Text Content Control | yes | `Plain Text Content Control` |
+| Controls | Picture Content Control | yes | `Picture Content Control` |
+| Controls | Building Block Gallery Content Control | yes | `Building Block Gallery Content Control` |
+| Controls | Check Box Content Control | yes | `Check Box Content Control` |
+| Controls | Combo Box Content Control | yes | `Combo Box Content Control` |
+| Controls | Drop-Down List Content Control | yes | `Drop-Down List Content Control` |
+| Controls | Date Picker Content Control | yes | `Date Picker Content Control` |
+| Controls | Repeating Section Content Control | yes | `Repeating Section Content Control` |
+| Controls | Design Mode | yes | `Design Mode (on/off)` |
+| Controls | Properties | yes | `Content Control Properties...` |
 
 ## Table Design
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Table Style Options | Table Style Options | yes | `Toggle Bold/Shaded Header Row`, `Total Row`, `Banded Columns` |
-| Table Styles | Table Styles | partly | `Apply Table Design Preset`: four designs |
-| Table Styles | New Table Style | no |  |
-| Table Styles | Modify Table Style | no |  |
-| Table Styles | Delete Table Style | no |  |
-| Table Styles | Shading | partly | `Cell Shading`: four colours |
-| Borders | Borders | partly | Through a table design; not cell by cell |
-| Borders | Border Painter | no |  |
+| Table Style Options | Table Style Options | yes | `Header Row`, `Total Row`, `Banded Rows`, `First Column`, `Last Column`, `Banded Columns` |
+| Table Styles | Table Styles | yes | `Table Styles...`: the 105 designs of Word |
+| Table Styles | New Table Style | yes | `New Table Style...` |
+| Table Styles | Modify Table Style | yes | `Modify Table Style...` |
+| Table Styles | Delete Table Style | yes | `Delete Table Style` |
+| Table Styles | Shading | yes | `Cell Shading...` |
+| Borders | Borders | yes | `Table Borders...`, `Table Borders and Shading...` |
+| Borders | Border Painter | yes | `Border Painter` with the style, weight and color of the pen |
 
 ## Table Layout
 
@@ -496,34 +496,34 @@ numbers below are right.
 |---|---|---|---|
 | Table | Select Table | yes | `Select Table` |
 | Table | Select Row | yes | `Select Row` |
-| Table | Select Column | no |  |
+| Table | Select Column | yes | `Select Column`, or a click above the column |
 | Table | Select Cell | yes | `Select Cell` |
-| Table | View Gridlines | no |  |
+| Table | View Gridlines | yes | `View Gridlines` |
 | Table | Properties | yes | `Table Properties...` |
-| Table | Alt Text | no |  |
-| Table | Table Direction | no |  |
-| Draw | Draw Table | no |  |
-| Draw | Eraser | no |  |
-| Rows & Columns | Delete Cells | no |  |
-| Rows & Columns | Delete Rows | yes | `Delete Current Row` |
-| Rows & Columns | Delete Columns | yes | `Delete Current Column` |
+| Table | Alt Text | yes | In `Table Properties...` |
+| Table | Table Direction | yes | `Right-to-Left Table`, `Left-to-Right Table` |
+| Draw | Draw Table | yes | `Draw Table` |
+| Draw | Eraser | yes | `Eraser` |
+| Rows & Columns | Delete Cells | yes | `Delete Cells...` |
+| Rows & Columns | Delete Rows | yes | `Delete Rows` |
+| Rows & Columns | Delete Columns | yes | `Delete Columns` |
 | Rows & Columns | Delete Table | yes | `Delete Table` |
 | Rows & Columns | Insert Above | yes | `Insert Row Above` |
 | Rows & Columns | Insert Below | yes | `Insert Row Below` |
 | Rows & Columns | Insert Left | yes | `Insert Column Left` |
 | Rows & Columns | Insert Right | yes | `Insert Column Right` |
-| Merge | Merge Cells | partly | `Merge Cells in Current Row`; not over several rows |
-| Merge | Split Cells | partly | `Split Merged Cell Back Into Columns` |
+| Merge | Merge Cells | yes | `Merge Cells` |
+| Merge | Split Cells | yes | `Split Cells...` |
 | Merge | Split Table | yes | `Split Table` |
-| Cell Size | AutoFit | partly | `AutoFit Table Columns Evenly`; not to the contents |
+| Cell Size | AutoFit | yes | `AutoFit Contents`, `AutoFit Window`, `Fixed Column Width` |
 | Cell Size | Row Height | yes | `Row Height...` |
 | Cell Size | Column Width | yes | `Column Width...` |
 | Cell Size | Distribute Rows | yes | `Distribute Rows` |
 | Cell Size | Distribute Columns | yes | `Distribute Columns` |
-| Alignment | Alignment | yes | `Cell Vertical Alignment` and the paragraph alignment |
-| Alignment | Text Direction | no |  |
+| Alignment | Alignment | yes | `Text at the top of the cell` and so on, and the paragraph alignment |
+| Alignment | Text Direction | yes | `Turn Text in Cells` |
 | Alignment | Cell Margins | yes | In `Table Properties...` |
-| Data | Sort | partly | `Sort Table A to Z`: by the column with the cursor |
+| Data | Sort | yes | `Sort...`, `Sort Table A to Z` |
 | Data | Repeat Header Rows | yes | `Repeat Header Rows` |
 | Data | Convert to Text | yes | `Convert to Text` |
 | Data | Formula | yes | `Formula...` |
@@ -532,63 +532,63 @@ numbers below are right.
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Tools | Equation | yes | `Insert Equation (OMML/LaTeX)...` |
+| Tools | Equation | yes | `Insert New Equation`, `Equation Gallery...`: typed and changed where it is |
 | Tools | Ink Equation | no |  |
-| Conversions | Unicode | no |  |
-| Conversions | LaTeX | yes | `Edit LaTeX` |
-| Conversions | Convert | no |  |
-| Conversions | Normal Text | no |  |
-| Symbols | Symbols | partly | `Insert Math Symbol`: the common ones |
-| Structures | Fraction | yes | LaTeX, or the button a/b |
-| Structures | Script | yes | LaTeX, or the button for powers |
-| Structures | Radical | yes | LaTeX, or the root button |
-| Structures | Integral | yes | LaTeX, or the integral button |
-| Structures | Large Operator | yes | LaTeX, or the sum button |
-| Structures | Bracket | no |  |
-| Structures | Function | no |  |
-| Structures | Accent | no |  |
-| Structures | Limit and Log | partly | LaTeX, or the button lim |
-| Structures | Operator | no |  |
-| Structures | Matrix | no |  |
-| Equation Options | Change to Inline / Display | no |  |
-| Equation Options | Justification | no |  |
-| Equation Options | Equation Number (#) | no |  |
-| Equation Options | Structure Commands | no |  |
+| Conversions | Unicode | yes | `Unicode Equations` |
+| Conversions | LaTeX | yes | `LaTeX Equations`, `Edit Equation as LaTeX...` |
+| Conversions | Convert | yes | `Equation to Professional`, `Equation to Linear`, also for all equations |
+| Conversions | Normal Text | yes | `Normal Text in Equation` |
+| Symbols | Symbols | yes | `Math Symbols...`: 15 sets |
+| Structures | Fraction | yes | `Fraction...` |
+| Structures | Script | yes | `Script...` |
+| Structures | Radical | yes | `Radical...` |
+| Structures | Integral | yes | `Integral...` |
+| Structures | Large Operator | yes | `Large Operator...` |
+| Structures | Bracket | yes | `Bracket...` |
+| Structures | Function | yes | `Math Function...` |
+| Structures | Accent | yes | `Accent...` |
+| Structures | Limit and Log | yes | `Limit and Log...` |
+| Structures | Operator | yes | `Operator...` |
+| Structures | Matrix | yes | `Matrix...` |
+| Equation Options | Change to Inline / Display | yes | `Change Equation to Inline`, `Change Equation to Display` |
+| Equation Options | Justification | yes | `Equation on the Left` and the other three |
+| Equation Options | Equation Number (#) | yes | `Equation Number`, or `#` and Enter while typing |
+| Equation Options | Structure Commands | yes | The right-click menu in an equation; `Insert Row in Matrix` and others |
 
 ## Outlining
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Outline Tools | Promote to Heading 1 | yes | `Apply Heading 1 Style` |
+| Outline Tools | Promote to Heading 1 | yes | `Promote to Heading 1` |
 | Outline Tools | Promote | yes | `Promote` |
-| Outline Tools | Outline Level | no |  |
+| Outline Tools | Outline Level | yes | `Outline Level...` |
 | Outline Tools | Demote | yes | `Demote` |
 | Outline Tools | Demote to Body Text | yes | `Demote to Body Text` |
-| Outline Tools | Move Up | partly | `Move Paragraph Up`; without the text below a heading |
-| Outline Tools | Move Down | partly | `Move Paragraph Down`; without the text below a heading |
-| Outline Tools | Expand | no |  |
-| Outline Tools | Collapse | no |  |
-| Outline Tools | Show Level | no |  |
-| Outline Tools | Show Text Formatting | no |  |
-| Outline Tools | Show First Line Only | no |  |
-| Close | Close Outline View | no |  |
+| Outline Tools | Move Up | yes | `Move Heading Up` |
+| Outline Tools | Move Down | yes | `Move Heading Down` |
+| Outline Tools | Expand | yes | `Expand` |
+| Outline Tools | Collapse | yes | `Collapse` |
+| Outline Tools | Show Level | yes | `Show Level...` |
+| Outline Tools | Show Text Formatting | yes | `Show Text Formatting` |
+| Outline Tools | Show First Line Only | yes | `Show First Line Only` |
+| Close | Close Outline View | yes | `Close Outline View` |
 
 ## Picture Format
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Adjust | Remove Background | no |  |
-| Adjust | Corrections | no |  |
-| Adjust | Color | no |  |
-| Adjust | Artistic Effects | no |  |
-| Adjust | Transparency | no |  |
-| Adjust | Compress Pictures | no |  |
+| Adjust | Remove Background | partly | `Remove or Restore Background` finds the background itself; areas cannot be marked by hand |
+| Adjust | Corrections | yes | `Picture Corrections...` |
+| Adjust | Color | yes | `Picture Color...` |
+| Adjust | Artistic Effects | partly | `Artistic Effects...`: 13 of 22 |
+| Adjust | Transparency | yes | `Picture Transparency...` |
+| Adjust | Compress Pictures | yes | `Compress Pictures...` |
 | Adjust | Change Picture | yes | `Change Picture...` |
-| Adjust | Reset Picture | partly | `Reset Picture`: size, angle and flips |
-| Picture Styles | Picture Styles | no |  |
-| Picture Styles | Picture Border | no |  |
+| Adjust | Reset Picture | yes | `Reset Picture Look`, `Reset Picture` |
+| Picture Styles | Picture Styles | yes | `Picture Styles...` |
+| Picture Styles | Picture Border | yes | `Picture Border...` |
 | Accessibility | Alt Text | yes | `Alt Text...` |
-| Size | Crop | partly | `Crop...` with numbers; not with the mouse |
+| Size | Crop | yes | `Crop by Dragging`, `Crop to Shape...`, `Crop...` with numbers |
 | Size | Size | yes | Drag the handles, `Type an exact width`, `Type an exact height` |
 | Size | Rotation | yes | Drag the round handle, `Type an exact angle` |
 
@@ -596,41 +596,41 @@ numbers below are right.
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Accessibility | Alt Text | no |  |
-| Shape Styles | Shape Fill | no |  |
-| Shape Styles | Shape Fill Gradient | no |  |
-| Shape Styles | Format Shape Pane | no |  |
-| Shape Styles | Shape Outline | no |  |
-| Shape Styles | Shape Effects | no |  |
-| WordArt Styles | WordArt Quick Styles | no |  |
-| WordArt Styles | Text Fill | no |  |
-| WordArt Styles | Text Outline | no |  |
-| WordArt Styles | Text Effects Transform | no |  |
-| Text | Text Direction | no |  |
-| Text | Align Text | no |  |
-| Text | Create Link | no |  |
+| Accessibility | Alt Text | yes | `Alt Text...` |
+| Shape Styles | Shape Fill | yes | `Shape Fill...`, `Fill with Picture...` |
+| Shape Styles | Shape Fill Gradient | partly | `Shape Fill...`: ready-made gradients; stops cannot be edited |
+| Shape Styles | Format Shape Pane | yes | `Format Shape...` |
+| Shape Styles | Shape Outline | yes | `Shape Outline...` |
+| Shape Styles | Shape Effects | partly | `Shape Effects...`: shadow, reflection, glow, soft edges; no bevel and 3-D rotation |
+| WordArt Styles | WordArt Quick Styles | yes | `Text Effects...` |
+| WordArt Styles | Text Fill | yes | `Text Fill...` |
+| WordArt Styles | Text Outline | yes | `Text Outline...` |
+| WordArt Styles | Text Effects Transform | yes | `Transform Text...` |
+| Text | Text Direction | yes | `Text Direction in Shape...` |
+| Text | Align Text | yes | `Align Text in Shape...` |
+| Text | Create Link | yes | `Create Text Box Link`, `Break Text Box Link` |
 
 ## SmartArt Design
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Create Graphic | Add Shape | no |  |
-| Create Graphic | Promote | no |  |
-| Create Graphic | Demote | no |  |
-| Create Graphic | Text Pane | no |  |
-| Layouts | Layouts | no |  |
-| SmartArt Styles | Change Colors | no |  |
-| Reset | Reset Graphic | no |  |
+| Create Graphic | Add Shape | yes | `Add Shape After`, `Add Shape Before`, `Add Shape Above`, `Add Shape Below`, `Add Assistant` |
+| Create Graphic | Promote | yes | `Promote Shape` |
+| Create Graphic | Demote | yes | `Demote Shape` |
+| Create Graphic | Text Pane | yes | `SmartArt Text Pane...` |
+| Layouts | Layouts | yes | `SmartArt Layouts...` |
+| SmartArt Styles | Change Colors | yes | `Change SmartArt Colors...` |
+| Reset | Reset Graphic | yes | `Reset Graphic` |
 
 ## Chart Design
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Type | Change Chart Type | no |  |
-| Data | Edit Data | no |  |
-| Chart Layouts | Chart Title | no |  |
-| Chart Layouts | Legend | no |  |
-| Chart Layouts | Data Labels | no |  |
+| Type | Change Chart Type | yes | `Change Chart Type...` |
+| Data | Edit Data | yes | `Edit Chart Data...` |
+| Chart Layouts | Chart Title | yes | `Chart Title...` |
+| Chart Layouts | Legend | yes | `Legend...` |
+| Chart Layouts | Data Labels | yes | `Data Labels...` |
 
 ## Header & Footer
 
@@ -640,7 +640,7 @@ numbers below are right.
 | Navigation | Go to Footer | yes | `Go to Footer` |
 | Navigation | Previous Section | yes | `Previous Section` |
 | Navigation | Next Section | yes | `Next Section` |
-| Position | Header from Top | no |  |
+| Position | Header from Top | yes | `Header and Footer Position...` |
 
 ## Editing
 
@@ -651,7 +651,7 @@ numbers below are right.
 | Keyboard | Line Break | yes | Shift+Enter |
 | Keyboard | Column Break | yes | `Column Break` |
 | Keyboard | Tab | yes | Tab |
-| Keyboard | Tab Character | no |  |
+| Keyboard | Tab Character | yes | Ctrl+Tab in a table cell |
 | Keyboard | Backspace | yes | Backspace |
 | Keyboard | Delete | yes | Delete |
 | Keyboard | Delete Previous Word | yes | `Delete Previous Word` |
@@ -678,13 +678,13 @@ numbers below are right.
 | Selection | Select Sentence | yes | `Select Sentence` |
 | Selection | Select Paragraph | yes | `Select Paragraph`, or three clicks |
 | Selection | Extend Selection (F8) | yes | `Extend Selection` |
-| Selection | Column Selection | no |  |
-| Fields | Show Field Codes | no |  |
-| Fields | Toggle Field Codes | no |  |
+| Selection | Column Selection | yes | Alt and drag; further pieces with Ctrl and drag |
+| Fields | Show Field Codes | yes | `Show Field Codes` |
+| Fields | Toggle Field Codes | yes | `Show or Hide Code of This Field` |
 | Fields | Edit Field Code | yes | `Edit Field Code...` |
 | Fields | Unlink Fields | yes | `Turn Fields into Text` |
-| Fields | Lock Fields | no |  |
-| Fields | Unlock Fields | no |  |
+| Fields | Lock Fields | yes | `Lock Field` |
+| Fields | Unlock Fields | yes | `Unlock Field` |
 | Fields | Next Field | yes | `Next Field` |
 | Fields | Previous Field | yes | `Previous Field` |
 
@@ -692,10 +692,10 @@ numbers below are right.
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Proofing | AutoCorrect Options | no |  |
+| Proofing | AutoCorrect Options | yes | `AutoCorrect Options...` |
 | Proofing | Set Proofing Language | yes | `Set Proofing Language...` |
-| Customize | Customize Ribbon | no |  |
-| Customize | Customize Keyboard | no |  |
-| Protection | Encrypt with Password | no |  |
-| Templates | Templates and Add-ins | no |  |
-| Views | Full Screen View | no |  |
+| Customize | Customize Ribbon | partly | `Customize Ribbon...`: hide, move and add tabs; new groups only in own tabs |
+| Customize | Customize Keyboard | yes | `Customize Keyboard...` |
+| Protection | Encrypt with Password | yes | `Encrypt with Password...` |
+| Templates | Templates and Add-ins | yes | `Document Template...` |
+| Views | Full Screen View | yes | `Full Screen View (on/off)` |

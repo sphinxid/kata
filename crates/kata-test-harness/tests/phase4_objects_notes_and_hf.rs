@@ -1,11 +1,12 @@
 use kata_io::export_pdf_bytes;
 use kata_layout::{DrawCommand, LayoutEngine};
+use kata_model::shape::{Fill, Shape};
 use kata_model::{
-    AnchorRelH, AnchorRelV, Block, BorderSpec, BorderStyle, ColorValue, DocOp, Document,
-    FloatContent, FloatingObject, HeaderFooterStory, ImageCrop, InlineKind, LineSpacing, NoteStory,
-    ObjectTransform, Paragraph, ParagraphProps, Run, RunProps, SectionProps, Transaction, WrapMode,
+    AnchorRelH, AnchorRelV, Block, DocOp, Document, FloatContent, FloatingObject,
+    HeaderFooterStory, ImageCrop, InlineKind, LineSpacing, NoteStory, ObjectTransform, Paragraph,
+    ParagraphProps, Run, RunProps, SectionProps, Transaction, WrapMode,
 };
-use kata_primitives::{Color, EighthPt, Emu, Twip};
+use kata_primitives::{Color, Emu, Twip};
 use kata_render::CpuPageRenderer;
 use kata_test_harness::DocBuilder;
 
@@ -47,6 +48,7 @@ fn tc_obj_001_inline_image_crop_and_render() {
             },
             alt: "Blue Square".into(),
             transform: ObjectTransform::default(),
+            format: Box::default(),
         },
         revision: None,
         passthrough: None,
@@ -146,13 +148,16 @@ fn tc_obj_002_to_004_floats_wrapping_migration_and_textbox() {
             crop: ImageCrop::default(),
             alt: "Figure 1".into(),
             transform: ObjectTransform::default(),
+            format: Box::default(),
         },
+        ..FloatingObject::default()
     };
     doc.apply(Transaction::new(
         "add square float",
         vec![DocOp::UpsertFloat {
             float: float_sq.clone(),
             owned_paragraphs: Vec::new(),
+            owned_tables: Vec::new(),
         }],
     ))
     .unwrap();
@@ -171,11 +176,15 @@ fn tc_obj_002_to_004_floats_wrapping_migration_and_textbox() {
         vec![DocOp::UpsertFloat {
             float: float_tb,
             owned_paragraphs: Vec::new(),
+            owned_tables: Vec::new(),
         }],
     ))
     .unwrap();
     let snap_tb = engine.layout_full(&doc).unwrap();
-    assert!(snap_tb.pages[0].lines[0].y >= snap_tb.pages[0].body_rect.y + Twip::from_inches(1.5));
+    assert!(
+        snap_tb.pages[0].lines[0].text_span().0
+            >= snap_tb.pages[0].body_rect.y + Twip::from_inches(1.5)
+    );
 
     // BehindText renders DrawImage BEFORE body DrawGlyphRun (`TC-OBJ-002`)
     let mut float_behind = float_sq;
@@ -185,6 +194,7 @@ fn tc_obj_002_to_004_floats_wrapping_migration_and_textbox() {
         vec![DocOp::UpsertFloat {
             float: float_behind,
             owned_paragraphs: Vec::new(),
+            owned_tables: Vec::new(),
         }],
     ))
     .unwrap();
@@ -221,23 +231,18 @@ fn tc_obj_002_to_004_floats_wrapping_migration_and_textbox() {
                 wrap_mode: WrapMode::InFrontOfText,
                 rel_h: AnchorRelH::Margin,
                 rel_v: AnchorRelV::Paragraph,
-                content: FloatContent::TextBox {
-                    blocks: vec![Block::Paragraph(tb_para_id)],
-                    rotation_deg: 0,
-                    fill: Some(ColorValue::Rgb(Color::rgb(0xFF, 0xFB, 0xE6))),
-                    border: Some(BorderSpec {
-                        style: BorderStyle::Single,
-                        width: EighthPt(8),
-                        color: ColorValue::Rgb(Color::BLACK),
-                        space_pt: 0,
-                    }),
-                },
+                content: FloatContent::Shape(Box::new(Shape {
+                    fill: Fill::color(Color::rgb(0xFF, 0xFB, 0xE6)),
+                    ..Shape::text_box(vec![Block::Paragraph(tb_para_id)])
+                })),
+                ..FloatingObject::default()
             },
             owned_paragraphs: vec![Paragraph::with_text(
                 tb_para_id,
                 "Callout TextBox Content",
                 ParagraphProps::default(),
             )],
+            owned_tables: Vec::new(),
         }],
     ))
     .unwrap();
@@ -349,6 +354,7 @@ fn tc_lay_010_dynamic_header_and_footer_expansion() {
                             content: InlineKind::Field {
                                 code: "PAGE".into(),
                                 cached_result: "1".into(),
+                                flags: kata_model::FieldFlags::default(),
                             },
                             revision: None,
                             passthrough: None,
@@ -356,6 +362,7 @@ fn tc_lay_010_dynamic_header_and_footer_expansion() {
                     ],
                     hyperlinks: Vec::new(),
                     passthrough: None,
+                    revision: kata_model::ParagraphRevision::default(),
                 }],
             },
             DocOp::SetSectionProps {
@@ -419,6 +426,7 @@ fn tc_lay_011_and_012_footnotes_oscillation_and_splitting() {
             note: NoteStory {
                 id: 1,
                 blocks: vec![Block::Paragraph(fn1_p)],
+                mark: None,
             },
             owned_paragraphs: vec![Paragraph::with_text(
                 fn1_p,
@@ -448,6 +456,7 @@ fn tc_lay_011_and_012_footnotes_oscillation_and_splitting() {
             ],
             hyperlinks: Vec::new(),
             passthrough: None,
+            revision: kata_model::ParagraphRevision::default(),
         },
     });
 
@@ -497,6 +506,7 @@ fn tc_lay_011_and_012_footnotes_oscillation_and_splitting() {
                     note: NoteStory {
                         id: 1,
                         blocks: fn_blocks,
+                        mark: None,
                     },
                     owned_paragraphs: fn_paras,
                 },

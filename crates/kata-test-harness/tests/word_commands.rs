@@ -4,6 +4,7 @@ use kata_model::{
     Block, DocPos, Document, InlineKind, LineNumberRestart, NumFmt, Selection, StyleRegistry,
 };
 use kata_primitives::{Color, NodeId, Twip};
+use kata_ui::commands::CommandInfo;
 use kata_ui::{
     AppController, COMMANDS, Modifiers, Prompt, RibbonCommand, RibbonTab, UiEvent, UiKey,
     WidgetAction, WordCommand,
@@ -170,7 +171,7 @@ fn rich() -> Document {
     press(&mut c, UiKey::Enter, "");
     let p = find(&c, "field: ");
     caret(&mut c, p, 7);
-    answer(&mut c, Prompt::Field, "NUMPAGES");
+    run(&mut c, WordCommand::PageCount);
     let p = find(&c, "picture: ");
     caret(&mut c, p, 9);
     assert!(c.insert_picture_bytes(tiny_png(), "red"));
@@ -264,7 +265,6 @@ const ANSWERS: &[(Prompt, &str)] = &[
     (Prompt::AltText, "a red box"),
     (Prompt::Crop, "10, 0, 20, 5"),
     (Prompt::CommentReply, "Yes"),
-    (Prompt::Field, "PAGE"),
     (Prompt::FieldCode, "PAGE"),
     (Prompt::Language, "de-DE"),
     (Prompt::CharacterSpacing, "1.5"),
@@ -303,16 +303,31 @@ fn check(name: &str, doc: &Document, sel: Selection, edit: impl FnOnce(&mut AppC
     assert!(content(&c.doc) == after, "{name}: redo");
 }
 
-fn check_all(places: &[(&str, Selection)], doc: &Document) {
+fn check_commands(places: &[(&str, Selection)], doc: &Document, commands: &[CommandInfo]) {
     for (place, sel) in places {
-        for info in COMMANDS {
-            if matches!(info.command, WordCommand::Ask(_)) {
-                continue;
+        for info in commands {
+            // Marking as final starts a new history, and showing a code is only a view.
+            let own_way = matches!(
+                info.command,
+                WordCommand::Ask(_) | WordCommand::MarkFinal | WordCommand::FieldCodesHere
+            );
+            if !own_way {
+                check(&format!("{} at {place}", info.title), doc, *sel, |c| {
+                    run(c, info.command);
+                });
             }
-            check(&format!("{} at {place}", info.title), doc, *sel, |c| {
-                run(c, info.command);
-            });
         }
+    }
+}
+
+fn check_all(places: &[(&str, Selection)], doc: &Document) {
+    // The commands do not depend on each other, so they are checked side by side.
+    std::thread::scope(|scope| {
+        for commands in COMMANDS.chunks(COMMANDS.len().div_ceil(4)) {
+            scope.spawn(|| check_commands(places, doc, commands));
+        }
+    });
+    for (place, sel) in places {
         for (prompt, text) in ANSWERS {
             check(&format!("{prompt:?} at {place}"), doc, *sel, |c| {
                 answer(c, *prompt, text);
@@ -451,18 +466,24 @@ fn notes_can_be_written_right_away() {
     run(&mut c, WordCommand::NextNote { back: true });
     run(&mut c, WordCommand::GoToNote);
     assert_eq!(c.doc.selection.head.paragraph, p);
-    // A note is one paragraph: Enter makes a new line in it.
+    // Enter begins another paragraph of the note.
     press(&mut c, UiKey::End, "");
     press(&mut c, UiKey::Enter, "");
     type_text(&mut c, "more");
-    assert_eq!(c.doc.paragraph(p).unwrap().plain_text(), "My note\nmore");
+    assert_eq!(c.doc.paragraph(p).unwrap().plain_text(), "My note");
+    let blocks = &c.doc.footnotes[&1].blocks;
+    assert_eq!(blocks.len(), 2);
+    let Block::Paragraph(second) = blocks[1] else {
+        panic!("paragraph expected")
+    };
+    assert_eq!(c.doc.paragraph(second).unwrap().plain_text(), "more");
     // Notes and their text survive saving.
     let bytes = kata_ooxml::write_docx_bytes(&c.doc).unwrap();
     let back = kata_ooxml::read_docx_bytes(&bytes).unwrap();
-    let Block::Paragraph(p) = back.footnotes.values().next().unwrap().blocks[0] else {
+    let Block::Paragraph(p) = back.footnotes.values().next().unwrap().blocks[1] else {
         panic!("paragraph expected")
     };
-    assert!(back.paragraph(p).unwrap().plain_text().contains("more"));
+    assert_eq!(back.paragraph(p).unwrap().plain_text(), "more");
 }
 
 /// Double-clicks a point of the first page, given in inches from its corner.
@@ -626,7 +647,13 @@ fn single_changes_and_comments() {
     run(&mut c, WordCommand::NextChange { back: false });
     let sel = c.doc.selection;
     assert_eq!((sel.anchor.byte_offset, sel.head.byte_offset), (5, 8));
-    run(&mut c, WordCommand::ResolveChange { accept: false });
+    run(
+        &mut c,
+        WordCommand::ResolveChange {
+            accept: false,
+            go_on: true,
+        },
+    );
     let text = c.doc.paragraph(p).unwrap().plain_text();
     assert!(text.starts_with("Alpha beta"), "{text}");
     run(&mut c, WordCommand::NextComment { back: false });
@@ -788,8 +815,13 @@ fn comparing_shows_the_changes_and_keeps_the_file() {
     let mut c = blank();
     type_text(&mut c, "The slow fox");
     c.dirty_since_save = false;
-    run(&mut c, WordCommand::Compare);
+    run(&mut c, named("Compare Documents..."));
+    let press_in_form = |c: &mut AppController, action| {
+        act(c, WidgetAction::Form(Box::new(action)));
+    };
+    press_in_form(&mut c, kata_ui::FormAction::Press("browse1"));
     choose_file(&mut c, &path);
+    press_in_form(&mut c, kata_ui::FormAction::Ok);
     let p = c.doc.first_paragraph_id();
     let runs = &c.doc.paragraph(p).unwrap().runs;
     assert!(runs.iter().any(|r| r.revision.is_some()), "{runs:?}");
@@ -1111,6 +1143,8 @@ fn figures_and_index() {
     let first = c.doc.first_paragraph_id();
     caret(&mut c, first, 0);
     c.dispatch_widget_action(WidgetAction::InsertCaption, 0.0, 0.0);
+    type_text(&mut c, ": Caption description");
+    press(&mut c, UiKey::Enter, "");
     for (text, at) in [("apple and pear", 11), ("pear again", 1)] {
         let p = find(&c, text);
         caret(&mut c, p, at);
@@ -1239,4 +1273,16 @@ fn text_after_a_page_break_is_a_paragraph_of_its_own() {
     press(&mut c, UiKey::Char('z'), "c");
     press(&mut c, UiKey::Char('z'), "c");
     assert_eq!(shown(&c), ["beforeafter"]);
+}
+
+/// Typing the name of a command and Enter runs that one and not one with a longer name.
+#[test]
+fn the_search_puts_the_best_command_first() {
+    for command in COMMANDS {
+        let found = kata_ui::overlays::filtered_palette_commands(command.title);
+        assert_eq!(found[0].title, command.title);
+    }
+    let first = |query: &str| kata_ui::overlays::filtered_palette_commands(query)[0].title;
+    assert_eq!(first("next record"), "Next Record");
+    assert_eq!(first("line greeting"), "Greeting Line...");
 }

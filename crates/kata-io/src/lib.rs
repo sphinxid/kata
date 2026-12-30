@@ -3,30 +3,37 @@
 pub mod clipboard;
 pub mod doc_legacy;
 pub mod html;
-pub mod mail_merge;
 pub mod markdown;
 pub mod odt;
 pub mod pdf;
 pub mod pdf_import;
 pub mod print;
+mod recipients;
 pub mod rtf;
+pub mod svg;
 pub mod txt_tex;
 
 use thiserror::Error;
 
 use kata_ooxml::atomic_write_file;
 
-pub use clipboard::{ClipboardBundle, PasteMode, read_system_clipboard, write_system_clipboard};
-pub use doc_legacy::{build_minimal_legacy_doc_bytes, import_legacy_doc_bytes};
-pub use html::{export_html, import_html};
-pub use mail_merge::{
-    MergeRecord, mail_merge_combined, mail_merge_records, parse_csv_records, parse_json_records,
+pub use clipboard::{
+    ClipboardBundle, PasteMode, close_system_clipboard, read_system_clipboard, selected_text,
+    write_system_clipboard,
 };
-pub use markdown::{export_markdown, import_markdown};
+pub use doc_legacy::{build_minimal_legacy_doc_bytes, import_legacy_doc_bytes};
+pub use html::{export_html, import_html, import_html_near};
+pub use kata_ooxml::atomic_write_file as write_whole_file;
+pub use kata_ooxml::ole::{embed_file, embed_sheet};
+pub use kata_ooxml::{hash_editing_password, is_editing_password};
+pub use markdown::{export_markdown, import_markdown, import_markdown_near};
 pub use odt::{export_odt_bytes, import_odt_bytes};
 pub use pdf::{export_pdf_bytes, export_pdf_file};
 pub use pdf_import::{PdfImport, import_pdf_bytes, is_pdf};
 pub use print::{PrintJobOptions, PrintPaper, Printer, Sides, list_printers, print_pdf};
+pub use recipients::{
+    NamedList, parse_csv_list, parse_json_list, read_recipient_lists, write_csv_list,
+};
 pub use rtf::{export_rtf, import_rtf};
 pub use txt_tex::{export_latex, export_plain_text, import_plain_text};
 
@@ -99,14 +106,23 @@ pub fn open_with_notices(
         return import_pdf_bytes(&bytes, password);
     }
     let extension = extension(path);
+    let bytes = if kata_ooxml::is_encrypted_package(&bytes) {
+        let password = password.ok_or(IoError::PasswordNeeded)?;
+        match kata_ooxml::decrypt_ooxml_package(&bytes, password) {
+            Err(kata_ooxml::OoxmlError::InvalidPassword) => return Err(IoError::PasswordNeeded),
+            other => other?,
+        }
+    } else {
+        bytes
+    };
     let doc = match extension.as_str() {
         "pdf" => return Err(IoError::Format("this is not a PDF file".into())),
         "doc" => import_legacy_doc_bytes(&bytes)?,
         "dotx" => kata_ooxml::open_dotx_as_new_document(&bytes)?,
         "odt" => import_odt_bytes(&bytes)?,
         "rtf" => import_rtf(&decode_text(&bytes)),
-        "md" | "markdown" => import_markdown(&decode_text(&bytes)),
-        "html" | "htm" => import_html(&decode_text(&bytes)),
+        "md" | "markdown" => import_markdown_near(&decode_text(&bytes), path),
+        "html" | "htm" => import_html_near(&decode_text(&bytes), path),
         "txt" | "text" => import_plain_text(&decode_text(&bytes)),
         _ => kata_ooxml::read_docx_bytes(&bytes)?,
     };
@@ -115,6 +131,46 @@ pub fn open_with_notices(
         notices: Vec::new(),
         converted: extension == "doc",
     })
+}
+
+/// Whether a file of this kind can be protected with a password.
+pub fn can_encrypt(path: &std::path::Path) -> bool {
+    !matches!(
+        extension(path).as_str(),
+        "doc"
+            | "pdf"
+            | "odt"
+            | "rtf"
+            | "md"
+            | "markdown"
+            | "html"
+            | "htm"
+            | "txt"
+            | "text"
+            | "tex"
+            | "latex"
+    )
+}
+
+/// Saves a document so that it only opens with a password.
+pub fn save_with_password(
+    doc: &kata_model::Document,
+    path: &std::path::Path,
+    password: &str,
+) -> Result<(), IoError> {
+    if !can_encrypt(path) {
+        return Err(IoError::Format(
+            "only .docx and .dotx files can be protected with a password".into(),
+        ));
+    }
+    let bytes = if extension(path) == "dotx" {
+        kata_ooxml::write_dotx_bytes(doc)?
+    } else {
+        kata_ooxml::write_docx_bytes(doc)?
+    };
+    let bytes = kata_ooxml::encrypt_ooxml_package(&bytes, password)?;
+    atomic_write_file(path, &bytes)?;
+    Ok(())
 }
 
 /// Saves a `Document` to disk in the format implied by `path`'s extension

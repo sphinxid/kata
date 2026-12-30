@@ -3,6 +3,7 @@ use kata_primitives::{Color, HalfPt, RectTwip, Twip};
 use serde::{Deserialize, Serialize};
 
 use crate::fonts::FontId;
+use crate::tint::PictureTint;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PositionedGlyph {
@@ -14,8 +15,82 @@ pub struct PositionedGlyph {
     pub byte_end: usize,
 }
 
+/// A step of an outline on the page, in EMU.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PathOp {
+    Move([i32; 2]),
+    Line([i32; 2]),
+    Cubic([i32; 6]),
+    Close,
+}
+
+/// Stops are at thousandths of the way.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Paint {
+    Solid(Color),
+    Linear {
+        from: [i32; 2],
+        to: [i32; 2],
+        stops: Vec<(u16, Color)>,
+    },
+    Radial {
+        center: [i32; 2],
+        radius: i32,
+        stops: Vec<(u16, Color)>,
+    },
+    /// A picture stretched over a frame.
+    Picture {
+        media_id: String,
+        frame: RectTwip,
+        tint: PictureTint,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PathStroke {
+    /// In EMU.
+    pub width: i32,
+    /// Lengths of dashes and gaps in EMU.
+    pub dash: Vec<i32>,
+    /// Round dashes.
+    pub round: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SoftKind {
+    /// Half faded at the outline.
+    Shadow,
+    /// Fades away outside.
+    Glow,
+    /// What is outside throws its shadow in here.
+    Inner,
+    /// Fades away towards the outline.
+    Edge,
+}
+
+/// A shape without sharp edges.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SoftShape {
+    pub path: Vec<PathOp>,
+    /// Width of the line if only that is there; `0` for a filled shape.
+    pub line: i32,
+    pub kind: SoftKind,
+    /// How far it fades, in EMU.
+    pub blur: i32,
+    pub color: Color,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DrawCommand {
+    DrawPath {
+        path: Vec<PathOp>,
+        paint: Paint,
+        /// Draws the outline instead of filling it.
+        stroke: Option<PathStroke>,
+    },
+    DrawSoft(SoftShape),
+    /// Ended by `PopClip`.
+    PushClipPath(Vec<PathOp>),
     FillRect {
         rect: RectTwip,
         color: Color,
@@ -46,6 +121,8 @@ pub enum DrawCommand {
         crop: ImageCrop,
         #[serde(default)]
         transform: ObjectTransform,
+        #[serde(default)]
+        tint: PictureTint,
     },
     /// Turns everything up to the matching `PopTransform` about the centre of `frame`.
     PushTransform {

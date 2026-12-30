@@ -8,10 +8,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aes.workspace = true
+base64.workspace = true
+cbc.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
 indexmap.workspace = true
 kata-model.workspace = true
 kata-primitives.workspace = true
 quick-xml.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 zip.workspace = true

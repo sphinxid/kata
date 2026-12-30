@@ -4,16 +4,21 @@ use kata_primitives::{NodeId, RevisionId, StoryId, Twip};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::control::{Cleared, Side};
 use crate::node::{
-    Block, BookmarkSpan, CellMargins, DocPos, DocumentSettings, FloatContent, FloatingObject,
-    HeaderFooterStory, HyperlinkSpan, InlineKind, NoteStory, OoxmlPassthroughStore, Paragraph, Run,
-    Section, SectionProps, Selection, Table, TableCell, TableRow, VMerge,
+    Block, BookmarkSpan, CellMargins, DocPos, DocumentSettings, FloatingObject, HeaderFooterStory,
+    HyperlinkSpan, InlineKind, NoteStory, OoxmlPassthroughStore, Paragraph, Run, Section,
+    SectionProps, Selection, Table, TableCell, TableRow, VMerge,
 };
-use crate::numbering::{NumFmt, NumberingRegistry};
+use crate::numbering::NumberingRegistry;
 use crate::ops::{AppliedTransaction, DocOp, EditJournal, Transaction, UndoStack};
-use crate::review::{Comment, MarkupDisplayMode, RevisionKind, RevisionMeta, RunRevision};
+use crate::references::{NoteNumbering, NoteRestart};
+use crate::review::{
+    ChangeView, Comment, MarkupDisplayMode, RevisionKind, RevisionMeta, RunRevision,
+};
 use crate::style::{
-    ParagraphProps, ResolvedParagraphProps, ResolvedRunProps, RunProps, StyleRegistry, Theme,
+    CellText, ParagraphProps, ResolvedParagraphProps, ResolvedRunProps, RunProps, StyleRegistry,
+    Theme,
 };
 use crate::table_style::{CellBorders, TableAutoFit, TableStyleDef};
 
@@ -43,6 +48,8 @@ pub enum ModelError {
     InvalidTableOp(String),
     #[error("invariant violation: {0}")]
     InvariantViolation(String),
+    #[error("{0}")]
+    Protected(String),
 }
 
 /// Canonical Kata Document Object Model.
@@ -74,9 +81,49 @@ pub struct Document {
     pub undo_stack: UndoStack,
     #[serde(skip)]
     pub journal: EditJournal,
-    next_node_id: u64,
+    pub(crate) next_node_id: u64,
     #[serde(skip)]
     dirty_paragraphs: BTreeSet<NodeId>,
+    /// Formatting that paragraphs get from the style of the table they are in.
+    /// Fields show what they are made of instead of their result.
+    #[serde(skip)]
+    pub show_field_codes: bool,
+    /// What fields show for one person on a list, by paragraph and place in it.
+    #[serde(skip)]
+    pub merge_preview: BTreeMap<(NodeId, usize), String>,
+    /// Fields of mail merge have a grey background.
+    #[serde(skip)]
+    pub highlight_merge: bool,
+    /// The digits that numbers are shown with.
+    #[serde(skip)]
+    pub numerals: crate::Numerals,
+    /// Leaves out what was drawn with a pen.
+    #[serde(skip)]
+    pub hide_ink: bool,
+    /// How changes are shown.
+    #[serde(skip)]
+    pub change_view: ChangeView,
+    /// Labels of footnotes that count anew on each page, which only the layout knows.
+    #[serde(skip)]
+    pub page_notes: BTreeMap<u32, String>,
+    #[serde(skip)]
+    cell_text: BTreeMap<NodeId, std::sync::Arc<CellText>>,
+}
+
+/// Everything that holds blocks of text.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Holder {
+    Section(usize),
+    Cell {
+        table: NodeId,
+        row: usize,
+        cell: usize,
+    },
+    Header(u32),
+    Footer(u32),
+    Footnote(u32),
+    Endnote(u32),
+    Float(u32),
 }
 
 impl Default for Document {
@@ -132,6 +179,14 @@ impl Document {
             journal: EditJournal::default(),
             next_node_id: 2,
             dirty_paragraphs,
+            show_field_codes: false,
+            merge_preview: BTreeMap::new(),
+            highlight_merge: false,
+            numerals: crate::Numerals::Arabic,
+            hide_ink: false,
+            change_view: ChangeView::default(),
+            page_notes: BTreeMap::new(),
+            cell_text: BTreeMap::new(),
         }
     }
 
@@ -195,27 +250,161 @@ impl Document {
     /// Returns every editable paragraph ID in exact document order, including paragraphs inside
     /// table cells (row-major, recursively across nested tables).
     pub fn all_editable_paragraph_ids(&self) -> Vec<NodeId> {
-        fn push_blocks(doc: &Document, blocks: &[Block], out: &mut Vec<NodeId>) {
-            for blk in blocks {
-                match blk {
-                    Block::Paragraph(id) => out.push(*id),
-                    Block::Table(tid) => {
-                        if let Some(tbl) = doc.tables.get(tid) {
-                            for row in &tbl.rows {
-                                for cell in &row.cells {
-                                    push_blocks(doc, &cell.blocks, out);
-                                }
-                            }
-                        }
+        let mut ids = Vec::new();
+        for sec in &self.sections {
+            self.collect_paragraphs(&sec.blocks, &mut ids);
+        }
+        ids
+    }
+
+    /// Table, row and cell of a paragraph.
+    pub fn cell_place(&self, para: NodeId) -> Option<(NodeId, usize, usize)> {
+        match self.holder_of(Block::Paragraph(para)) {
+            Some((Holder::Cell { table, row, cell }, _)) => Some((table, row, cell)),
+            _ => None,
+        }
+    }
+
+    /// Whether a paragraph has the style with this id, name, or number of a heading.
+    pub fn has_style(&self, p: &Paragraph, wanted: &str) -> bool {
+        let id = p.props.style_id.as_deref().unwrap_or("Normal");
+        let name = self.styles.styles.get(id).map_or(id, |s| s.name.as_str());
+        let level = wanted.parse::<u8>().ok().filter(|l| (1..=9).contains(l));
+        match level {
+            Some(level) => name.eq_ignore_ascii_case(&format!("heading {level}")),
+            None => id.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(wanted),
+        }
+    }
+
+    /// All paragraphs in the order in which they are read, with those of notes and text boxes
+    /// behind the text and those of headers and footers at the end.
+    pub fn reading_order(&self) -> Vec<NodeId> {
+        let mut ids = self.all_editable_paragraph_ids();
+        for endnotes in [false, true] {
+            let notes = if endnotes {
+                &self.endnotes
+            } else {
+                &self.footnotes
+            };
+            for (_, _, id) in self.note_refs(endnotes) {
+                let blocks = notes.get(&id).map_or(&[][..], |n| &n.blocks);
+                self.collect_paragraphs(blocks, &mut ids);
+            }
+        }
+        for id in self.floats.keys() {
+            self.collect_paragraphs(self.blocks_of(Holder::Float(*id)), &mut ids);
+        }
+        for story in self.headers.values().chain(self.footers.values()) {
+            self.collect_paragraphs(&story.blocks, &mut ids);
+        }
+        ids
+    }
+
+    pub fn collect_paragraphs(&self, blocks: &[Block], out: &mut Vec<NodeId>) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(id) => out.push(*id),
+                Block::Table(id) => {
+                    let rows = self.tables.get(id).into_iter().flat_map(|t| &t.rows);
+                    for cell in rows.flat_map(|r| &r.cells) {
+                        self.collect_paragraphs(&cell.blocks, out);
                     }
                 }
             }
         }
+    }
+
+    /// Paragraphs of the text this one is in: the document itself, a header, a note or a text box.
+    pub fn story_paragraph_ids(&self, para: NodeId) -> Vec<NodeId> {
+        let holder = self.text_holder(para);
         let mut ids = Vec::new();
-        for sec in &self.sections {
-            push_blocks(self, &sec.blocks, &mut ids);
+        match holder {
+            Some((Holder::Section(_), _)) | None => return self.all_editable_paragraph_ids(),
+            Some((holder, _)) => self.collect_paragraphs(self.blocks_of(holder), &mut ids),
         }
         ids
+    }
+
+    /// What the text of a paragraph belongs to; tables belong to what they are in.
+    pub fn text_holder(&self, para: NodeId) -> Option<(Holder, usize)> {
+        let mut holder = self.holder_of(Block::Paragraph(para));
+        while let Some((Holder::Cell { table, .. }, _)) = holder {
+            holder = self.holder_of(Block::Table(table));
+        }
+        holder
+    }
+
+    /// What a block is in, and its place there.
+    pub fn holder_of(&self, block: Block) -> Option<(Holder, usize)> {
+        let at = |blocks: &[Block]| blocks.iter().position(|b| *b == block);
+        for (n, section) in self.sections.iter().enumerate() {
+            if let Some(i) = at(&section.blocks) {
+                return Some((Holder::Section(n), i));
+            }
+        }
+        for table in self.tables.values() {
+            for (row, r) in table.rows.iter().enumerate() {
+                for (cell, c) in r.cells.iter().enumerate() {
+                    if let Some(i) = at(&c.blocks) {
+                        let table = table.id;
+                        return Some((Holder::Cell { table, row, cell }, i));
+                    }
+                }
+            }
+        }
+        for (holder, stories) in [
+            (Holder::Header as fn(u32) -> Holder, &self.headers),
+            (Holder::Footer, &self.footers),
+        ] {
+            for story in stories.values() {
+                if let Some(i) = at(&story.blocks) {
+                    return Some((holder(story.id), i));
+                }
+            }
+        }
+        for (holder, notes) in [
+            (Holder::Footnote as fn(u32) -> Holder, &self.footnotes),
+            (Holder::Endnote, &self.endnotes),
+        ] {
+            for note in notes.values() {
+                if let Some(i) = at(&note.blocks) {
+                    return Some((holder(note.id), i));
+                }
+            }
+        }
+        let mut floats = self.floats.values();
+        floats.find_map(|fl| Some((Holder::Float(fl.id), at(fl.blocks())?)))
+    }
+
+    pub fn blocks_of(&self, holder: Holder) -> &[Block] {
+        let blocks = match holder {
+            Holder::Section(n) => self.sections.get(n).map(|s| &s.blocks),
+            Holder::Cell { table, row, cell } => self
+                .tables
+                .get(&table)
+                .and_then(|t| Some(&t.rows.get(row)?.cells.get(cell)?.blocks)),
+            Holder::Header(id) => self.headers.get(&id).map(|h| &h.blocks),
+            Holder::Footer(id) => self.footers.get(&id).map(|h| &h.blocks),
+            Holder::Footnote(id) => self.footnotes.get(&id).map(|n| &n.blocks),
+            Holder::Endnote(id) => self.endnotes.get(&id).map(|n| &n.blocks),
+            Holder::Float(id) => return self.floats.get(&id).map_or(&[], |f| f.blocks()),
+        };
+        blocks.map_or(&[], Vec::as_slice)
+    }
+
+    fn blocks_of_mut(&mut self, holder: Holder) -> Option<&mut Vec<Block>> {
+        match holder {
+            Holder::Section(n) => self.sections.get_mut(n).map(|s| &mut s.blocks),
+            Holder::Cell { table, row, cell } => {
+                let table = self.tables.get_mut(&table)?;
+                Some(&mut table.rows.get_mut(row)?.cells.get_mut(cell)?.blocks)
+            }
+            Holder::Header(id) => self.headers.get_mut(&id).map(|h| &mut h.blocks),
+            Holder::Footer(id) => self.footers.get_mut(&id).map(|h| &mut h.blocks),
+            Holder::Footnote(id) => self.footnotes.get_mut(&id).map(|n| &mut n.blocks),
+            Holder::Endnote(id) => self.endnotes.get_mut(&id).map(|n| &mut n.blocks),
+            Holder::Float(id) => Some(&mut self.floats.get_mut(&id)?.shape_mut()?.blocks),
+        }
     }
 
     /// References to footnotes, or to endnotes, in reading order.
@@ -237,18 +426,65 @@ impl Document {
             })
     }
 
+    /// How notes of a section are numbered.
+    pub fn note_numbering(&self, section: usize, endnote: bool) -> NoteNumbering {
+        let props = self.sections.get(section).map(|s| &s.props);
+        let (own, all) = if endnote {
+            (props.and_then(|p| p.endnotes), self.settings.endnotes)
+        } else {
+            (props.and_then(|p| p.footnotes), self.settings.footnotes)
+        };
+        own.unwrap_or(all)
+    }
+
+    /// All notes in reading order: id, what they show, and the section they are in.
+    pub fn note_labels(&self, endnotes: bool) -> Vec<(u32, String, usize)> {
+        let notes = if endnotes {
+            &self.endnotes
+        } else {
+            &self.footnotes
+        };
+        let mut out: Vec<(u32, String, usize)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut number = 0;
+        for section in 0..self.sections.len() {
+            let numbering = self.note_numbering(section, endnotes);
+            let before = section.checked_sub(1);
+            let before = before.map(|s| self.note_numbering(s, endnotes));
+            let anew = numbering.restart == NoteRestart::Section
+                || before.is_none_or(|b| b.start != numbering.start);
+            if anew {
+                number = numbering.start;
+            }
+            let mut ids = Vec::new();
+            self.collect_paragraphs(&self.sections[section].blocks, &mut ids);
+            let runs = ids.iter().filter_map(|id| self.paragraph(*id));
+            for run in runs.flat_map(|p| &p.runs) {
+                let id = match run.content {
+                    InlineKind::FootnoteRef(id) if !endnotes => id,
+                    InlineKind::EndnoteRef(id) if endnotes => id,
+                    _ => continue,
+                };
+                if !seen.insert(id) {
+                    continue;
+                }
+                let mark = notes.get(&id).and_then(|n| n.mark.clone());
+                let on_page = self.page_notes.get(&id).filter(|_| !endnotes);
+                let label = mark.or_else(|| {
+                    let label = crate::numbering::format_number(number, numbering.format);
+                    number += 1;
+                    on_page.cloned().or(Some(label))
+                });
+                out.push((id, label.unwrap_or_default(), section));
+            }
+        }
+        out
+    }
+
     /// The number a note shows: notes count in reading order, whatever their ids are.
     pub fn note_label(&self, id: u32, endnote: bool) -> String {
-        let place = self
-            .note_refs(endnote)
-            .position(|(_, _, other)| other == id);
-        let number = place.map_or(id, |i| i as u32 + 1);
-        let format = if endnote {
-            NumFmt::LowerRoman
-        } else {
-            NumFmt::Decimal
-        };
-        crate::numbering::format_number(number, format)
+        let known = self.note_labels(endnote).into_iter().find(|n| n.0 == id);
+        known.map_or_else(|| id.to_string(), |n| n.1)
     }
 
     /// Locates `(section_idx, block_idx)` of top-level `Block::Table(table_id)`.
@@ -271,7 +507,7 @@ impl Document {
         let p = self.paragraphs.get(&id)?;
         Some(
             self.styles
-                .resolve_paragraph_props(&p.props, None, &self.theme),
+                .resolve_paragraph_props(&p.props, self.cell_text(id), &self.theme),
         )
     }
 
@@ -281,10 +517,55 @@ impl Document {
         run_props: &RunProps,
     ) -> Option<ResolvedRunProps> {
         let p = self.paragraphs.get(&para_id)?;
-        Some(
-            self.styles
-                .resolve_run_props(&p.props, run_props, None, &self.theme),
-        )
+        Some(self.styles.resolve_run_props(
+            &p.props,
+            run_props,
+            self.cell_text(para_id),
+            &self.theme,
+        ))
+    }
+
+    /// What the style of the table around a paragraph says about it.
+    pub fn cell_text(&self, para: NodeId) -> Option<&CellText> {
+        self.cell_text.get(&para).map(AsRef::as_ref)
+    }
+
+    /// Works out again what table styles say about the text in the cells. Needed after tables or
+    /// their styles were changed other than by [`Self::apply`].
+    pub fn refresh_cell_text(&mut self) {
+        self.cell_text.clear();
+        for table in self.tables.values() {
+            let id = table.style_id.as_deref();
+            let Some(style) = id.and_then(|id| self.table_styles.get(id)) else {
+                continue;
+            };
+            let plain = |l: &crate::TableCondStyle| {
+                l.rpr == RunProps::default() && l.ppr == ParagraphProps::default()
+            };
+            if style.conditionals.values().all(plain) {
+                continue;
+            }
+            let size = (table.rows.len(), table.column_count());
+            for (r, row) in table.rows.iter().enumerate() {
+                let mut col = 0;
+                for cell in &row.cells {
+                    let flags = table.style_flags();
+                    let next = col + usize::from(cell.grid_span.max(1));
+                    let at = crate::table_style::style_column(col..next, size.1);
+                    let look = style.resolve_cell(r, size.0, at, size.1, flags, &self.theme);
+                    let text = std::sync::Arc::new(CellText {
+                        ppr: look.ppr_override,
+                        rpr: look.rpr_override,
+                    });
+                    for block in &cell.blocks {
+                        if let Block::Paragraph(id) = block {
+                            self.cell_text.insert(*id, text.clone());
+                        }
+                    }
+                    col = next;
+                }
+            }
+        }
     }
 
     pub fn dirty_paragraphs(&self) -> &BTreeSet<NodeId> {
@@ -298,6 +579,16 @@ impl Document {
     /// Forces relayout of one paragraph after its runs were previewed outside a transaction.
     pub fn mark_paragraph_dirty(&mut self, id: NodeId) {
         self.dirty_paragraphs.insert(id);
+    }
+
+    /// A copy to be laid out in another way, without what takes much room and does not show.
+    pub fn copy_for_view(&mut self) -> Self {
+        let undo = std::mem::take(&mut self.undo_stack);
+        let media = std::mem::take(&mut self.media);
+        let copy = self.clone();
+        self.undo_stack = undo;
+        self.media = media;
+        copy
     }
 
     pub fn mark_all_dirty(&mut self) {
@@ -342,25 +633,87 @@ impl Document {
         let mut inverse_ops = Vec::with_capacity(tx.ops.len());
 
         let mut forward = Vec::with_capacity(tx.ops.len());
+        let always_tracked = self.editing() == crate::Editing::TrackedChanges;
+        let mut cleared = Cleared::default();
+        let side = Side {
+            beside: tx.beside,
+            within: tx.within,
+            filling: tx.filling,
+        };
+        // Decided before anything moves: an emptied control touches its neighbours.
+        let apart = self.apart(side);
         for op in tx.ops {
-            let record = tx.tracked && self.track_changes;
-            let steps = record.then(|| self.tracked_ops(&op, &tx.date)).flatten();
-            for op in steps.unwrap_or_else(|| vec![op]) {
-                match self.apply_single_op(&op) {
-                    Ok(inv) => inverse_ops.push(inv),
-                    Err(err) => {
-                        self.roll_back(backup, &inverse_ops);
-                        return Err(err);
+            let edges = self.controls_beside(&op, side, &apart);
+            let checked = self
+                .check_protection(&op, tx.filling)
+                .and_then(|()| self.check_controls(&op, tx.filling))
+                .and_then(|()| self.check_beside(&op, &edges));
+            if let Err(err) = checked {
+                self.roll_back(backup, &inverse_ops);
+                return Err(err);
+            }
+            let record = (tx.tracked || always_tracked) && self.track_changes;
+            let mut steps = Vec::new();
+            let ops = self.clear_hint(op, &edges, side, &mut cleared);
+            let last = ops.len() - 1;
+            for (n, op) in ops.into_iter().enumerate() {
+                steps.push((op, record && n == last));
+            }
+            for (op, record) in steps {
+                let tracked = record.then(|| self.tracked_ops(&op, &tx.date)).flatten();
+                let mut steps = tracked.unwrap_or_else(|| vec![op]);
+                while !steps.is_empty() {
+                    let op = steps.remove(0);
+                    let edges = self.controls_beside(&op, side, &apart);
+                    match self.apply_single_op(&op) {
+                        Ok(inv) => inverse_ops.push(inv),
+                        Err(err) => {
+                            self.roll_back(backup, &inverse_ops);
+                            return Err(err);
+                        }
                     }
+                    if !edges.is_empty() {
+                        steps.splice(0..0, self.beside(&op, &edges));
+                    }
+                    forward.push(op);
                 }
-                forward.push(op);
+            }
+        }
+        if let Some(name) = self.lost_control(&backup, &forward) {
+            self.roll_back(backup, &inverse_ops);
+            let why = format!("the control \u{201C}{name}\u{201D} cannot be deleted");
+            return Err(ModelError::Protected(why));
+        }
+        let mut finish = self.used_up(&backup);
+        if finish.is_empty() {
+            finish = self.next_hint(&backup, side);
+        }
+        if finish.is_empty() && !tx.filling {
+            finish = self.typed_dates(&backup);
+        }
+        while !finish.is_empty() {
+            let op = finish.remove(0);
+            match self.apply_single_op(&op) {
+                Ok(inv) => inverse_ops.push(inv),
+                Err(err) => {
+                    self.roll_back(backup, &inverse_ops);
+                    return Err(err);
+                }
+            }
+            forward.push(op);
+            if finish.is_empty() {
+                finish = self.next_hint(&backup, side);
             }
         }
 
         if let Some(sel_after) = tx.selection_after {
-            self.selection = sel_after;
+            self.selection = Selection {
+                anchor: cleared.moved(sel_after.anchor),
+                head: cleared.moved(sel_after.head),
+            };
         }
         self.clamp_selection();
+        self.refresh_cell_text();
 
         // Check invariants before committing; roll back if violated.
         if let Err(inv_err) = self.check_invariants() {
@@ -369,7 +722,8 @@ impl Document {
         }
 
         inverse_ops.reverse();
-        inverse_ops.extend(self.anchor_restoration(&backup));
+        let anchors = self.anchor_restoration(&backup, &inverse_ops);
+        inverse_ops.extend(anchors);
         let applied = AppliedTransaction {
             label: tx.label,
             forward,
@@ -396,6 +750,7 @@ impl Document {
             self.apply_single_op(op)?;
         }
         self.selection = tx.selection_before;
+        self.refresh_cell_text();
         self.clamp_selection();
         self.revision = self.revision.next();
         self.journal.record(&tx.inverse, self.selection);
@@ -414,6 +769,7 @@ impl Document {
             self.apply_single_op(op)?;
         }
         self.selection = tx.selection_after;
+        self.refresh_cell_text();
         self.clamp_selection();
         self.revision = self.revision.next();
         self.journal.record(&tx.forward, self.selection);
@@ -433,6 +789,7 @@ impl Document {
             self.apply_single_op(op)?;
         }
         self.selection = selection_after;
+        self.refresh_cell_text();
         self.clamp_selection();
         self.revision = self.revision.next();
         self.check_invariants()
@@ -458,7 +815,7 @@ impl Document {
         taken
     }
 
-    fn apply_single_op(&mut self, op: &DocOp) -> Result<DocOp, ModelError> {
+    pub(crate) fn apply_single_op(&mut self, op: &DocOp) -> Result<DocOp, ModelError> {
         match op {
             DocOp::InsertText {
                 para,
@@ -566,6 +923,7 @@ impl Document {
                 comments,
                 drop_comments,
                 hyperlinks,
+                revisions,
                 merged,
             } => {
                 for id in drop_bookmarks {
@@ -586,6 +944,12 @@ impl Document {
                         self.dirty_paragraphs.insert(*para);
                     }
                 }
+                for (para, revision) in revisions {
+                    if let Some(p) = self.paragraphs.get_mut(para) {
+                        p.revision.clone_from(revision);
+                        self.dirty_paragraphs.insert(*para);
+                    }
+                }
                 for paragraph in merged {
                     if let Some(p) = self.paragraphs.get_mut(&paragraph.id) {
                         p.clone_from(paragraph);
@@ -594,6 +958,35 @@ impl Document {
                 }
                 // Only ever part of an undo, which is not undone by its inverse.
                 Ok(op.clone())
+            }
+            DocOp::MarkParagraph { para, revision } => {
+                let p = self
+                    .paragraphs
+                    .get_mut(para)
+                    .ok_or(ModelError::ParagraphNotFound(*para))?;
+                let old = std::mem::replace(&mut p.revision, revision.clone());
+                self.dirty_paragraphs.insert(*para);
+                Ok(DocOp::MarkParagraph {
+                    para: *para,
+                    revision: old,
+                })
+            }
+            DocOp::MarkRow {
+                table_id,
+                row,
+                revision,
+            } => {
+                let table = self.tables.get_mut(table_id);
+                let marked = table
+                    .and_then(|t| t.rows.get_mut(*row))
+                    .ok_or(ModelError::TableNotFound(*table_id))?;
+                let old = std::mem::replace(&mut marked.revision, revision.clone());
+                self.mark_all_dirty();
+                Ok(DocOp::MarkRow {
+                    table_id: *table_id,
+                    row: *row,
+                    revision: old,
+                })
             }
             DocOp::InsertInline {
                 para,
@@ -694,10 +1087,10 @@ impl Document {
                 if self.paragraphs.contains_key(new_id) {
                     return Err(ModelError::DuplicateNodeId(*new_id));
                 }
-                let (sec_idx, blk_idx) = self
-                    .find_paragraph_location(*para)
+                let (holder, blk_idx) = self
+                    .holder_of(Block::Paragraph(*para))
                     .ok_or(ModelError::ParagraphNotFound(*para))?;
-                let (right_runs, right_props, right_links) = {
+                let (right_runs, right_props, right_links, right_revision) = {
                     let p = self
                         .paragraphs
                         .get_mut(para)
@@ -745,31 +1138,44 @@ impl Document {
                             true
                         }
                     });
-                    (right_runs, right_props, right_links)
+                    // The old end of the paragraph is now that of the second part.
+                    let right_revision = p.revision.clone();
+                    p.revision.mark = None;
+                    (right_runs, right_props, right_links, right_revision)
                 };
 
+                let mut right_props = right_props;
+                // A list starts once.
+                right_props.list_code = None;
                 let mut new_para = Paragraph {
                     id: *new_id,
                     props: right_props,
                     runs: right_runs,
                     hyperlinks: right_links,
                     passthrough: None,
+                    revision: right_revision,
                 };
                 new_para.normalize_runs();
 
                 self.next_node_id = self.next_node_id.max(new_id.0.saturating_add(1));
                 self.paragraphs.insert(*new_id, new_para);
-                self.sections[sec_idx]
-                    .blocks
-                    .insert(blk_idx + 1, Block::Paragraph(*new_id));
+                if let Some(blocks) = self.blocks_of_mut(holder) {
+                    blocks.insert(blk_idx + 1, Block::Paragraph(*new_id));
+                }
 
                 // Shift bookmarks past split offset into `new_id`
                 for bm in self.bookmarks.values_mut() {
-                    if bm.start_para == *para && bm.start_offset >= *offset {
+                    // What may be changed grows with the paragraph.
+                    let open = bm.editors.is_some();
+                    if bm.start_para == *para
+                        && (bm.start_offset > *offset || (bm.start_offset == *offset && !open))
+                    {
                         bm.start_para = *new_id;
                         bm.start_offset -= *offset;
                     }
-                    if bm.end_para == *para && bm.end_offset > *offset {
+                    if bm.end_para == *para
+                        && (bm.end_offset > *offset || (bm.end_offset == *offset && open))
+                    {
                         bm.end_para = *new_id;
                         bm.end_offset -= *offset;
                     }
@@ -780,11 +1186,11 @@ impl Document {
                 Ok(DocOp::MergeParagraphWithNext { para: *para })
             }
             DocOp::MergeParagraphWithNext { para } => {
-                let (sec_idx, blk_idx) = self
-                    .find_paragraph_location(*para)
+                let (holder, blk_idx) = self
+                    .holder_of(Block::Paragraph(*para))
                     .ok_or(ModelError::ParagraphNotFound(*para))?;
-                let next_block = self.sections[sec_idx]
-                    .blocks
+                let next_block = self
+                    .blocks_of(holder)
                     .get(blk_idx + 1)
                     .copied()
                     .ok_or(ModelError::NoNextParagraph(*para))?;
@@ -796,7 +1202,9 @@ impl Document {
                     .paragraphs
                     .remove(&next_id)
                     .ok_or(ModelError::ParagraphNotFound(next_id))?;
-                self.sections[sec_idx].blocks.remove(blk_idx + 1);
+                if let Some(blocks) = self.blocks_of_mut(holder) {
+                    blocks.remove(blk_idx + 1);
+                }
 
                 let left_len = {
                     let left = self
@@ -804,6 +1212,7 @@ impl Document {
                         .get_mut(para)
                         .ok_or(ModelError::ParagraphNotFound(*para))?;
                     let left_len = left.logical_len();
+                    left.revision.mark = next_para.revision.mark;
                     left.runs.extend(next_para.runs);
                     for link in next_para.hyperlinks {
                         left.hyperlinks.push(HyperlinkSpan {
@@ -896,6 +1305,32 @@ impl Document {
                     paragraph: removed,
                 })
             }
+            DocOp::MoveBlocks {
+                section_idx,
+                from,
+                len,
+                to,
+            } => {
+                let section = self
+                    .sections
+                    .get_mut(*section_idx)
+                    .ok_or(ModelError::SectionOutOfBounds(*section_idx))?;
+                let count = section.blocks.len();
+                let fits = |start: usize| start.checked_add(*len).is_some_and(|end| end <= count);
+                if !fits(*from) || !fits(*to) {
+                    return Err(ModelError::BlockOutOfBounds((*from).max(*to)));
+                }
+                let moved: Vec<Block> = section.blocks.drain(*from..*from + *len).collect();
+                section.blocks.splice(*to..*to, moved);
+                // Numbers of lists and notes change along the way.
+                self.mark_all_dirty();
+                Ok(DocOp::MoveBlocks {
+                    section_idx: *section_idx,
+                    from: *to,
+                    len: *len,
+                    to: *from,
+                })
+            }
             DocOp::SetParagraphProps { para, props } => {
                 let p = self
                     .paragraphs
@@ -986,7 +1421,10 @@ impl Document {
                 })
             }
             DocOp::UpsertStyle { style } => {
-                let prev = self.styles.styles.insert(style.id.clone(), style.clone());
+                let prev = self
+                    .styles
+                    .styles
+                    .insert(style.id.clone(), (**style).clone());
                 if self.styles.has_cycle() {
                     match prev {
                         Some(old) => {
@@ -1000,7 +1438,9 @@ impl Document {
                 }
                 self.mark_all_dirty();
                 match prev {
-                    Some(old) => Ok(DocOp::UpsertStyle { style: old }),
+                    Some(old) => Ok(DocOp::UpsertStyle {
+                        style: Box::new(old),
+                    }),
                     None => Ok(DocOp::RemoveStyle {
                         style_id: style.id.clone(),
                     }),
@@ -1010,7 +1450,9 @@ impl Document {
                 let prev = self.styles.styles.remove(style_id);
                 self.mark_all_dirty();
                 match prev {
-                    Some(old) => Ok(DocOp::UpsertStyle { style: old }),
+                    Some(old) => Ok(DocOp::UpsertStyle {
+                        style: Box::new(old),
+                    }),
                     None => Ok(DocOp::RemoveStyle {
                         style_id: style_id.clone(),
                     }),
@@ -1025,6 +1467,13 @@ impl Document {
                 let color = std::mem::replace(&mut self.settings.page_color, *color);
                 self.mark_all_dirty();
                 Ok(DocOp::SetPageColor { color })
+            }
+            DocOp::SetSettings { settings } => {
+                let before = std::mem::replace(&mut self.settings, (**settings).clone());
+                self.mark_all_dirty();
+                Ok(DocOp::SetSettings {
+                    settings: Box::new(before),
+                })
             }
             DocOp::UpsertBookmark { bookmark } => {
                 let prev = self.bookmarks.insert(bookmark.id, bookmark.clone());
@@ -1209,10 +1658,43 @@ impl Document {
                     remove_paragraphs: added_ids,
                 })
             }
+            DocOp::StoreTables {
+                tables,
+                paragraphs,
+                remove_tables,
+                remove_paragraphs,
+            } => {
+                let old_tables = remove_tables.iter().filter_map(|t| self.tables.remove(t));
+                let old_tables = old_tables.collect();
+                let old_text = remove_paragraphs.iter();
+                let old_text = old_text.filter_map(|p| self.paragraphs.remove(p)).collect();
+                for table in tables {
+                    self.next_node_id = self.next_node_id.max(table.id.0.saturating_add(1));
+                    self.tables.insert(table.id, table.clone());
+                }
+                for p in paragraphs {
+                    self.next_node_id = self.next_node_id.max(p.id.0.saturating_add(1));
+                    let mut p = p.clone();
+                    p.normalize_runs();
+                    self.paragraphs.insert(p.id, p);
+                }
+                self.mark_all_dirty();
+                Ok(DocOp::StoreTables {
+                    tables: old_tables,
+                    paragraphs: old_text,
+                    remove_tables: tables.iter().map(|t| t.id).collect(),
+                    remove_paragraphs: paragraphs.iter().map(|p| p.id).collect(),
+                })
+            }
             DocOp::UpsertFloat {
                 float,
                 owned_paragraphs,
+                owned_tables,
             } => {
+                for table in owned_tables {
+                    self.next_node_id = self.next_node_id.max(table.id.0.saturating_add(1));
+                    self.tables.insert(table.id, table.clone());
+                }
                 for p in owned_paragraphs {
                     self.next_node_id = self.next_node_id.max(p.id.0.saturating_add(1));
                     let mut p = p.clone();
@@ -1225,6 +1707,7 @@ impl Document {
                     Some(old) => Ok(DocOp::UpsertFloat {
                         float: old,
                         owned_paragraphs: Vec::new(),
+                        owned_tables: Vec::new(),
                     }),
                     None => Ok(DocOp::RemoveFloat { id: float.id }),
                 }
@@ -1232,14 +1715,17 @@ impl Document {
             DocOp::RemoveFloat { id } => {
                 let prev = self.floats.remove(id);
                 let mut removed_paras = Vec::new();
-                if let Some(FloatContent::TextBox { blocks, .. }) =
-                    prev.as_ref().map(|f| &f.content)
-                {
-                    for blk in blocks {
-                        if let Block::Paragraph(pid) = blk
-                            && let Some(p) = self.paragraphs.remove(pid)
-                        {
-                            removed_paras.push(p);
+                let mut removed_tables = Vec::new();
+                let mut pending = prev.as_ref().map_or(Vec::new(), |f| f.blocks().to_vec());
+                while let Some(block) = pending.pop() {
+                    match block {
+                        Block::Paragraph(id) => removed_paras.extend(self.paragraphs.remove(&id)),
+                        Block::Table(id) => {
+                            if let Some(table) = self.tables.remove(&id) {
+                                let cells = table.rows.iter().flat_map(|r| &r.cells);
+                                pending.extend(cells.flat_map(|c| c.blocks.iter().copied()));
+                                removed_tables.push(table);
+                            }
                         }
                     }
                 }
@@ -1248,6 +1734,7 @@ impl Document {
                     Some(old) => Ok(DocOp::UpsertFloat {
                         float: old,
                         owned_paragraphs: removed_paras,
+                        owned_tables: removed_tables,
                     }),
                     None => Ok(DocOp::RemoveFloat { id: *id }),
                 }
@@ -1438,8 +1925,18 @@ impl Document {
                 self.mark_all_dirty();
                 match prev {
                     Some(old) => Ok(DocOp::UpsertTableStyle { style: old }),
-                    None => Ok(DocOp::UpsertTableStyle {
-                        style: style.clone(),
+                    None => Ok(DocOp::RemoveTableStyle {
+                        style_id: style.id.clone(),
+                    }),
+                }
+            }
+            DocOp::RemoveTableStyle { style_id } => {
+                let prev = self.table_styles.remove(style_id);
+                self.mark_all_dirty();
+                match prev {
+                    Some(old) => Ok(DocOp::UpsertTableStyle { style: old }),
+                    None => Ok(DocOp::RemoveTableStyle {
+                        style_id: style_id.clone(),
                     }),
                 }
             }
@@ -1522,8 +2019,11 @@ impl Document {
             // If deletion spans the entire bookmark within the same paragraph, remove both start & end (TC-DOM-010)
             if bm.start_para == para
                 && bm.end_para == para
+                && bm.editors.is_none()
                 && start <= bm.start_offset
                 && end >= bm.end_offset
+                // An empty control shows its hint again.
+                && (bm.control.is_none() || start < bm.start_offset || end > bm.end_offset)
             {
                 return false;
             }
@@ -1561,7 +2061,8 @@ impl Document {
         }
     }
 
-    fn clamp_selection(&mut self) {
+    /// Puts the cursor in text that is there.
+    pub fn clamp_selection(&mut self) {
         let fallback = self.first_paragraph_id();
         for pos in [&mut self.selection.anchor, &mut self.selection.head] {
             if pos.story != StoryId::Body {
@@ -1644,19 +2145,15 @@ impl Document {
                     fl.id, fl.anchor_para
                 )));
             }
-            match &fl.content {
-                FloatContent::Image { media_id, .. } => {
-                    if !self.media.contains_key(media_id) {
-                        return Err(ModelError::InvariantViolation(format!(
-                            "INV-18: float {} references dangling media `{media_id}`",
-                            fl.id
-                        )));
-                    }
-                }
-                FloatContent::TextBox { blocks, .. } => {
-                    self.collect_story_nodes(blocks, &mut seen_paras, &mut seen_tables)?;
+            for media_id in fl.media_ids() {
+                if !self.media.contains_key(media_id) {
+                    return Err(ModelError::InvariantViolation(format!(
+                        "INV-18: float {} references dangling media `{media_id}`",
+                        fl.id
+                    )));
                 }
             }
+            self.collect_story_nodes(fl.blocks(), &mut seen_paras, &mut seen_tables)?;
         }
 
         if seen_paras.len() != self.paragraphs.len() {
@@ -1692,8 +2189,14 @@ impl Document {
                         )));
                     }
                 }
-                if let InlineKind::InlineImage { media_id, .. } = &run.content
-                    && !self.media.contains_key(media_id)
+                if let InlineKind::InlineImage {
+                    media_id, format, ..
+                } = &run.content
+                    && let source = format.look.source.as_ref().map(|s| &s.media_id)
+                    && let mut shown = std::iter::once(media_id).chain(source)
+                    && let drawn = format.graphic.is_some()
+                    && let Some(media_id) =
+                        shown.find(|id| !(self.media.contains_key(*id) || drawn && id.is_empty()))
                 {
                     return Err(ModelError::InvariantViolation(format!(
                         "INV-18: dangling media_id `{media_id}`"
@@ -1920,6 +2423,7 @@ impl Document {
                 cant_split: false,
                 height: None,
                 cells,
+                ..TableRow::default()
             });
         }
         let table = Table {
@@ -1940,6 +2444,7 @@ impl Document {
             grid_cols,
             rows: tbl_rows,
             passthrough: None,
+            ..Table::default()
         };
         self.apply(Transaction::new(
             "Insert Table",
@@ -1966,27 +2471,13 @@ impl Document {
             .cloned()
             .ok_or(ModelError::TableNotFound(table_id))?;
         let insert_at = row_idx.min(tbl.rows.len());
-        let cols = tbl.grid_cols.len().max(1);
-        let mut new_paras = Vec::with_capacity(cols);
-        let mut new_ids = Vec::with_capacity(cols);
-        let mut cells = Vec::with_capacity(cols);
-        for col in 0..cols {
+        let mut new_paras = Vec::new();
+        tbl.insert_rows(insert_at, 1, insert_at.saturating_sub(1), |_| {
             let pid = self.alloc_node_id();
-            new_ids.push(pid);
             new_paras.push(Paragraph::new(pid, ParagraphProps::default()));
-            let mut c = TableCell::simple(pid);
-            c.width = tbl.grid_cols.get(col).copied();
-            cells.push(c);
-        }
-        tbl.rows.insert(
-            insert_at,
-            TableRow {
-                is_header: false,
-                cant_split: false,
-                height: None,
-                cells,
-            },
-        );
+            pid
+        });
+        let new_ids = new_paras.iter().map(|p| p.id).collect();
         self.apply(Transaction::new(
             "Insert Table Row",
             vec![DocOp::ReplaceTable {
@@ -2068,38 +2559,12 @@ impl Document {
             .cloned()
             .ok_or(ModelError::TableNotFound(table_id))?;
         let at = at.min(tbl.grid_cols.len());
-        if !tbl.grid_cols.is_empty() {
-            let total: i64 = tbl.grid_cols.iter().map(|w| i64::from(w.0)).sum();
-            let added = total / tbl.grid_cols.len() as i64;
-            tbl.grid_cols.insert(at, Twip(added as i32));
-            for w in &mut tbl.grid_cols {
-                w.0 = ((i64::from(w.0) * total) / (total + added).max(1)).max(120) as i32;
-            }
-        }
         let mut upsert_paragraphs = Vec::new();
-        for row in &mut tbl.rows {
-            let mut start = 0_usize;
-            let mut index = row.cells.len();
-            let mut widened = false;
-            for (ci, cell) in row.cells.iter_mut().enumerate() {
-                let end = start + usize::from(cell.grid_span.max(1));
-                if start < at && at < end {
-                    cell.grid_span += 1;
-                    widened = true;
-                    break;
-                }
-                if at <= start {
-                    index = ci;
-                    break;
-                }
-                start = end;
-            }
-            if !widened {
-                let id = self.alloc_node_id();
-                upsert_paragraphs.push(Paragraph::new(id, ParagraphProps::default()));
-                row.cells.insert(index, TableCell::simple(id));
-            }
-        }
+        tbl.insert_columns(at, 1, at.saturating_sub(1), |_| {
+            let id = self.alloc_node_id();
+            upsert_paragraphs.push(Paragraph::new(id, ParagraphProps::default()));
+            id
+        });
         self.apply(Transaction::new(
             "Insert Table Column",
             vec![DocOp::ReplaceTable {
@@ -2254,6 +2719,7 @@ impl Document {
                 kind: RevisionKind::Insert,
                 meta,
                 prev_props: None,
+                under: None,
             }),
             passthrough: None,
         };
@@ -2318,6 +2784,7 @@ impl Document {
                             kind: RevisionKind::Delete,
                             meta: meta.clone(),
                             prev_props: None,
+                            under: None,
                         }),
                         passthrough: None,
                     });
@@ -2389,6 +2856,7 @@ impl Document {
                         kind: RevisionKind::FormatChange,
                         meta: meta.clone(),
                         prev_props: Some(Box::new(run.props.clone())),
+                        under: None,
                     }),
                     passthrough: None,
                 });
@@ -2838,6 +3306,8 @@ mod tests {
                 },
                 DocOp::UpsertBookmark {
                     bookmark: BookmarkSpan {
+                        editors: None,
+                        control: None,
                         id: 1,
                         name: "bm1".to_string(),
                         start_para: p0,
@@ -2926,7 +3396,7 @@ mod tests {
         doc.apply(Transaction::new(
             "style A",
             vec![DocOp::UpsertStyle {
-                style: StyleDef {
+                style: Box::new(StyleDef {
                     id: "StyleA".to_string(),
                     name: "Style A".to_string(),
                     kind: StyleKind::Paragraph,
@@ -2936,14 +3406,15 @@ mod tests {
                     is_default: false,
                     ppr: ParagraphProps::default(),
                     rpr: RunProps::default(),
-                },
+                    ..StyleDef::default()
+                }),
             }],
         ))
         .unwrap();
         let cyclic_err = doc.apply(Transaction::new(
             "cyclic A->A",
             vec![DocOp::UpsertStyle {
-                style: StyleDef {
+                style: Box::new(StyleDef {
                     id: "StyleA".to_string(),
                     name: "Style A".to_string(),
                     kind: StyleKind::Paragraph,
@@ -2953,7 +3424,8 @@ mod tests {
                     is_default: false,
                     ppr: ParagraphProps::default(),
                     rpr: RunProps::default(),
-                },
+                    ..StyleDef::default()
+                }),
             }],
         ));
         assert!(cyclic_err.is_err());

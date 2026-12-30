@@ -130,7 +130,7 @@ pub fn export_latex(doc: &Document) -> String {
                 InlineKind::SoftBreak => body.push_str("\\\\\n"),
                 InlineKind::PageBreak => body.push_str("\\newpage\n"),
                 InlineKind::Tab => body.push_str("\\quad "),
-                InlineKind::Math { expr, display } => {
+                InlineKind::Math { expr, display, .. } => {
                     let linear = expr.to_linear();
                     if *display {
                         let _ = write!(body, "\n\\[{linear}\\]\n");

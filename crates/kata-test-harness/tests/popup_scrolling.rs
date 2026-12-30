@@ -40,6 +40,8 @@ fn long_document() -> AppController {
     let para = ctrl.doc.selection.head.paragraph;
     for id in 1..=20 {
         let bookmark = BookmarkSpan {
+            editors: None,
+            control: None,
             id,
             name: format!("mark{id}"),
             start_para: para,
@@ -78,42 +80,28 @@ fn texts(ctrl: &AppController) -> Vec<String> {
 fn dialogs() -> Vec<ModalDialogKind> {
     use ModalDialogKind as D;
     let all = vec![
-        D::Font,
-        D::Paragraph,
-        D::PageSetup,
         D::WordCount,
         D::Shortcuts,
         D::GoTo,
-        D::Tabs,
-        D::BordersAndShading,
         D::Bookmark,
         D::Symbol,
-        D::TableProperties,
-        D::ModifyStyle,
-        D::CustomWatermark,
         D::SaveChanges,
         D::FilePassword,
         D::FontManager,
+        D::FormatObject,
         D::Problem,
     ];
     for dialog in &all {
         match dialog {
-            D::Font
-            | D::Paragraph
-            | D::PageSetup
-            | D::WordCount
+            D::WordCount
             | D::Shortcuts
             | D::GoTo
-            | D::Tabs
-            | D::BordersAndShading
             | D::Bookmark
             | D::Symbol
-            | D::TableProperties
-            | D::ModifyStyle
-            | D::CustomWatermark
             | D::SaveChanges
             | D::FilePassword
             | D::FontManager
+            | D::FormatObject
             | D::Problem => {}
         }
     }
@@ -151,7 +139,7 @@ fn check_list(name: &str, ctrl: &mut AppController) {
     let moved = texts(ctrl);
     assert_ne!(moved, start, "{name}: the wheel does nothing");
     assert_eq!(ctrl.popup_start(), 3.min(list.total - list.shown), "{name}");
-    for _ in 0..200 {
+    for _ in 0..=(list.total / 3) {
         wheel(ctrl, DOWN);
     }
     let end = texts(ctrl);
@@ -159,7 +147,7 @@ fn check_list(name: &str, ctrl: &mut AppController) {
     // Turning on at the end must not have to be made up for.
     wheel(ctrl, UP);
     assert_ne!(texts(ctrl), end, "{name}: stuck at the end");
-    for _ in 0..200 {
+    for _ in 0..=(list.total / 3) {
         wheel(ctrl, UP);
     }
     assert_eq!(texts(ctrl), start, "{name}: back at the start");
@@ -184,7 +172,6 @@ fn long_lists_in_dialogs_and_menus_scroll() {
         ModalDialogKind::FontManager,
         ModalDialogKind::Bookmark,
         ModalDialogKind::GoTo,
-        ModalDialogKind::Tabs,
     ] {
         let mut ctrl = long_document();
         ctrl.dispatch_widget_action(WidgetAction::OpenModalDialog(dialog), 0.0, 0.0);

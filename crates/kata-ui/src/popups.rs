@@ -19,7 +19,6 @@ pub(crate) const FONT_MENU_ROWS: usize = 14;
 pub(crate) const FONT_MANAGER_ROWS: usize = 8;
 pub(crate) const BOOKMARK_ROWS: usize = 6;
 pub(crate) const GO_TO_ROWS: usize = 4;
-pub(crate) const TAB_ROWS: usize = 4;
 
 /// How long the list in a popup is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -29,7 +28,7 @@ pub struct PopupList {
 }
 
 impl PopupList {
-    fn last_start(self) -> usize {
+    pub(crate) fn last_start(self) -> usize {
         self.total.saturating_sub(self.shown)
     }
 }
@@ -66,6 +65,7 @@ impl AppController {
         self.file_browser.is_some()
             || self.backstage_open
             || self.modal_dialog.is_some()
+            || self.form.is_some()
             || self.command_palette_open
             || self.context_menu.is_some()
             || self.active_popover.is_some()
@@ -83,15 +83,13 @@ impl AppController {
                 ModalDialogKind::FontManager => {
                     list(self.font_manager_entries().len(), FONT_MANAGER_ROWS)
                 }
-                ModalDialogKind::Bookmark => list(self.doc.bookmarks.len(), BOOKMARK_ROWS),
-                ModalDialogKind::GoTo => {
-                    let places = self.navigation_headings().len() + self.doc.bookmarks.len();
-                    list(places, GO_TO_ROWS)
+                ModalDialogKind::Bookmark => {
+                    list(self.doc.named_bookmarks().count(), BOOKMARK_ROWS)
                 }
-                ModalDialogKind::Tabs => {
-                    let para = self.doc.selection.head.paragraph;
-                    let props = self.doc.resolve_paragraph_props(para);
-                    list(props.map_or(0, |p| p.tabs.len()), TAB_ROWS)
+                ModalDialogKind::GoTo => {
+                    let places =
+                        self.navigation_headings().len() + self.doc.named_bookmarks().count();
+                    list(places, GO_TO_ROWS)
                 }
                 _ => None,
             };
@@ -102,6 +100,10 @@ impl AppController {
         }
         match self.active_popover {
             Some(ActivePopover::FontFamily) => list(self.font_menu().len(), FONT_MENU_ROWS),
+            Some(ActivePopover::Control) => self.control_popup_list(),
+            Some(ActivePopover::Gallery(gallery)) => {
+                Some(crate::gallery::popup_list(self, gallery))
+            }
             _ => None,
         }
     }
@@ -137,6 +139,8 @@ impl AppController {
             {
                 browser.scroll_by(step, rows);
             }
+        } else if self.form.is_some() {
+            self.scroll_form(delta);
         } else if self.backstage_open {
             if self.print.is_some() {
                 self.scroll_print_page(delta);
@@ -144,10 +148,21 @@ impl AppController {
         } else if self.popup_open() {
             let step = self.wheel_steps(delta, ROW);
             self.scroll_popup(step);
+        } else if self.side_pane.is_some() && self.over_right_pane() {
+            let step = self.wheel_steps(delta, ROW);
+            self.scroll_selection_pane(step);
+        } else if self.chrome().right > 0.0 && self.over_right_pane() {
+            // One comment for a notch
+            let step = self.wheel_steps(delta, 48.0);
+            self.scroll_comments(step);
+        } else if self.over_ribbon() {
+            self.turn_ribbon(-delta * 1.5);
+        } else if self.over_nav_pane() {
+            self.wheel_rest = 0.0;
+            self.scroll_nav_pane(delta);
         } else {
             self.wheel_rest = 0.0;
-            self.scroll_y_px = (self.scroll_y_px - delta).max(0.0);
-            self.clamp_scroll();
+            self.scroll_pages(delta, false);
         }
     }
 
@@ -212,6 +227,8 @@ impl AppController {
         self.keytips_active = false;
         self.file_browser = None;
         self.modal_dialog = None;
+        self.form = None;
+        self.forms_below.clear();
     }
 
     /// Goes back to the document.
@@ -223,7 +240,7 @@ impl AppController {
     pub(crate) fn browser_rows(&self) -> usize {
         let (vw, vh) = (self.viewport_width as f32, self.viewport_height as f32);
         let browser = self.file_browser.as_ref();
-        browser.map_or(1, |b| BrowserLayout::new(b.mode, vw, vh).rows)
+        browser.map_or(1, |_| BrowserLayout::new(vw, vh).rows)
     }
 
     /// Letters choose an entry of the File menu.
@@ -239,6 +256,8 @@ impl AppController {
     fn active_field(&mut self) -> Option<(FieldId, &mut TextField)> {
         if let Some(browser) = &mut self.file_browser {
             browser.active_field()
+        } else if let Some(form) = &mut self.form {
+            form.active_field()
         } else if self.backstage_open {
             self.print.as_mut()?.active_field()
         } else {
@@ -269,17 +288,26 @@ impl AppController {
         if !matches!(letter, 'c' | 'x' | 'v') {
             return false;
         }
-        if let Some((_, field)) = self.active_field() {
+        if let Some((id, field)) = self.active_field() {
             if letter == 'v' {
                 let text = self.clipboard_text();
-                if let Some((_, field)) = self.active_field() {
+                if let Some(form) = self.form.as_mut().filter(|_| self.file_browser.is_none())
+                    && let Some(key) = form.focus
+                    && form.grid_mut(key).is_some_and(|g| g.paste(&text))
+                {
+                    self.form_changed(key);
+                    return true;
+                }
+                if let Some((id, field)) = self.active_field() {
                     field.insert(text.trim_end_matches(['\r', '\n']));
+                    self.field_edited(id);
                 }
                 return true;
             }
             let copied = field.selected_text().to_string();
             if letter == 'x' {
                 field.insert("");
+                self.field_edited(id);
             }
             if !copied.is_empty() {
                 self.store_clipboard(ClipboardBundle::from_plain_text(&copied));
@@ -294,7 +322,6 @@ impl AppController {
                 Some(
                     ModalDialogKind::GoTo
                         | ModalDialogKind::Bookmark
-                        | ModalDialogKind::CustomWatermark
                         | ModalDialogKind::FilePassword
                 )
             );
@@ -304,6 +331,12 @@ impl AppController {
             return true;
         }
         false
+    }
+
+    fn field_edited(&mut self, id: FieldId) {
+        if let FieldId::Form(key) | FieldId::Line(key, _) = id {
+            self.form_typed(key);
+        }
     }
 
     /// The place in the text of a field that is `x` pixels from its start.
@@ -321,12 +354,27 @@ impl AppController {
     }
 
     fn field_text(&mut self, id: FieldId) -> Option<&mut TextField> {
+        if let FieldId::Form(key) | FieldId::Line(key, _) = id {
+            return self.form.as_mut()?.field(key);
+        }
         match (id, &mut self.file_browser, &mut self.print) {
             (FieldId::FileName, Some(browser), _) => Some(&mut browser.name),
             (FieldId::FolderName, Some(browser), _) => browser.new_folder.as_mut(),
             (id, None, Some(panel)) => panel.field(id),
             _ => None,
         }
+    }
+
+    /// Where a line of a field starts, and its text. Most fields only have one.
+    fn line_of(&mut self, id: FieldId) -> Option<(usize, String)> {
+        let field = self.field_text(id)?;
+        Some(match id {
+            FieldId::Line(_, n) => {
+                let (start, line) = field.line(n);
+                (start, line.to_string())
+            }
+            _ => (0, field.text().to_string()),
+        })
     }
 
     /// One click places the cursor, two select a word and three everything.
@@ -336,14 +384,18 @@ impl AppController {
                 browser.focus = crate::file_panel::BrowserFocus::Name;
                 browser.new_folder = None;
             }
+        } else if let (FieldId::Form(key) | FieldId::Line(key, _), Some(form)) =
+            (id, &mut self.form)
+        {
+            (form.focus, form.open) = (Some(key), None);
         } else if let Some(panel) = &mut self.print {
             panel.focus = Some(id);
             panel.open_list = None;
         }
-        let Some(text) = self.field_text(id).map(|f| f.text().to_string()) else {
+        let Some((start, text)) = self.line_of(id) else {
             return;
         };
-        let at = self.offset_in_field(&text, x);
+        let at = start + self.offset_in_field(&text, x);
         let (clicks, extend) = (self.clicks, self.held_modifiers.shift);
         if clicks < 2 {
             self.drag_mode = DragMode::Field(id);
@@ -363,9 +415,8 @@ impl AppController {
             WidgetAction::ClickField { id: field, text_x } if field == id => Some(text_x),
             _ => None,
         });
-        let text = self.field_text(id).map(|f| f.text().to_string());
-        if let (Some(start), Some(text)) = (start, text) {
-            let at = self.offset_in_field(&text, x - start);
+        if let (Some(start), Some((line, text))) = (start, self.line_of(id)) {
+            let at = line + self.offset_in_field(&text, x - start);
             if let Some(field) = self.field_text(id) {
                 field.place_cursor(at, true);
             }
@@ -383,7 +434,9 @@ impl AppController {
     /// Whether giving up on a dialog also gives up on closing the window or opening a file.
     pub(crate) fn cancel_file_browser(&mut self) {
         self.file_browser = None;
-        if let Some(PendingConfirmAction::CloseWindow) = self.pending_confirm.take() {
+        if let Some(PendingConfirmAction::CloseWindow | PendingConfirmAction::CloseDocument) =
+            self.pending_confirm.take()
+        {
             self.say("Kata stays open because the document was not saved");
         }
     }

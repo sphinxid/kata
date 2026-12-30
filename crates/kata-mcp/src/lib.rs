@@ -578,7 +578,7 @@ impl McpServer {
                     let count = replace_all(
                         &mut self.doc,
                         find,
-                        replace,
+                        Some(replace),
                         &FindOptions {
                             use_wildcards: wildcards,
                             ..FindOptions::default()

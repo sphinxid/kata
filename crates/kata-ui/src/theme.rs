@@ -167,6 +167,11 @@ impl WordPalette {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IconKind {
+    Pointer,
+    Lasso,
+    Eraser,
+    InkToShape,
+    Replay,
     Save,
     Undo,
     Redo,
@@ -210,6 +215,15 @@ pub enum IconKind {
     OpenFolder,
     Print,
     Close,
+    Envelope,
+    Labels,
+    People,
+    Chart,
+    Diagram,
+    Book,
+    Speaker,
+    Lines,
+    Window,
 }
 
 /// Draws a crisp anti-aliased vector icon centered at `(cx, cy)` with bounding box `size x size`.
@@ -227,7 +241,196 @@ pub fn draw_icon(
     let y0 = cy - h;
     let stroke = (size * 0.09).clamp(1.1, 2.0);
 
+    let mut polygon = |points: &[(f32, f32)], color: Color| {
+        let place = |p: &(f32, f32)| (x0 + size * p.0, y0 + size * p.1);
+        cmds.push(UiDrawCmd::FillPolygon {
+            points: points.iter().map(place).collect(),
+            color,
+        });
+    };
     match icon {
+        IconKind::Pointer => polygon(
+            &[
+                (0.28, 0.08),
+                (0.28, 0.82),
+                (0.46, 0.65),
+                (0.58, 0.92),
+                (0.70, 0.87),
+                (0.58, 0.60),
+                (0.82, 0.60),
+            ],
+            color,
+        ),
+        IconKind::Eraser => {
+            polygon(
+                &[(0.40, 0.15), (0.92, 0.42), (0.66, 0.80), (0.14, 0.53)],
+                accent,
+            );
+            polygon(
+                &[(0.14, 0.53), (0.42, 0.67), (0.30, 0.86), (0.05, 0.70)],
+                color,
+            );
+        }
+        IconKind::Book => {
+            for side in [-1.0, 1.0] {
+                let edge = cx + side * h * 0.92;
+                line(
+                    cmds,
+                    (cx, y0 + size * 0.24),
+                    (edge, y0 + size * 0.12),
+                    stroke,
+                    color,
+                );
+                line(
+                    cmds,
+                    (edge, y0 + size * 0.12),
+                    (edge, y0 + size * 0.78),
+                    stroke,
+                    color,
+                );
+                line(
+                    cmds,
+                    (edge, y0 + size * 0.78),
+                    (cx, y0 + size * 0.9),
+                    stroke,
+                    color,
+                );
+            }
+            line(
+                cmds,
+                (cx, y0 + size * 0.24),
+                (cx, y0 + size * 0.9),
+                stroke,
+                accent,
+            );
+        }
+        IconKind::Speaker => {
+            let (l, m) = (x0 + size * 0.08, x0 + size * 0.28);
+            let r = x0 + size * 0.55;
+            for sign in [-1.0, 1.0] {
+                line(
+                    cmds,
+                    (l, cy + sign * h * 0.3),
+                    (m, cy + sign * h * 0.3),
+                    stroke,
+                    color,
+                );
+                line(
+                    cmds,
+                    (m, cy + sign * h * 0.3),
+                    (r, cy + sign * h * 0.75),
+                    stroke,
+                    color,
+                );
+                line(
+                    cmds,
+                    (x0 + size * 0.7, cy + sign * h * 0.3),
+                    (x0 + size * 0.74, cy),
+                    stroke,
+                    accent,
+                );
+                line(
+                    cmds,
+                    (x0 + size * 0.84, cy + sign * h * 0.55),
+                    (x0 + size * 0.94, cy),
+                    stroke,
+                    accent,
+                );
+            }
+            line(cmds, (l, cy - h * 0.3), (l, cy + h * 0.3), stroke, color);
+            line(cmds, (r, cy - h * 0.75), (r, cy + h * 0.75), stroke, color);
+        }
+        IconKind::Lines => {
+            for (n, dy) in [-0.6, -0.2, 0.2, 0.6].into_iter().enumerate() {
+                let c = if n == 1 { accent } else { color };
+                line(
+                    cmds,
+                    (x0 + size * 0.08, cy + dy * h),
+                    (x0 + size * 0.92, cy + dy * h),
+                    stroke * if n == 1 { 1.8 } else { 1.0 },
+                    c,
+                );
+            }
+        }
+        IconKind::Window => {
+            let (l, r, t, b) = (
+                x0 + size * 0.06,
+                x0 + size * 0.94,
+                y0 + size * 0.14,
+                y0 + size * 0.86,
+            );
+            for (from, to) in [
+                ((l, t), (r, t)),
+                ((r, t), (r, b)),
+                ((r, b), (l, b)),
+                ((l, b), (l, t)),
+            ] {
+                line(cmds, from, to, stroke, color);
+            }
+            line(
+                cmds,
+                (l, t + size * 0.16),
+                (r, t + size * 0.16),
+                stroke * 1.6,
+                accent,
+            );
+        }
+        IconKind::Replay => {
+            polygon(&[(0.30, 0.14), (0.86, 0.50), (0.30, 0.86)], accent);
+        }
+        IconKind::Lasso => {
+            let way = [
+                (0.50, 0.10),
+                (0.80, 0.18),
+                (0.92, 0.38),
+                (0.80, 0.58),
+                (0.50, 0.66),
+                (0.20, 0.58),
+                (0.08, 0.38),
+                (0.20, 0.18),
+                (0.50, 0.10),
+            ];
+            let tail = [(0.24, 0.60), (0.30, 0.74), (0.18, 0.92)];
+            let pairs = way.windows(2).step_by(1).chain(tail.windows(2));
+            for w in pairs {
+                cmds.push(UiDrawCmd::StrokeLine {
+                    x0: x0 + size * w[0].0,
+                    y0: y0 + size * w[0].1,
+                    x1: x0 + size * w[1].0,
+                    y1: y0 + size * w[1].1,
+                    width: stroke,
+                    color: accent,
+                });
+            }
+        }
+        IconKind::InkToShape => {
+            for w in [
+                (0.06, 0.50),
+                (0.14, 0.24),
+                (0.26, 0.40),
+                (0.20, 0.62),
+                (0.40, 0.52),
+            ]
+            .windows(2)
+            {
+                cmds.push(UiDrawCmd::StrokeLine {
+                    x0: x0 + size * w[0].0,
+                    y0: y0 + size * w[0].1,
+                    x1: x0 + size * w[1].0,
+                    y1: y0 + size * w[1].1,
+                    width: stroke,
+                    color,
+                });
+            }
+            cmds.push(UiDrawCmd::StrokeRect {
+                x: x0 + size * 0.50,
+                y: y0 + size * 0.40,
+                w: size * 0.44,
+                h: size * 0.44,
+                width: stroke,
+                color: accent,
+            });
+        }
         IconKind::Save => {
             cmds.push(UiDrawCmd::StrokeRoundedRect {
                 x: x0 + 1.0,
@@ -661,6 +864,57 @@ pub fn draw_icon(
                 color,
             });
         }
+        IconKind::Diagram => {
+            let mut boxed = |x: f32, y: f32, tint: Color| {
+                cmds.push(UiDrawCmd::FillRect {
+                    x: x0 + size * x,
+                    y: y0 + size * y,
+                    w: size * 0.30,
+                    h: size * 0.24,
+                    color: tint,
+                });
+            };
+            boxed(0.35, 0.10, color);
+            boxed(0.08, 0.64, accent);
+            boxed(0.62, 0.64, accent);
+            for (a, b) in [
+                ((0.50, 0.34), (0.50, 0.49)),
+                ((0.23, 0.49), (0.77, 0.49)),
+                ((0.23, 0.49), (0.23, 0.64)),
+                ((0.77, 0.49), (0.77, 0.64)),
+            ] {
+                cmds.push(UiDrawCmd::StrokeLine {
+                    x0: x0 + size * a.0,
+                    y0: y0 + size * a.1,
+                    x1: x0 + size * b.0,
+                    y1: y0 + size * b.1,
+                    width: stroke,
+                    color,
+                });
+            }
+        }
+        IconKind::Chart => {
+            for (n, (high, tint)) in [(0.42, accent), (0.74, color), (0.58, accent)]
+                .into_iter()
+                .enumerate()
+            {
+                cmds.push(UiDrawCmd::FillRect {
+                    x: x0 + size * (0.18 + 0.24 * n as f32),
+                    y: y0 + size * (0.88 - high),
+                    w: size * 0.17,
+                    h: size * high,
+                    color: tint,
+                });
+            }
+            cmds.push(UiDrawCmd::StrokeLine {
+                x0: x0 + size * 0.08,
+                y0: y0 + size * 0.90,
+                x1: x0 + size * 0.94,
+                y1: y0 + size * 0.90,
+                width: stroke,
+                color,
+            });
+        }
         IconKind::Equation => {
             // Pi symbol
             cmds.push(UiDrawCmd::StrokeLine {
@@ -826,6 +1080,64 @@ pub fn draw_icon(
                 width: 1.5,
                 color: accent,
             });
+        }
+        IconKind::Envelope => {
+            let (x, y, w, bottom) = (x0 + 1.0, y0 + size * 0.2, size - 2.0, size * 0.62);
+            cmds.push(UiDrawCmd::StrokeRoundedRect {
+                x,
+                y,
+                w,
+                h: bottom,
+                radius: 1.5,
+                width: stroke,
+                color,
+            });
+            for side in [x + 1.0, x + w - 1.0] {
+                cmds.push(UiDrawCmd::StrokeLine {
+                    x0: side,
+                    y0: y + 1.0,
+                    x1: cx,
+                    y1: y + bottom * 0.58,
+                    width: stroke,
+                    color: accent,
+                });
+            }
+        }
+        IconKind::Labels => {
+            for n in 0..4_u8 {
+                let (column, row) = (f32::from(n % 2), f32::from(n / 2));
+                cmds.push(UiDrawCmd::StrokeRoundedRect {
+                    x: x0 + 1.0 + column * size * 0.5,
+                    y: y0 + size * 0.14 + row * size * 0.4,
+                    w: size * 0.42,
+                    h: size * 0.32,
+                    radius: 1.5,
+                    width: stroke,
+                    color: if n == 0 { accent } else { color },
+                });
+            }
+        }
+        IconKind::People => {
+            for (dx, scale, ink) in [(size * 0.2, 0.8, accent), (-size * 0.12, 1.0, color)] {
+                let head = size * 0.28 * scale;
+                cmds.push(UiDrawCmd::FillRoundedRect {
+                    x: cx + dx - head * 0.5,
+                    y: cy - size * 0.36 * scale,
+                    w: head,
+                    h: head,
+                    radius: head * 0.5,
+                    color: ink,
+                });
+                let body = size * 0.52 * scale;
+                cmds.push(UiDrawCmd::FillRoundedRect {
+                    x: cx + dx - body * 0.5,
+                    y: cy + size * 0.02,
+                    w: body,
+                    h: size * 0.36 * scale,
+                    radius: size * 0.14,
+                    color: ink,
+                });
+            }
         }
         IconKind::Accept => {
             cmds.push(UiDrawCmd::StrokeLine {
@@ -1073,4 +1385,15 @@ pub fn draw_icon(
             });
         }
     }
+}
+
+fn line(cmds: &mut Vec<UiDrawCmd>, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
+    cmds.push(UiDrawCmd::StrokeLine {
+        x0: from.0,
+        y0: from.1,
+        x1: to.0,
+        y1: to.1,
+        width,
+        color,
+    });
 }

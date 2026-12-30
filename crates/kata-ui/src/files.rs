@@ -3,8 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use kata_io::{
-    IoError, export_pdf_file, open_with_notices, parse_csv_records, parse_json_records,
-    save_document_file,
+    IoError, export_pdf_file, open_with_notices, save_document_file, save_with_password,
 };
 
 use kata_model::Document;
@@ -12,6 +11,7 @@ use kata_model::Document;
 use crate::controller::{AppController, PendingConfirmAction};
 use crate::file_panel::{FileBrowserState, FilePanelMode, ReplaceQuestion, reason, user_folder};
 use crate::overlays::ModalDialogKind;
+use crate::workspace::WindowRequest;
 
 /// A file that waits for its password.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub struct LockedFile {
     pub refused: bool,
 }
 
-fn short_name(path: &Path) -> String {
+pub(crate) fn short_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -59,7 +59,7 @@ impl AppController {
             .or(self.suggested_file.as_deref())
     }
 
-    fn document_folder(&self) -> PathBuf {
+    pub(crate) fn document_folder(&self) -> PathBuf {
         self.document_path()
             .and_then(Path::parent)
             .filter(|dir| dir.is_dir())
@@ -85,6 +85,10 @@ impl AppController {
 
     /// Files are looked for in the user's documents until another folder is used.
     pub fn use_document_folder(&mut self) {
+        let own = self.settings.look.folder.as_ref();
+        if own.is_some_and(|f| f.is_dir()) {
+            return;
+        }
         self.last_folder = user_folder("Documents").or_else(crate::file_panel::home_folder);
     }
 
@@ -92,7 +96,7 @@ impl AppController {
         // Pictures and data are often somewhere else than the document.
         let last = self.last_folder.clone().filter(|dir| dir.is_dir());
         let folder = match mode {
-            FilePanelMode::SaveDocument | FilePanelMode::ExportPdf => self.document_folder(),
+            mode if mode.saves() => self.document_folder(),
             _ => last.unwrap_or_else(|| self.document_folder()),
         };
         self.backstage_open = false;
@@ -104,7 +108,7 @@ impl AppController {
     /// Saves without asking, or asks for a name if the document does not have one yet.
     pub(crate) fn save(&mut self) {
         self.backstage_open = false;
-        if let Some(path) = self.current_file.clone() {
+        if let Some(path) = self.current_file.clone().filter(|_| !self.read_only_file) {
             self.save_file_path(&path);
         } else {
             self.save_as();
@@ -133,6 +137,10 @@ impl AppController {
 
     /// Opens a file, after asking what to do with unsaved changes.
     pub fn request_open(&mut self, path: PathBuf) {
+        let start = WindowRequest::Start(PendingConfirmAction::Open(path.clone()));
+        if self.ask_workspace(start) {
+            return;
+        }
         if self.dirty_since_save {
             self.file_browser = None;
             self.ask_to_save(PendingConfirmAction::Open(path));
@@ -182,6 +190,10 @@ impl AppController {
         self.file_browser = None;
         self.last_folder = path.parent().map(Path::to_path_buf);
         self.replace_document(opened.doc);
+        // A file that was opened with a password is saved with it too.
+        let has_password = password.is_some() && extension(path).as_deref() != Some("pdf");
+        self.file_password = password.filter(|_| has_password).map(str::to_owned);
+        self.read_only_file = self.doc.settings.read_only_recommended;
         let mut message = format!("Opened {}", short_name(path));
         if opened.converted {
             self.current_file = None;
@@ -206,7 +218,18 @@ impl AppController {
     }
 
     pub fn save_file_path(&mut self, path: &Path) -> bool {
-        if let Err(e) = save_document_file(&self.doc, path) {
+        let password = self.file_password.clone();
+        let saved = match &password {
+            Some(password) if kata_io::can_encrypt(path) => {
+                save_with_password(&self.doc, path, password)
+            }
+            // This would leave the text readable for everybody.
+            Some(_) => Err(IoError::Format(
+                "the document has a password, which only works for .docx files".into(),
+            )),
+            None => save_document_file(&self.doc, path),
+        };
+        if let Err(e) = saved {
             self.report_problem(format!("Could not save {}: {e}", short_name(path)));
             return false;
         }
@@ -215,12 +238,20 @@ impl AppController {
         self.dirty_since_save = false;
         self.backstage_open = false;
         self.report(format!("Saved {}", short_name(path)));
+        self.keep_version(path);
         true
     }
 
     pub fn export_pdf_path(&mut self, path: &Path) -> bool {
+        // Results of fields and not their codes, whatever the screen shows.
+        let plain = crate::mailing::as_printed(&self.doc);
+        let plain = plain.and_then(|doc| Some((self.quiet_layout()(&doc)?, doc)));
+        let plain = plain.map(|(layout, doc)| (doc, layout));
+        let (doc, layout) = plain
+            .as_ref()
+            .map_or((&self.doc, self.print_pages()), |(d, l)| (d, l));
         let fonts = self.layout_engine.fonts();
-        if let Err(e) = export_pdf_file(&self.doc, &self.layout, fonts, path) {
+        if let Err(e) = export_pdf_file(doc, layout, fonts, path) {
             self.report_problem(format!("Could not export {}: {e}", short_name(path)));
             return false;
         }
@@ -243,28 +274,6 @@ impl AppController {
                 None
             }
         }
-    }
-
-    /// Shows how the document differs from an earlier version, as tracked changes in a new
-    /// document. Both files stay as they are.
-    fn compare_with(&mut self, earlier: &Document, path: &Path) {
-        if self.dirty_since_save {
-            self.report_problem("Save the document first, then compare.".into());
-            return;
-        }
-        let author = self.doc.track_author.clone();
-        let result = kata_review::compare_documents(earlier, &self.doc, &author);
-        let folder = self.document_folder();
-        self.replace_document(result);
-        self.current_file = None;
-        self.suggested_file = Some(folder.join("Comparison.docx"));
-        self.dirty_since_save = true;
-        self.scroll_y_px = 0.0;
-        self.relayout();
-        self.say(format!(
-            "Changes since {} are marked in this new document",
-            short_name(path)
-        ));
     }
 
     /// The Open or Save button of the file dialog.
@@ -294,7 +303,7 @@ impl AppController {
                 self.use_chosen_file(mode, path);
             } else {
                 browser.refresh_entries();
-                browser.error_msg = Some(format!("{} is no longer there.", short_name(&path)));
+                browser.error_msg = Some(format!("Could not find {}.", short_name(&path)));
             }
             return;
         }
@@ -302,7 +311,9 @@ impl AppController {
             browser.error_msg = Some("There is no such folder.".into());
             return;
         }
-        if self.would_replace(&path) {
+        // For pages as pictures the answer counts for all of them.
+        let targets = self.targets(mode, &path);
+        if targets.iter().any(|p| self.would_replace(p)) {
             if let Some(browser) = &mut self.file_browser {
                 browser.question = Some(ReplaceQuestion { path, yes: false });
             }
@@ -321,7 +332,14 @@ impl AppController {
     }
 
     fn write_chosen_file(&mut self, path: &Path) {
-        if !self.write_file(path) {
+        let written = match self.file_browser.as_ref().map(|b| b.mode) {
+            Some(FilePanelMode::SaveTemplate) => self.write_template(path),
+            Some(FilePanelMode::SaveMailData) => self.write_new_list(path),
+            Some(FilePanelMode::ExportImages) => self.export_images(path),
+            Some(FilePanelMode::SaveObject) => self.save_embedded(path),
+            _ => self.write_file(path),
+        };
+        if !written {
             return;
         }
         self.file_browser = None;
@@ -352,31 +370,49 @@ impl AppController {
                 }
                 Err(e) => self.refuse_file(&path, &e),
             },
+            FilePanelMode::ControlPicture => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    self.file_browser = None;
+                    self.fill_with_picture_file(bytes, &short_name(&path));
+                }
+                Err(e) => self.refuse_file(&path, &e),
+            },
+            FilePanelMode::ShapeFill => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    self.file_browser = None;
+                    self.fill_with_picture(bytes, &short_name(&path));
+                }
+                Err(e) => self.refuse_file(&path, &e),
+            },
+            FilePanelMode::WatermarkPicture => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    self.file_browser = None;
+                    self.use_watermark_picture(bytes, &short_name(&path));
+                }
+                Err(e) => self.refuse_file(&path, &e),
+            },
+            FilePanelMode::InsertObject => self.embed_path(&path),
             FilePanelMode::InsertText => {
                 if let Some(other) = self.read_other_document(&path) {
                     self.insert_document_text(&other);
                 }
             }
-            FilePanelMode::Compare => {
-                if let Some(earlier) = self.read_other_document(&path) {
-                    self.compare_with(&earlier, &path);
+            FilePanelMode::ImportStyles => {
+                if let Some(other) = self.read_other_document(&path) {
+                    self.import_styles(&other);
                 }
             }
-            FilePanelMode::LoadMailData => match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    self.file_browser = None;
-                    self.mail_merge_records = if extension(&path).as_deref() == Some("json") {
-                        parse_json_records(&text).unwrap_or_default()
-                    } else {
-                        parse_csv_records(&text)
-                    };
-                    self.mail_merge_index = 0;
-                    let n = self.mail_merge_records.len();
-                    self.status_message = Some(format!("Loaded {n} mail merge record(s)"));
-                }
-                Err(e) => self.refuse_file(&path, &e),
-            },
-            FilePanelMode::SaveDocument | FilePanelMode::ExportPdf => {}
+            FilePanelMode::Compare => {
+                self.file_browser = None;
+                self.use_browsed_file(&path);
+            }
+            FilePanelMode::LoadMailData => self.use_recipient_file(&path),
+            FilePanelMode::SaveDocument
+            | FilePanelMode::ExportPdf
+            | FilePanelMode::SaveTemplate
+            | FilePanelMode::SaveMailData
+            | FilePanelMode::SaveObject
+            | FilePanelMode::ExportImages => {}
         }
     }
 

@@ -3,8 +3,9 @@
 use std::cmp::Ordering;
 
 use kata_model::{
-    Block, CellBorders, CellMargins, DocOp, DocPos, InlineKind, Paragraph, ParagraphProps, Run,
-    RunProps, Selection, Table, TableAutoFit, TableCell, TableRow, Transaction, VMerge,
+    Block, CellBlock, CellBorders, CellMargins, DocOp, DocPos, InlineKind, Paragraph,
+    ParagraphProps, Run, RunProps, Selection, Table, TableAutoFit, TableCell, TableRow,
+    Transaction, VMerge,
 };
 use kata_primitives::{NodeId, Twip};
 
@@ -16,6 +17,7 @@ use crate::object_geometry::parse_length;
 pub(super) enum Part {
     Cell,
     Row,
+    Column,
     Table,
 }
 
@@ -34,21 +36,6 @@ fn columns_of(row: &TableRow, cell: usize) -> std::ops::Range<usize> {
         .map(|c| usize::from(c.grid_span))
         .sum();
     start..start + usize::from(row.cells[cell].grid_span)
-}
-
-/// Makes the widths of the cells agree with the grid.
-fn fit_cells(table: &mut Table) {
-    let grid = table.grid_cols.clone();
-    for row in &mut table.rows {
-        for i in 0..row.cells.len() {
-            let columns = columns_of(row, i);
-            let width: i32 = columns.filter_map(|c| grid.get(c)).map(|w| w.0).sum();
-            if width > 0 {
-                row.cells[i].width = Some(Twip(width));
-                row.cells[i].width_pct = None;
-            }
-        }
-    }
 }
 
 /// Numbers sort by value and before words, as in Word.
@@ -121,37 +108,26 @@ impl AppController {
     }
 
     pub(super) fn select_in_table(&mut self, part: Part) {
-        let Some((id, row, cell)) = self.table_here() else {
+        let Some((id, block)) = self.cells_here() else {
             return;
         };
-        let table = &self.doc.tables[&id];
-        let last_cell = table.rows[row].cells.len() - 1;
-        let last_row = table.rows.len() - 1;
-        let ((r0, c0), (r1, c1)) = match part {
-            Part::Cell => ((row, cell), (row, cell)),
-            Part::Row => ((row, 0), (row, last_cell)),
-            Part::Table => ((0, 0), (last_row, table.rows[last_row].cells.len() - 1)),
+        let whole = self.doc.tables[&id].whole();
+        let block = match part {
+            Part::Cell => block,
+            Part::Row => CellBlock {
+                rows: block.rows,
+                cols: whole.cols,
+            },
+            Part::Column => CellBlock {
+                rows: whole.rows,
+                cols: block.cols,
+            },
+            Part::Table => whole,
         };
-        let first = table.rows[r0].cells[c0]
-            .blocks
-            .iter()
-            .find_map(paragraph_of);
-        let last = table.rows[r1].cells[c1]
-            .blocks
-            .iter()
-            .rev()
-            .find_map(paragraph_of);
-        if let (Some(first), Some(last)) = (first, last) {
-            let end = self.doc.paragraph(last).map_or(0, Paragraph::logical_len);
-            self.pending_run_props = None;
-            self.doc.selection = Selection {
-                anchor: DocPos::body(first, 0),
-                head: DocPos::body(last, end),
-            };
-        }
+        self.select_cells(id, &block);
     }
 
-    pub(super) fn delete_table(&mut self) {
+    pub(crate) fn delete_table(&mut self) {
         let Some((id, ..)) = self.table_here() else {
             return;
         };
@@ -278,7 +254,7 @@ impl AppController {
             let even = Twip(total / t.grid_cols.len().max(1) as i32);
             t.grid_cols.fill(even);
             t.auto_fit = TableAutoFit::Fixed;
-            fit_cells(t);
+            t.fit_cells();
         });
     }
 
@@ -286,8 +262,12 @@ impl AppController {
         let Some(height) = parse_length(text) else {
             return false;
         };
-        if let Some((id, row, _)) = self.table_here() {
-            self.edit_table("Row Height", id, |t| t.rows[row].height = Some(height));
+        if let Some((id, block)) = self.cells_here() {
+            self.edit_table("Row Height", id, |t| {
+                for row in &mut t.rows[block.rows] {
+                    row.height = Some(height);
+                }
+            });
         }
         true
     }
@@ -296,17 +276,13 @@ impl AppController {
         let Some(width) = parse_length(text) else {
             return false;
         };
-        if let Some((id, row, cell)) = self.table_here() {
-            self.edit_table("Column Width", id, |t| {
-                let columns = columns_of(&t.rows[row], cell);
-                let each = Twip((width.0 / columns.len().max(1) as i32).max(120));
-                for column in columns {
-                    if let Some(w) = t.grid_cols.get_mut(column) {
-                        *w = each;
-                    }
-                }
+        if let Some((id, block)) = self.cells_here() {
+            self.change_table("Column Width", id, |t, _| {
+                let last = block.cols.end.min(t.grid_cols.len());
+                t.grid_cols[block.cols.start.min(last)..last].fill(Twip(width.0.max(120)));
                 t.auto_fit = TableAutoFit::Fixed;
-                fit_cells(t);
+                t.fit_cells();
+                Vec::new()
             });
         }
         true
@@ -358,37 +334,50 @@ impl AppController {
             return;
         };
         let table = &self.doc.tables[&id];
-        if cells(table).any(|c| c.v_merge != VMerge::None) {
-            self.say("A table with cells merged across rows cannot be sorted");
-            return;
-        }
         let column = columns_of(&table.rows[row], cell).start;
         let marked = table.rows.iter().take_while(|r| r.is_header).count();
-        let headers = marked
-            .max(usize::from(table.first_row))
-            .min(table.rows.len());
-        let key = |row: &TableRow| {
+        let headers = marked.max(usize::from(table.first_row));
+        let result = self.sort_table_by(headers, |a, b| {
+            let order = compare(&a[column], &b[column]);
+            if ascending { order } else { order.reverse() }
+        });
+        if let Err(why) = result {
+            self.say(why);
+        }
+    }
+
+    /// Sorts the rows of the table at the cursor. `compare` gets the texts of all columns.
+    pub(crate) fn sort_table_by(
+        &mut self,
+        headers: usize,
+        compare: impl Fn(&[String], &[String]) -> Ordering,
+    ) -> Result<(), String> {
+        let Some((id, ..)) = self.table_here() else {
+            return Err("Put the cursor in a table first".into());
+        };
+        let table = &self.doc.tables[&id];
+        if cells(table).any(|c| c.v_merge != VMerge::None) {
+            return Err("A table with cells merged across rows cannot be sorted".into());
+        }
+        let headers = headers.min(table.rows.len());
+        let count = table.grid_cols.len().max(1);
+        let text = |row: &TableRow, column: usize| {
             let at = (0..row.cells.len()).find(|&i| columns_of(row, i).contains(&column));
             let blocks = at.map_or(&[][..], |i| &row.cells[i].blocks);
             let texts = blocks.iter().filter_map(paragraph_of);
-            let texts = texts.filter_map(|p| self.doc.paragraph(p));
-            texts
-                .map(Paragraph::plain_text)
-                .collect::<Vec<_>>()
-                .join(" ")
+            let texts = texts.map(|p| self.text_of_paragraph(p));
+            texts.collect::<Vec<_>>().join(" ").trim().to_string()
         };
-        let mut rows: Vec<(String, TableRow)> = table.rows[headers..]
+        let mut rows: Vec<(Vec<String>, TableRow)> = table.rows[headers..]
             .iter()
-            .map(|r| (key(r).trim().to_string(), r.clone()))
+            .map(|r| ((0..count).map(|c| text(r, c)).collect(), r.clone()))
             .collect();
-        rows.sort_by(|(a, _), (b, _)| {
-            let order = compare(a, b);
-            if ascending { order } else { order.reverse() }
-        });
+        rows.sort_by(|(a, _), (b, _)| compare(a, b));
         self.edit_table("Sort Table", id, |t| {
             t.rows.truncate(headers);
             t.rows.extend(rows.into_iter().map(|(_, r)| r));
         });
+        Ok(())
     }
 
     pub(super) fn table_to_text(&mut self) {
@@ -492,6 +481,7 @@ impl AppController {
                 cant_split: false,
                 height: None,
                 cells,
+                ..TableRow::default()
             });
         }
         let caret = DocPos::body(owned_paragraphs[0].id, 0);
@@ -513,6 +503,7 @@ impl AppController {
             grid_cols: vec![even; columns],
             rows: table_rows,
             passthrough: None,
+            ..Table::default()
         };
         let mut ops = vec![DocOp::InsertTable {
             section_idx,
@@ -526,7 +517,7 @@ impl AppController {
             block_idx: first + 1,
         }));
         let sel = self.doc.selection;
-        let tx = Transaction::new("Convert Text to Table", ops);
+        let tx = Transaction::new("Convert Text to Table", ops).untracked();
         self.commit_tx(tx.with_selections(sel, Selection::caret(caret)));
     }
 }

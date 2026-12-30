@@ -10,7 +10,9 @@ use kata_layout::LayoutEngine;
 use kata_ooxml::{read_docx_file, write_docx_bytes};
 use thiserror::Error;
 
-pub use recovery::{RecoverySession, attach_recovery, default_recovery_dir, find_abandoned};
+pub use recovery::{
+    RecoverySession, attach_recovery, default_recovery_dir, find_abandoned, keepers,
+};
 pub use wal::{WalError, WalJournal, WalRecord, WalReplayReport, atomic_write_file};
 
 #[derive(Debug, Error)]

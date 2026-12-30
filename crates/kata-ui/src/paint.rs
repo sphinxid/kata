@@ -311,7 +311,7 @@ impl Paint<'_> {
         anchor: UiRect,
         close: WidgetAction,
         choices: Vec<Choice>,
-    ) {
+    ) -> UiRect {
         const ROW: f32 = 28.0;
         let pal = self.pal;
         self.hit(view, close, "");
@@ -338,6 +338,7 @@ impl Paint<'_> {
             self.write_in(text, choice.chosen, pal.text, &choice.label);
             self.hit(row, choice.action, "");
         }
+        r
     }
 
     pub fn check_box(

@@ -101,6 +101,7 @@ impl DocBuilder {
                             runs,
                             hyperlinks: Vec::new(),
                             passthrough: None,
+                            revision: kata_model::ParagraphRevision::default(),
                         },
                     }],
                 ))

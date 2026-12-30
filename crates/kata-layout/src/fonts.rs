@@ -6,10 +6,12 @@ use kata_primitives::{HalfPt, Twip};
 use serde::{Deserialize, Serialize};
 use skrifa::MetadataProvider;
 use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
 
 use crate::font_catalog::{
     CatalogFont, FONT_CATALOG, ScriptTag, download_catalog_font, kata_font_cache_dir,
 };
+use crate::geometry::Step;
 use crate::system_fonts::SystemFonts;
 
 /// Font ids from here on are positions in the list of installed fonts.
@@ -525,6 +527,59 @@ impl FontDatabase {
     /// Position of the font in [`Self::font_bytes`], which can be a collection.
     pub fn font_index(&self, id: FontId) -> u32 {
         self.get(id).map_or(0, |f| f.index)
+    }
+
+    /// The outline of a glyph with its origin at `(0, 0)`, in the unit `size` is given in.
+    pub fn glyph_outline(&self, id: FontId, glyph: u32, size: f64) -> Vec<Step> {
+        struct Pen(Vec<Step>, (f64, f64));
+        impl OutlinePen for Pen {
+            fn move_to(&mut self, x: f32, y: f32) {
+                self.1 = (f64::from(x), -f64::from(y));
+                self.0.push(Step::Move(self.1.0, self.1.1));
+            }
+            fn line_to(&mut self, x: f32, y: f32) {
+                self.1 = (f64::from(x), -f64::from(y));
+                self.0.push(Step::Line(self.1.0, self.1.1));
+            }
+            fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+                let (cx, cy) = (f64::from(cx), -f64::from(cy));
+                let to = (f64::from(x), -f64::from(y));
+                let near = |from: f64, control: f64| from + (control - from) * 2.0 / 3.0;
+                self.0.push(Step::Cubic([
+                    near(self.1.0, cx),
+                    near(self.1.1, cy),
+                    near(to.0, cx),
+                    near(to.1, cy),
+                    to.0,
+                    to.1,
+                ]));
+                self.1 = to;
+            }
+            fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+                self.1 = (f64::from(x), -f64::from(y));
+                let [ax, ay, bx, by] = [ax, -ay, bx, -by].map(f64::from);
+                self.0
+                    .push(Step::Cubic([ax, ay, bx, by, self.1.0, self.1.1]));
+            }
+            fn close(&mut self) {
+                self.0.push(Step::Close);
+            }
+        }
+        let mut pen = Pen(Vec::new(), (0.0, 0.0));
+        if let Some(loaded) = self.get(id)
+            && let Ok(font) = skrifa::FontRef::from_index(loaded.bytes.as_slice(), loaded.index)
+            && let Some(outline) = font.outline_glyphs().get(skrifa::GlyphId::new(glyph))
+        {
+            let how = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+            if outline.draw(how, &mut pen).is_err() {
+                return Vec::new();
+            }
+            let scale = size / f64::from(loaded.metrics.units_per_em.max(1));
+            for step in &mut pen.0 {
+                *step = step.map(|x, y| (x * scale, y * scale));
+            }
+        }
+        pen.0
     }
 
     fn glyph_id_in_font(loaded: &LoadedFont, ch: char) -> u32 {

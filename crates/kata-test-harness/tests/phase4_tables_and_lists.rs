@@ -67,8 +67,10 @@ fn tc_tbl_002_nested_tables_depth_3() {
             cant_split: false,
             height: None,
             cells: vec![TableCell::simple(p_c)],
+            ..TableRow::default()
         }],
         passthrough: None,
+        ..Table::default()
     };
 
     let p_b = doc.alloc_node_id();
@@ -96,8 +98,10 @@ fn tc_tbl_002_nested_tables_depth_3() {
             cant_split: false,
             height: None,
             cells: vec![cell_b],
+            ..TableRow::default()
         }],
         passthrough: None,
+        ..Table::default()
     };
 
     let p_a = doc.alloc_node_id();
@@ -125,8 +129,10 @@ fn tc_tbl_002_nested_tables_depth_3() {
             cant_split: false,
             height: None,
             cells: vec![cell_a],
+            ..TableRow::default()
         }],
         passthrough: None,
+        ..Table::default()
     };
 
     doc.apply(Transaction::new(

@@ -2,11 +2,11 @@ use kata_primitives::{Color, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{
-    BookmarkSpan, FloatingObject, HeaderFooterStory, HyperlinkSpan, InlineKind, NoteStory,
-    Paragraph, Run, SectionProps, Selection, Table,
+    BookmarkSpan, DocumentSettings, FloatingObject, HeaderFooterStory, HyperlinkSpan, InlineKind,
+    NoteStory, Paragraph, Run, SectionProps, Selection, Table,
 };
 use crate::numbering::NumberingRegistry;
-use crate::review::{Comment, MarkupDisplayMode, RunRevision};
+use crate::review::{Comment, MarkupDisplayMode, ParagraphRevision, RunRevision};
 use crate::style::{ParagraphProps, RunProps, StyleDef, Theme};
 use crate::table_style::TableStyleDef;
 
@@ -29,9 +29,19 @@ mod base64_bytes {
 /// Coalescing key allowing rapid sequential typing to group into a single logical Undo step.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CoalesceKey {
-    Typing { para: NodeId },
-    Backspace { para: NodeId },
-    RulerDrag { para: NodeId },
+    Typing {
+        para: NodeId,
+    },
+    Backspace {
+        para: NodeId,
+    },
+    RulerDrag {
+        para: NodeId,
+    },
+    /// One way of the eraser.
+    Erase {
+        way: u64,
+    },
 }
 
 /// Atomic, strictly invertible document mutations.
@@ -67,8 +77,21 @@ pub enum DocOp {
         comments: Vec<Comment>,
         drop_comments: Vec<u32>,
         hyperlinks: Vec<(NodeId, Vec<HyperlinkSpan>)>,
+        #[serde(default)]
+        revisions: Vec<(NodeId, ParagraphRevision)>,
         /// Paragraphs that were merged into another one, as they were.
         merged: Vec<Paragraph>,
+    },
+    /// Sets the tracked changes of a paragraph as a whole.
+    MarkParagraph {
+        para: NodeId,
+        revision: ParagraphRevision,
+    },
+    /// Sets the tracked change of a table row.
+    MarkRow {
+        table_id: NodeId,
+        row: usize,
+        revision: Option<RunRevision>,
     },
     InsertInline {
         para: NodeId,
@@ -106,6 +129,13 @@ pub enum DocOp {
         section_idx: usize,
         block_idx: usize,
     },
+    /// Moves blocks within a section; the first of them is at `to` afterwards.
+    MoveBlocks {
+        section_idx: usize,
+        from: usize,
+        len: usize,
+        to: usize,
+    },
     SetParagraphProps {
         para: NodeId,
         props: ParagraphProps,
@@ -127,7 +157,7 @@ pub enum DocOp {
         section_idx: usize,
     },
     UpsertStyle {
-        style: StyleDef,
+        style: Box<StyleDef>,
     },
     RemoveStyle {
         style_id: String,
@@ -137,6 +167,9 @@ pub enum DocOp {
     },
     SetPageColor {
         color: Option<Color>,
+    },
+    SetSettings {
+        settings: Box<DocumentSettings>,
     },
     UpsertBookmark {
         bookmark: BookmarkSpan,
@@ -176,9 +209,19 @@ pub enum DocOp {
         upsert_paragraphs: Vec<Paragraph>,
         remove_paragraphs: Vec<NodeId>,
     },
+    /// Puts tables into the document that lie in cells of others, or takes them out, with their
+    /// text. The table around them changes in the same step.
+    StoreTables {
+        tables: Vec<Table>,
+        paragraphs: Vec<Paragraph>,
+        remove_tables: Vec<NodeId>,
+        remove_paragraphs: Vec<NodeId>,
+    },
     UpsertFloat {
         float: FloatingObject,
         owned_paragraphs: Vec<Paragraph>,
+        #[serde(default)]
+        owned_tables: Vec<Table>,
     },
     RemoveFloat {
         id: u32,
@@ -233,6 +276,9 @@ pub enum DocOp {
     SetNumberingRegistry {
         numbering: NumberingRegistry,
     },
+    RemoveTableStyle {
+        style_id: String,
+    },
     UpsertTableStyle {
         style: TableStyleDef,
     },
@@ -255,6 +301,15 @@ pub struct Transaction {
     pub timestamp_ms: u64,
     /// Whether Track Changes records it.
     pub tracked: bool,
+    /// Whether it is something that a content control puts into itself.
+    #[serde(default)]
+    pub filling: bool,
+    /// Whether text goes beside a content control that starts or ends at its place.
+    #[serde(default)]
+    pub beside: bool,
+    /// The control that text at an edge goes into, when several of them meet there.
+    #[serde(default)]
+    pub within: Option<u32>,
     /// When it happened, for Track Changes.
     pub date: String,
 }
@@ -269,6 +324,9 @@ impl Transaction {
             coalesce_key: None,
             timestamp_ms: 0,
             tracked: true,
+            filling: false,
+            beside: false,
+            within: None,
             date: String::new(),
         }
     }

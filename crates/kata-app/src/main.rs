@@ -5,11 +5,13 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use kata_app::{run_export_pdf, run_inspect_layout, run_validate_docx};
-use kata_io::{mail_merge_combined, parse_csv_records, parse_json_records};
+use kata_io::read_recipient_lists;
 use kata_layout::LayoutEngine;
 use kata_model::Document;
 use kata_ooxml::{read_docx_file, write_docx_file};
 use kata_review::compare_documents;
+use kata_review::merge_document;
+use kata_ui::settings::UserSettings;
 use kata_ui::{AppController, run_desktop_app};
 
 #[derive(Parser)]
@@ -24,6 +26,9 @@ struct Cli {
 
     /// Optional `.docx` file to open in desktop GUI mode.
     file: Option<PathBuf>,
+    /// Opens a document that another window made and that has no file yet.
+    #[arg(long, hide = true, value_name = "FILE")]
+    untitled: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -166,17 +171,16 @@ fn main() -> ExitCode {
         }) => {
             let res = (|| -> Result<(), String> {
                 let tmpl = read_docx_file(&template).map_err(|e| e.to_string())?;
-                let raw = std::fs::read_to_string(&data).map_err(|e| e.to_string())?;
-                let records = if data
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                {
-                    parse_json_records(&raw).map_err(|e| e.to_string())?
-                } else {
-                    parse_csv_records(&raw)
-                };
-                let merged = mail_merge_combined(&tmpl, &records);
+                let lists = read_recipient_lists(&data).map_err(|e| e.to_string())?;
+                let mut how = tmpl.settings.merge.clone().unwrap_or_default();
+                let named = lists.iter().find(|l| l.name == how.table);
+                let list = named.or(lists.first()).map(|l| &l.list);
+                let list = list.ok_or("there is no list in the data file")?;
+                // What was left out by hand belongs to the list of the template.
+                how.left_out.clear();
+                let (rows, answers) = (list.chosen(&how), std::collections::BTreeMap::new());
+                let merged = merge_document(&tmpl, list, &how, rows, &answers);
+                let merged = merged.ok_or("nobody on the list takes part")?.document;
                 write_docx_file(&merged, &output).map_err(|e| e.to_string())
             })();
             match res {
@@ -217,7 +221,13 @@ fn main() -> ExitCode {
         }
         None => {
             let fonts = LayoutEngine::system_with_fallback();
-            let mut ctrl = AppController::new(Document::new_empty(), fonts);
+            let settings_path = UserSettings::default_path();
+            let settings = settings_path.as_deref().map(UserSettings::load);
+            let settings = settings.unwrap_or_default();
+            let mut doc = Document::new_empty();
+            settings.apply_to(&mut doc);
+            let mut ctrl = AppController::new(doc, fonts);
+            ctrl.use_settings(settings, settings_path);
             // A protected file asks for its password in the window.
             if let Some(path) = cli.file
                 && !ctrl.open_file_path(&path)
@@ -226,11 +236,14 @@ fn main() -> ExitCode {
                 eprintln!("{}", ctrl.status_message.unwrap_or_default());
                 return ExitCode::FAILURE;
             }
+            if let Some(path) = cli.untitled {
+                ctrl.open_untitled(&path);
+            }
             ctrl.maybe_auto_download_missing_scripts();
-            let recovery = kata_app::default_recovery_dir()
-                .and_then(|dir| kata_app::attach_recovery(&mut ctrl, &dir));
-            let keeper = recovery.map(|r| Box::new(r) as Box<dyn kata_ui::SessionKeeper>);
-            match run_desktop_app(ctrl, keeper) {
+            let keepers = kata_app::default_recovery_dir().map(kata_app::keepers);
+            let done = run_desktop_app(ctrl, keepers);
+            kata_io::close_system_clipboard();
+            match done {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("kata GUI error: {e}");

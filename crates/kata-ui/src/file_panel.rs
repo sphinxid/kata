@@ -19,15 +19,42 @@ pub enum FilePanelMode {
     ExportPdf,
     InsertPicture,
     LoadMailData,
+    /// A list of recipients that was typed in.
+    SaveMailData,
     /// Text from another document.
     InsertText,
     Compare,
     ChangePicture,
+    /// The picture of a content control.
+    ControlPicture,
+    /// A picture to fill a shape with.
+    ShapeFill,
+    /// The picture of the watermark dialog.
+    WatermarkPicture,
+    /// A document whose styles are taken over.
+    ImportStyles,
+    /// A file that becomes part of the document.
+    InsertObject,
+    /// An embedded file as one of its own.
+    SaveObject,
+    SaveTemplate,
+    /// The pages as pictures.
+    ExportImages,
 }
 
 /// Extension (`all` for every type in the list) and description.
 type FileType = (&'static str, &'static str);
 
+/// Files of every kind, whatever their name ends with.
+const ANY: &str = "any";
+const ANYTHING: &[FileType] = &[(ANY, "All Files (*.*)")];
+const OBJECTS: &[FileType] = &[
+    (ANY, "All Files (*.*)"),
+    ("xlsx", "Excel Workbook (*.xlsx)"),
+    ("docx", "Word Document (*.docx)"),
+    ("pptx", "PowerPoint Presentation (*.pptx)"),
+    ("pdf", "PDF (*.pdf)"),
+];
 const DOCUMENTS: &[FileType] = &[
     ("all", "All Documents"),
     ("docx", "Word Document (*.docx)"),
@@ -61,14 +88,29 @@ const PICTURES: &[FileType] = &[
 const DATA: &[FileType] = &[
     ("all", "All Data Files"),
     ("csv", "Comma-Separated Values (*.csv)"),
+    ("xlsx", "Excel Workbook (*.xlsx)"),
+    ("docx", "Word Document with a Table (*.docx)"),
+    ("vcf", "Address Book (*.vcf)"),
     ("json", "JSON (*.json)"),
+    ("tsv", "Text with Tabs (*.tsv)"),
 ];
+const LISTS: &[FileType] = &[("csv", "Comma-Separated Values (*.csv)")];
+const TEMPLATES: &[FileType] = &[("dotx", "Word Template (*.dotx)")];
+const PAGE_IMAGES: &[FileType] = &[("png", "PNG (*.png)"), ("jpg", "JPEG (*.jpg)")];
 const PDF: &[FileType] = &[("pdf", "PDF (*.pdf)")];
 
 impl FilePanelMode {
     /// Whether a new file is written, so that a name is needed.
     pub fn saves(self) -> bool {
-        matches!(self, Self::SaveDocument | Self::ExportPdf)
+        matches!(
+            self,
+            Self::SaveDocument
+                | Self::ExportPdf
+                | Self::SaveTemplate
+                | Self::ExportImages
+                | Self::SaveMailData
+                | Self::SaveObject
+        )
     }
 
     fn title(self) -> &'static str {
@@ -76,31 +118,56 @@ impl FilePanelMode {
             Self::OpenDocument => "Open",
             Self::SaveDocument => "Save As",
             Self::ExportPdf => "Export to PDF",
-            Self::InsertPicture => "Insert Picture",
+            Self::SaveTemplate => "Save as Template",
+            Self::ExportImages => "Export Pages as Pictures",
+            Self::InsertPicture | Self::ControlPicture => "Insert Picture",
             Self::InsertText => "Insert Text from File",
-            Self::Compare => "Compare with an Earlier Version",
+            Self::InsertObject => "Insert Object",
+            Self::SaveObject => "Save Object As",
+            Self::Compare => "Select a Document",
             Self::ChangePicture => "Change Picture",
+            Self::ShapeFill => "Fill with Picture",
+            Self::WatermarkPicture => "Select Picture",
+            Self::ImportStyles => "Import Styles from a Document",
             Self::LoadMailData => "Select Recipients",
+            Self::SaveMailData => "Save Address List",
         }
     }
 
     fn confirm_label(self) -> &'static str {
         match self {
-            Self::OpenDocument | Self::LoadMailData => "Open",
-            Self::SaveDocument => "Save",
-            Self::ExportPdf => "Export",
-            Self::InsertPicture | Self::InsertText | Self::ChangePicture => "Insert",
-            Self::Compare => "Compare",
+            Self::OpenDocument | Self::LoadMailData | Self::ImportStyles => "Open",
+            Self::SaveDocument | Self::SaveTemplate | Self::SaveMailData | Self::SaveObject => {
+                "Save"
+            }
+            Self::ExportPdf | Self::ExportImages => "Export",
+            Self::InsertPicture
+            | Self::InsertText
+            | Self::InsertObject
+            | Self::ChangePicture
+            | Self::ControlPicture
+            | Self::ShapeFill
+            | Self::WatermarkPicture => "Insert",
+            Self::Compare => "Select",
         }
     }
 
     pub fn types(self) -> &'static [FileType] {
         match self {
-            Self::OpenDocument | Self::InsertText | Self::Compare => DOCUMENTS,
+            Self::OpenDocument | Self::InsertText | Self::Compare | Self::ImportStyles => DOCUMENTS,
             Self::SaveDocument => SAVE_TYPES,
             Self::ExportPdf => PDF,
-            Self::InsertPicture | Self::ChangePicture => PICTURES,
+            Self::SaveTemplate => TEMPLATES,
+            Self::ExportImages => PAGE_IMAGES,
+            Self::InsertPicture
+            | Self::ChangePicture
+            | Self::ControlPicture
+            | Self::ShapeFill
+            | Self::WatermarkPicture => PICTURES,
+            Self::InsertObject => OBJECTS,
+            Self::SaveObject => ANYTHING,
             Self::LoadMailData => DATA,
+            Self::SaveMailData => LISTS,
         }
     }
 }
@@ -170,7 +237,7 @@ pub struct Place {
 pub struct FileBrowserState {
     pub mode: FilePanelMode,
     pub current_dir: PathBuf,
-    /// The name to save under. Not shown when a file is opened.
+    /// The name to save under, or the file to open.
     pub name: TextField,
     /// The chosen file type, see [`FilePanelMode::types`].
     pub selected_ext: String,
@@ -267,7 +334,7 @@ impl FileBrowserState {
             let ext = main_extension(&ext);
             self.mode.types().iter().any(|(e, _)| *e == ext)
         };
-        if extension(path).is_some_and(writable) {
+        if self.selected_ext == ANY || extension(path).is_some_and(writable) {
             return name.to_string();
         }
         with_format(path, &self.selected_ext).display().to_string()
@@ -277,7 +344,7 @@ impl FileBrowserState {
         self.selected_ext = ext.to_ascii_lowercase();
         self.types_open = false;
         self.error_msg = None;
-        if self.mode.saves() {
+        if self.mode.saves() && ext != ANY {
             let name = match self.name.text().trim() {
                 "" => "Document1",
                 name => name,
@@ -288,7 +355,15 @@ impl FileBrowserState {
         self.show_from_start();
     }
 
+    /// An empty name when a file is opened.
+    fn forget_name(&mut self) {
+        if !self.mode.saves() {
+            self.name = TextField::default();
+        }
+    }
+
     fn show_from_start(&mut self) {
+        self.forget_name();
         self.scroll_offset = 0;
         self.selected_entry = None;
         self.clicked = None;
@@ -347,7 +422,8 @@ impl FileBrowserState {
         let shown = |ext: &str| {
             let ext = main_extension(ext);
             let types = self.mode.types();
-            ext == self.selected_ext
+            self.selected_ext == ANY
+                || ext == self.selected_ext
                 || self.selected_ext == "all" && types.iter().any(|(e, _)| *e == ext)
         };
         let mut entries = Vec::new();
@@ -417,7 +493,9 @@ impl FileBrowserState {
         };
         self.selected_entry = Some(n);
         self.error_msg = None;
-        if self.mode.saves() && !entry.is_dir {
+        if entry.is_dir {
+            self.forget_name();
+        } else {
             let name = entry.name.clone();
             self.set_file_name(&name);
         }
@@ -454,7 +532,15 @@ impl FileBrowserState {
     pub fn target(&self) -> Option<PathBuf> {
         let selected = self.selected_entry.and_then(|n| self.entries.get(n));
         if !self.mode.saves() {
-            return selected.map(|e| e.path.clone());
+            let typed = self.name.text().trim();
+            if self.focus != BrowserFocus::Name && selected.is_some() || typed.is_empty() {
+                return selected.map(|e| e.path.clone());
+            }
+            let path = self.current_dir.join(at_home(typed));
+            // The end of the name can be left out.
+            let stem = |e: &&DirEntryItem| !e.is_dir && e.path.with_extension("") == path;
+            let short = self.entries.iter().find(stem).filter(|_| !path.exists());
+            return Some(short.map_or(path, |e| e.path.clone()));
         }
         if self.focus == BrowserFocus::List
             && let Some(folder) = selected.filter(|e| e.is_dir)
@@ -513,7 +599,7 @@ impl FileBrowserState {
             None
         } else if let Some(name) = &mut self.new_folder {
             Some((FieldId::FolderName, name))
-        } else if self.mode.saves() && self.focus == BrowserFocus::Name {
+        } else if self.focus == BrowserFocus::Name {
             Some((FieldId::FileName, &mut self.name))
         } else {
             None
@@ -532,6 +618,12 @@ impl FileBrowserState {
         }
         if time_ms.saturating_sub(self.typed.1) > 1000 {
             self.typed.0.clear();
+        }
+        // The start of a path goes to the name.
+        if self.typed.0.is_empty() && text.starts_with(['/', '~']) {
+            self.focus = BrowserFocus::Name;
+            self.name = TextField::new(text);
+            return;
         }
         self.typed.0.push_str(&text.to_lowercase());
         self.typed.1 = time_ms;
@@ -556,10 +648,7 @@ impl FileBrowserState {
 
     /// Goes to the next part of the dialog, as Tab does.
     fn next_focus(&mut self, back: bool) {
-        let mut parts = vec![BrowserFocus::Types, BrowserFocus::List];
-        if self.mode.saves() {
-            parts.insert(0, BrowserFocus::Name);
-        }
+        let parts = [BrowserFocus::Name, BrowserFocus::Types, BrowserFocus::List];
         let now = parts.iter().position(|p| *p == self.focus).unwrap_or(0);
         let step = if back { parts.len() - 1 } else { 1 };
         self.focus = parts[(now + step) % parts.len()];
@@ -785,8 +874,8 @@ pub(crate) struct BrowserLayout {
     header: UiRect,
     /// Rows that fit into the list.
     pub rows: usize,
-    /// Label and box of the name, when there is one, and of the type.
-    name: Option<UiRect>,
+    /// Boxes of the name and of the type.
+    name: UiRect,
     types: UiRect,
     foot: f32,
 }
@@ -796,7 +885,7 @@ const EDGE: f32 = 16.0;
 const LABEL: f32 = 96.0;
 
 impl BrowserLayout {
-    pub fn new(mode: FilePanelMode, vw: f32, vh: f32) -> Self {
+    pub fn new(vw: f32, vh: f32) -> Self {
         let w = (vw - 40.0).clamp(300.0, 920.0);
         let h = (vh - 40.0).clamp(230.0, 620.0);
         let window = UiRect::new(((vw - w) * 0.5).max(0.0), ((vh - h) * 0.5).max(0.0), w, h);
@@ -806,9 +895,8 @@ impl BrowserLayout {
         let foot = window.y + h - 46.0;
         let types = UiRect::new(left + LABEL, foot - 40.0, inner - LABEL, 30.0);
         let name = UiRect::new(types.x, types.y - 36.0, types.w, 30.0);
-        let name = mode.saves().then_some(name);
         let top = path.y + 38.0;
-        let bottom = name.unwrap_or(types).y - 12.0;
+        let bottom = name.y - 12.0;
         let side_w = if w >= 560.0 { 160.0 } else { 0.0 };
         let side = (side_w > 0.0).then(|| UiRect::new(left, top, side_w - 10.0, bottom - top));
         let list = UiRect::new(left + side_w, top, inner - side_w, bottom - top);
@@ -848,7 +936,7 @@ impl BrowserLayout {
 pub(crate) fn draw_file_browser(p: &mut Paint, fb: &FileBrowserState, vw: f32, vh: f32) {
     let pal = p.pal;
     let view = UiRect::new(0.0, 0.0, vw, vh);
-    let at = BrowserLayout::new(fb.mode, vw, vh);
+    let at = BrowserLayout::new(vw, vh);
     p.dim(view);
     p.window(at.window, fb.mode.title(), WidgetAction::FileBrowserCancel);
     draw_path(p, fb, at.path);
@@ -862,11 +950,9 @@ pub(crate) fn draw_file_browser(p: &mut Paint, fb: &FileBrowserState, vw: f32, v
         p.write_in(r, false, pal.text, text);
     };
     let editing = fb.question.is_none() && !fb.types_open && fb.new_folder.is_none();
-    if let Some(r) = at.name {
-        label(p, r, "File name:");
-        let focused = editing && fb.focus == BrowserFocus::Name;
-        p.field(r, FieldId::FileName, &fb.name, focused);
-    }
+    label(p, at.name, "File name:");
+    let focused = editing && fb.focus == BrowserFocus::Name;
+    p.field(at.name, FieldId::FileName, &fb.name, focused);
     let saves = fb.mode.saves();
     label(
         p,

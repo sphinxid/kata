@@ -1,8 +1,11 @@
 //! Every change to the document must be one undo step, must reach the recovery journal, and must
 //! leave the document editable.
 use kata_model::{Block, DocOp, DocPos, Document, Selection};
-use kata_primitives::{Color, NodeId, Twip};
-use kata_ui::{AppController, Modifiers, RibbonCommand, UiEvent, UiKey, WidgetAction};
+use kata_primitives::{Color, NodeId};
+use kata_ui::{
+    AppController, FormAction, FormKind, Modifiers, RibbonCommand, UiEvent, UiKey, WidgetAction,
+    WordCommand as C,
+};
 
 fn ctrl_key(ctrl: &mut AppController, key: char) {
     ctrl.handle_event(UiEvent::KeyDown {
@@ -120,12 +123,11 @@ fn table_edits() {
         ("delete column", WidgetAction::TableDeleteCol),
         ("column left", WidgetAction::TableInsertColLeft),
         ("column right", WidgetAction::TableInsertColRight),
-        ("merge row", WidgetAction::TableMergeRow),
         (
             "shade",
             WidgetAction::TableShadeCell(Some(Color::rgb(1, 2, 3))),
         ),
-        ("style", WidgetAction::TableApplyStyle("AccentBlue")),
+        ("style", WidgetAction::Word(C::TableStyle(30))),
         ("header row", WidgetAction::TableToggleHeaderRow),
         ("banded rows", WidgetAction::TableToggleBandedRows),
         (
@@ -133,10 +135,23 @@ fn table_edits() {
             WidgetAction::TableSetCellVAlign(kata_model::CellVerticalAlign::Center),
         ),
         (
-            "padding",
-            WidgetAction::TableSetCellPadding(kata_model::CellMargins::new(Twip(100), Twip(300))),
+            "autofit",
+            WidgetAction::Word(C::AutoFit(kata_model::TableAutoFit::Contents)),
         ),
-        ("autofit", WidgetAction::TableAutoFit),
+        ("turned text", WidgetAction::Word(C::TurnCellText)),
+        (
+            "all borders",
+            WidgetAction::Word(C::CellLines(kata_ui::CellLines::All)),
+        ),
+        (
+            "cells left",
+            WidgetAction::Word(C::DeleteCells(kata_ui::DeleteCells::ShiftLeft)),
+        ),
+        (
+            "cells up",
+            WidgetAction::Word(C::DeleteCells(kata_ui::DeleteCells::ShiftUp)),
+        ),
+        ("quick table inside", WidgetAction::Word(C::QuickTable(1))),
     ] {
         let (mut ctrl, table) = table_doc();
         caret_in(&mut ctrl, table, 1, 1);
@@ -148,14 +163,19 @@ fn table_edits() {
 fn merged_cells_split_and_columns_follow_the_grid() {
     let (mut ctrl, table) = table_doc();
     caret_in(&mut ctrl, table, 1, 0);
-    act(WidgetAction::TableMergeRow)(&mut ctrl);
+    act(WidgetAction::Word(C::SelectRow))(&mut ctrl);
+    act(WidgetAction::Word(C::MergeCells))(&mut ctrl);
     caret_in(&mut ctrl, table, 1, 0);
-    check("split", &mut ctrl, act(WidgetAction::TableSplitCell));
+    check("split", &mut ctrl, |ctrl| {
+        act(WidgetAction::OpenForm(FormKind::SplitCells))(ctrl);
+        act(WidgetAction::Form(Box::new(FormAction::Ok)))(ctrl);
+    });
 
     // A new column in the middle widens a merged cell instead of cutting through it.
     let (mut ctrl, table) = table_doc();
     caret_in(&mut ctrl, table, 1, 0);
-    act(WidgetAction::TableMergeRow)(&mut ctrl);
+    act(WidgetAction::Word(C::SelectRow))(&mut ctrl);
+    act(WidgetAction::Word(C::MergeCells))(&mut ctrl);
     caret_in(&mut ctrl, table, 0, 1);
     check(
         "column through merge",
@@ -366,6 +386,37 @@ mod crash {
         let (recovered, _session) = open(&mine);
         assert_eq!(content(&recovered.doc), content(&ctrl.doc));
         assert_eq!(recovered.current_file.as_deref(), Some(mine.as_path()));
+    }
+
+    #[test]
+    fn other_lost_work_can_be_chosen_from_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        for text in ["older", "newer"] {
+            let mut ctrl = AppController::new_blank_deterministic();
+            let mut session = RecoverySession::start(root.path()).unwrap();
+            type_text(&mut ctrl, text);
+            session.sync(&mut ctrl);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut next = AppController::new_blank_deterministic();
+        let mut session = attach_recovery(&mut next, root.path()).unwrap();
+        let text = |c: &AppController| {
+            let first = c.doc.first_paragraph_id();
+            c.doc.paragraph(first).unwrap().plain_text()
+        };
+        assert_eq!(text(&next), "newer");
+        assert_eq!(next.lost_work.len(), 1);
+        next.dirty_since_save = false;
+        session.sync(&mut next);
+        next.lost_request = Some(kata_ui::LostRequest::Recover(
+            next.lost_work[0].folder.clone(),
+        ));
+        session.sync(&mut next);
+        assert_eq!(text(&next), "older");
+        assert!(next.dirty_since_save && next.lost_work.is_empty());
+        next.dirty_since_save = false;
+        session.sync(&mut next);
+        assert!(find_abandoned(root.path()).is_empty());
     }
 
     #[test]

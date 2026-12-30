@@ -1,13 +1,14 @@
 //! The Print page: which pages are printed and how, and what the preview shows.
 
-use kata_io::{MergeRecord, PrintPaper, Sides, export_pdf_bytes, import_pdf_bytes};
+use kata_io::{PrintPaper, Sides, export_pdf_bytes, import_pdf_bytes};
 use kata_model::{DocPos, Document, Selection};
 use kata_render::{CpuPageRenderer, UiDrawCmd};
 use kata_ui::print_panel::parse_pages;
 use kata_ui::widgets::{BackstageSection, build_word_ui_frame};
 use kata_ui::{
-    AppController, FieldId, InlineModalKind, ModalDialogKind, Modifiers, PrintAction, PrintList,
-    PrintPages, PrintPanel, RibbonCommand, UiEvent, UiKey, WidgetAction, WordCommand,
+    AppController, FieldId, FormAction, FormKind, InlineModalKind, ModalDialogKind, Modifiers,
+    PrintAction, PrintList, PrintPages, PrintPanel, RibbonCommand, UiEvent, UiKey, WidgetAction,
+    WordCommand,
 };
 
 fn act(ctrl: &mut AppController, action: WidgetAction) {
@@ -281,14 +282,20 @@ fn markup_is_printed_only_if_wanted() {
 #[test]
 fn merged_letters_can_be_printed() {
     let mut ctrl = document(&["one"]);
-    act(&mut ctrl, WidgetAction::Word(WordCommand::PrintMerged));
+    act(
+        &mut ctrl,
+        WidgetAction::Word(WordCommand::Form(FormKind::FinishMerge { print: true })),
+    );
     assert_eq!(ctrl.modal_dialog, Some(ModalDialogKind::Problem));
     act(&mut ctrl, WidgetAction::CloseModalDialog);
     act(&mut ctrl, WidgetAction::MailInsertField("Name".into()));
-    let name = |n: &str| MergeRecord::from([("Name".to_string(), n.to_string())]);
-    ctrl.mail_merge_records = vec![name("Ada"), name("Grace")];
+    ctrl.mail.list = kata_io::parse_csv_list("Name\nAda\nGrace");
     let before = ctrl.doc.clone();
-    act(&mut ctrl, WidgetAction::Word(WordCommand::PrintMerged));
+    act(
+        &mut ctrl,
+        WidgetAction::Word(WordCommand::Form(FormKind::FinishMerge { print: true })),
+    );
+    act(&mut ctrl, WidgetAction::Form(Box::new(FormAction::Ok)));
     let pages = printed(&ctrl);
     assert_eq!(pages.len(), 2);
     assert!(

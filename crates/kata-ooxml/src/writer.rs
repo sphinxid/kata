@@ -4,24 +4,29 @@ use std::fmt::Write as FmtWrite;
 use std::io::{Cursor, Write};
 
 use kata_model::{
-    Alignment, Block, ColorValue, ContentsLine, Document, FloatContent, FontRef, InlineKind,
-    LineNumberRestart, LineSpacing, NumFmt, Orientation, Paragraph, ParagraphProps, RevisionKind,
-    Run, RunProps, SectionBreakType, SectionProps, StyleKind, TabAlignment, TabLeader, Table,
-    Theme, ThemeColorSlot, ThemeFontSlot, ToggleProp, UnderlineStyle, VerticalAlign,
+    Alignment, Block, BookmarkSpan, ColorValue, ContentsLine, ControlLevel, Document, EVERYONE,
+    Editing, EmphasisMark, FieldCode, FloatingObject, FontRef, InlineKind, LineNumberRestart,
+    LineSpacing, NoteNumbering, NoteRestart, NumFmt, Orientation, PageTextDirection,
+    PageVerticalAlign, Paragraph, ParagraphProps, Protection, RevisionKind, Run, RunProps,
+    SectionBreakType, SectionProps, StyleKind, TabAlignment, TabLeader, Table, Theme,
+    ThemeColorSlot, ThemeFontSlot, ToggleProp, VerticalAlign,
 };
-use kata_primitives::Color;
+use kata_primitives::{Color, HalfPt};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::OoxmlError;
+use crate::control_xml::{Around, inline_places, write_at};
 use crate::drawing::{
-    DRAWING_NAMESPACES, MediaParts, Picture, WriteCtx, content_type_for_extension, write_float,
+    DRAWING_NAMESPACES, MediaParts, Picture, WriteCtx, content_type_for_extension, write_floats,
     write_inline_picture,
 };
+use crate::graphic_parts::GraphicParts;
 use crate::math_xml::{M_NS, write_omml};
+use crate::shape_xml::write_text_effects;
 use crate::stories::{Stories, separator_ids};
 use crate::tables::{
-    write_cell_props, write_page_borders, write_paragraph_borders, write_shading,
+    write_cell_props, write_page_borders, write_paragraph_borders, write_row_props, write_shading,
     write_table_props, write_table_styles,
 };
 
@@ -57,7 +62,9 @@ pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
     let rid_styles = alloc_rid(&mut used_rids);
     let rid_settings = alloc_rid(&mut used_rids);
     let rid_theme = alloc_rid(&mut used_rids);
-    let has_numbering = doc.paragraphs.values().any(|p| p.props.list_ref.is_some());
+    let in_text = doc.paragraphs.values().any(|p| p.props.list_ref.is_some());
+    let mut styles = doc.styles.styles.values();
+    let has_numbering = in_text || styles.any(|s| s.ppr.list_ref.is_some());
     let rid_numbering = has_numbering.then(|| alloc_rid(&mut used_rids));
     let rid_comments = (!doc.comments.is_empty()).then(|| alloc_rid(&mut used_rids));
     let rid_comments_ext = (!doc.comments.is_empty()).then(|| alloc_rid(&mut used_rids));
@@ -76,12 +83,19 @@ pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
     }
 
     let media = MediaParts::assign(doc, true, || alloc_rid(&mut used_rids));
-    let ctx = WriteCtx::new(link_rids, media);
+    let graphics = GraphicParts::new(doc, used_rids.clone());
+    let mut ctx = WriteCtx::new(link_rids, media, graphics);
+    ctx.hints = crate::control_xml::glossary(doc).0;
     let story_media = MediaParts::assign(doc, false, || alloc_rid(&mut used_rids));
     let stories = Stories::build(doc, &ctx.for_stories(story_media), || {
         alloc_rid(&mut used_rids)
     });
+    ctx.graphics
+        .start_part(&doc.passthrough.extra_document_rels);
     let document_xml = serialize_document_xml(doc, &ctx, &stories);
+    let story_xml: String = stories.parts.iter().map(|p| p.xml.as_str()).collect();
+    let unused = crate::graphic_parts::unused(doc, &document_xml, &story_xml);
+    let around = crate::doc_parts::Extra::of(doc);
     let styles_xml = serialize_styles_xml(doc);
     let settings_xml = serialize_settings_xml(doc);
     let theme_xml = serialize_theme_xml(doc);
@@ -107,6 +121,9 @@ pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
             "commentsExtended.xml",
         ));
     }
+    for (kind, target) in &around.document_rels {
+        extra_rels.push((alloc_rid(&mut used_rids), kind, target));
+    }
     let story_types: Vec<String> = stories
         .parts
         .iter()
@@ -114,6 +131,10 @@ pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
         .collect();
     for (part, rel_type) in stories.parts.iter().zip(&story_types) {
         extra_rels.push((part.rid.clone(), rel_type, &part.name));
+    }
+    let own_rels = ctx.graphics.rels.take();
+    for (rid, kind, target) in &own_rels {
+        extra_rels.push((rid.clone(), kind, target));
     }
     let doc_rels_xml = serialize_document_rels(
         doc,
@@ -123,14 +144,17 @@ pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
         &hyperlink_rels,
         &ctx.media.new_rels,
         &extra_rels,
+        &unused.rels,
     );
-    let pkg_rels_xml = serialize_package_rels(doc);
+    let pkg_rels_xml = serialize_package_rels(doc, &around.package_rels);
     let content_types_xml = serialize_content_types(
         doc,
         &ctx.media,
         has_numbering,
         !doc.comments.is_empty(),
         &stories,
+        &format!("{}{}", around.content_types, ctx.graphics.content_types()),
+        &unused.parts,
     );
 
     {
@@ -183,9 +207,17 @@ pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
         }
 
         // Tier-3 Passthrough: copy untouched OPC parts verbatim byte-for-byte!
-        for (part_path, part_bytes) in &doc.passthrough.untouched_parts {
+        let kept = doc.passthrough.untouched_parts.iter();
+        let kept = kept
+            .filter(|(name, _)| !around.parts.contains_key(*name) && !unused.parts.contains(*name));
+        for (part_path, part_bytes) in kept.chain(&around.parts) {
             zip.start_file(part_path, opts)?;
             zip.write_all(part_bytes)?;
+        }
+
+        for (part_path, part_bytes) in ctx.graphics.take_parts() {
+            zip.start_file(part_path, opts)?;
+            zip.write_all(&part_bytes)?;
         }
 
         zip.finish()?;
@@ -215,6 +247,8 @@ fn serialize_content_types(
     has_numbering: bool,
     has_comments: bool,
     stories: &Stories,
+    around: &str,
+    unused: &BTreeSet<String>,
 ) -> String {
     let mut s = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -271,14 +305,19 @@ fn serialize_content_types(
             );
         }
     }
-    for extra in extras {
+    let gone = |extra: &&String| {
+        let mut parts = unused.iter();
+        parts.any(|part| extra.contains(&format!("\"/{part}\"")))
+    };
+    for extra in extras.iter().filter(|e| !gone(e)) {
         let _ = writeln!(s, "  {extra}");
     }
+    s.push_str(around);
     s.push_str("</Types>\n");
     s
 }
 
-fn serialize_package_rels(doc: &Document) -> String {
+fn serialize_package_rels(doc: &Document, around: &str) -> String {
     let mut s = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -288,10 +327,12 @@ fn serialize_package_rels(doc: &Document) -> String {
     for extra in &doc.passthrough.extra_package_rels {
         let _ = writeln!(s, "  {extra}");
     }
+    s.push_str(around);
     s.push_str("</Relationships>\n");
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serialize_document_rels(
     doc: &Document,
     rid_styles: &str,
@@ -300,6 +341,7 @@ fn serialize_document_rels(
     hyperlink_rels: &[(String, String)],
     image_rels: &[(String, String)],
     extra_modeled_rels: &[(String, &str, &str)],
+    unused: &BTreeSet<String>,
 ) -> String {
     let mut s = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -338,7 +380,8 @@ fn serialize_document_rels(
             xml_escape(target)
         );
     }
-    for rel in &doc.passthrough.extra_document_rels {
+    let kept = doc.passthrough.extra_document_rels.iter();
+    for rel in kept.filter(|r| !unused.contains(&r.id)) {
         if let Some(mode) = &rel.target_mode {
             let _ = writeln!(
                 s,
@@ -373,15 +416,19 @@ fn serialize_document_xml(doc: &Document, ctx: &WriteCtx, stories: &Stories) -> 
     }
     s.push_str("<w:body>\n");
 
+    let all: Vec<Block> = doc.sections.iter().flat_map(|s| s.blocks.clone()).collect();
+    let around = Around::blocks(doc, &all, ctx);
+    let mut place = 0;
     let sec_count = doc.sections.len();
     for (sec_idx, sec) in doc.sections.iter().enumerate() {
         let refs = stories.section_refs.get(sec_idx).map_or("", String::as_str);
         let mut sect_pr = String::new();
-        write_sect_pr(&sec.props, refs, &doc.theme, &mut sect_pr);
+        write_sect_pr(&sec.props, refs, doc, &mut sect_pr);
         let is_last_section = sec_idx + 1 == sec_count;
         let blk_count = sec.blocks.len();
         for (blk_idx, blk) in sec.blocks.iter().enumerate() {
             let is_last_block = blk_idx + 1 == blk_count;
+            around.open(place, doc, ctx, &mut s);
             match blk {
                 Block::Paragraph(pid) => {
                     if let Some(p) = doc.paragraphs.get(pid) {
@@ -401,11 +448,13 @@ fn serialize_document_xml(doc: &Document, ctx: &WriteCtx, stories: &Stories) -> 
                             s.push_str("<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>\n");
                         }
                     }
+                    around.close(place, &mut s);
                 }
                 Block::Table(tid) => {
                     if let Some(tbl) = doc.tables.get(tid) {
                         write_table(doc, tbl, ctx, &mut s);
                     }
+                    around.close(place, &mut s);
                     // The section break belongs to a paragraph, and the body ends with one.
                     if is_last_block {
                         s.push_str("<w:p>");
@@ -416,6 +465,7 @@ fn serialize_document_xml(doc: &Document, ctx: &WriteCtx, stories: &Stories) -> 
                     }
                 }
             }
+            place += 1;
         }
         if is_last_section {
             s.push_str(&sect_pr);
@@ -440,9 +490,17 @@ fn contents_field(doc: &Document, blocks: &[Block], at: usize) -> (Option<String
     let Some(here) = line(at) else {
         return (None, false);
     };
-    let goes_on = |i: usize| line(i).is_some_and(|l| l.same_list(here));
-    let is_first = !at.checked_sub(1).is_some_and(goes_on);
+    let own = |i: usize| paragraph(i).and_then(|p| p.props.list_code.as_deref());
+    let goes_on = |i: usize| line(i).is_some_and(|l| l.same_list(here)) && own(i).is_none();
+    let is_first = own(at).is_some()
+        || !at
+            .checked_sub(1)
+            .and_then(line)
+            .is_some_and(|l| l.same_list(here));
     let code = is_first.then(|| match here {
+        _ if own(at).is_some() => own(at).unwrap_or_default().to_string(),
+        ContentsLine::Authority => r#"TOA \h \c "1" \p"#.to_string(),
+        ContentsLine::Source => "BIBLIOGRAPHY".to_string(),
         ContentsLine::Index => r#"INDEX \e ", " \c "1""#.to_string(),
         ContentsLine::Caption => {
             let text = paragraph(at).map(Paragraph::visible_text);
@@ -471,43 +529,46 @@ fn write_paragraph(
     out: &mut String,
 ) {
     out.push_str("<w:p>");
-    let has_ppr = p.props != ParagraphProps::default() || embedded_sect.is_some();
+    let has_ppr =
+        p.props != ParagraphProps::default() || embedded_sect.is_some() || !p.revision.is_empty();
     if has_ppr {
         out.push_str("<w:pPr>");
         write_ppr_inner(&p.props, &doc.theme, out);
-        if let Some(mark) = p.props.rpr_mark.as_ref().filter(|m| !m.is_empty()) {
+        let mark = p.props.rpr_mark.as_ref().filter(|m| !m.is_empty());
+        if mark.is_some() || p.revision.mark.is_some() {
             out.push_str("<w:rPr>");
-            write_rpr_inner(mark, &doc.theme, out);
+            out.push_str(&p.revision.mark.as_ref().map_or(String::new(), mark_xml));
+            if let Some(mark) = mark {
+                write_rpr_inner(mark, &doc.theme, out);
+            }
             out.push_str("</w:rPr>");
         }
         out.push_str(embedded_sect.unwrap_or(""));
+        if let Some(before) = &p.revision.before {
+            let _ = write!(out, "<w:pPrChange {}><w:pPr>", revision_attrs(&before.0));
+            write_ppr_inner(&before.1, &doc.theme, out);
+            out.push_str("</w:pPr></w:pPrChange>");
+        }
         out.push_str("</w:pPr>");
     }
     if let Some(lead) = ctx.take_paragraph_lead() {
         out.push_str(&lead);
     }
 
-    for fl in doc.floats.values().filter(|fl| fl.anchor_para == p.id) {
-        let write_content = |out: &mut String| {
-            if let FloatContent::TextBox { blocks, .. } = &fl.content {
-                write_blocks(doc, blocks, ctx, out);
-            }
-        };
-        write_float(ctx, doc, fl, write_content, out);
-    }
+    let write_text = |fl: &FloatingObject, out: &mut String| {
+        write_blocks(doc, fl.blocks(), ctx, out);
+    };
+    write_floats(ctx, doc, p.id, &write_text, out);
 
     // Emit bookmark starts/ends anchored at offset 0 or within runs
-    let mut bm_starts: BTreeMap<usize, Vec<(u32, &str)>> = BTreeMap::new();
-    let mut bm_ends: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    for bm in doc.bookmarks.values() {
+    let mut bm_starts: BTreeMap<usize, Vec<&BookmarkSpan>> = BTreeMap::new();
+    let mut bm_ends: BTreeMap<usize, Vec<&BookmarkSpan>> = BTreeMap::new();
+    for bm in doc.bookmarks.values().filter(|b| b.control.is_none()) {
         if bm.start_para == p.id {
-            bm_starts
-                .entry(bm.start_offset)
-                .or_default()
-                .push((bm.id, bm.name.as_str()));
+            bm_starts.entry(bm.start_offset).or_default().push(bm);
         }
         if bm.end_para == p.id {
-            bm_ends.entry(bm.end_offset).or_default().push(bm.id);
+            bm_ends.entry(bm.end_offset).or_default().push(bm);
         }
     }
 
@@ -526,6 +587,7 @@ fn write_paragraph(
     let mut cursor = 0_usize;
     let mut active_link: Option<u32> = None;
 
+    let controls = inline_places(doc, ctx, p.id);
     // Links, bookmarks and comments can only start and end between runs.
     let boundaries: BTreeSet<usize> = p
         .hyperlinks
@@ -535,10 +597,17 @@ fn write_paragraph(
         .chain(bm_ends.keys().copied())
         .chain(cm_starts.keys().copied())
         .chain(cm_ends.keys().copied())
+        .chain(controls.iter().copied())
         .collect();
 
     for run in &split_runs(&p.runs, &boundaries) {
+        // Elements cannot overlap, so a link ends before a control does and goes on after it.
+        if controls.contains(&cursor) && active_link.take().is_some() {
+            out.push_str("</w:hyperlink>");
+        }
         emit_bookmark_markers(cursor, &mut bm_starts, &mut bm_ends, out);
+        write_at(doc, ctx, p.id, cursor, true, out);
+        write_at(doc, ctx, p.id, cursor, false, out);
         if let Some(ids) = cm_ends.remove(&cursor) {
             for cid in ids {
                 write_comment_end(cid, out);
@@ -560,7 +629,10 @@ fn write_paragraph(
         }
         // Open hyperlink if starting here
         if active_link.is_none()
-            && let Some(link) = p.hyperlinks.iter().find(|h| h.start_offset == cursor)
+            && let Some(link) = p
+                .hyperlinks
+                .iter()
+                .find(|h| (h.start_offset..h.end_offset).contains(&cursor))
         {
             if let Some(anchor) = link.target.strip_prefix('#') {
                 let _ = write!(out, r#"<w:hyperlink w:anchor="{}""#, xml_escape(anchor));
@@ -576,29 +648,32 @@ fn write_paragraph(
             active_link = Some(link.id);
         }
 
-        write_run(ctx, run, &doc.theme, out);
+        // Word knows citations by the control around them.
+        let is_citation = matches!(&run.content, InlineKind::Field { code, .. }
+            if FieldCode::parse(code).name == "CITATION");
+        if is_citation {
+            out.push_str("<w:sdt><w:sdtPr><w:citation/></w:sdtPr><w:sdtContent>");
+        }
+        write_run(doc, ctx, run, out);
+        if is_citation {
+            out.push_str("</w:sdtContent></w:sdt>");
+        }
         cursor += run.logical_len();
     }
 
     if active_link.is_some() {
         out.push_str("</w:hyperlink>");
     }
+    write_at(doc, ctx, p.id, cursor, true, out);
+    write_at(doc, ctx, p.id, cursor, false, out);
     emit_bookmark_markers(cursor, &mut bm_starts, &mut bm_ends, out);
 
     // Emit any remaining bookmarks anchored at or beyond cursor
-    for (_, starts) in bm_starts {
-        for (id, name) in starts {
-            let _ = write!(
-                out,
-                r#"<w:bookmarkStart w:id="{id}" w:name="{}"/>"#,
-                xml_escape(name)
-            );
-        }
+    for mark in bm_starts.into_values().flatten() {
+        write_mark_start(mark, out);
     }
-    for (_, ends) in bm_ends {
-        for id in ends {
-            let _ = write!(out, r#"<w:bookmarkEnd w:id="{id}"/>"#);
-        }
+    for mark in bm_ends.into_values().flatten() {
+        write_mark_end(mark, out);
     }
     for (_, ids) in cm_starts {
         for cid in ids {
@@ -624,7 +699,9 @@ fn write_paragraph(
 /// Content of a cell, text box, header, footer or note.
 pub(crate) fn write_blocks(doc: &Document, blocks: &[Block], ctx: &WriteCtx, out: &mut String) {
     let mut ends_with_paragraph = false;
-    for blk in blocks {
+    let around = Around::blocks(doc, blocks, ctx);
+    for (n, blk) in blocks.iter().enumerate() {
+        around.open(n, doc, ctx, out);
         match blk {
             Block::Paragraph(pid) => {
                 if let Some(p) = doc.paragraphs.get(pid) {
@@ -639,6 +716,7 @@ pub(crate) fn write_blocks(doc: &Document, blocks: &[Block], ctx: &WriteCtx, out
                 }
             }
         }
+        around.close(n, out);
     }
     // Word rejects such content unless it ends with a paragraph.
     if !ends_with_paragraph {
@@ -688,25 +766,54 @@ fn write_comment_end(id: u32, out: &mut String) {
     );
 }
 
+fn write_mark_start(mark: &BookmarkSpan, out: &mut String) {
+    let id = mark.id;
+    let _ = match mark.editors.as_deref() {
+        None => write!(
+            out,
+            r#"<w:bookmarkStart w:id="{id}" w:name="{}"/>"#,
+            xml_escape(&mark.name)
+        ),
+        Some(
+            group @ (EVERYONE | "administrators" | "contributors" | "editors" | "owners"
+            | "current"),
+        ) => {
+            write!(out, r#"<w:permStart w:id="{id}" w:edGrp="{group}"/>"#)
+        }
+        Some(person) => write!(
+            out,
+            r#"<w:permStart w:id="{id}" w:ed="{}"/>"#,
+            xml_escape(person)
+        ),
+    };
+}
+
+fn write_mark_end(mark: &BookmarkSpan, out: &mut String) {
+    let tag = if mark.editors.is_some() {
+        "permEnd"
+    } else {
+        "bookmarkEnd"
+    };
+    let _ = write!(out, r#"<w:{tag} w:id="{}"/>"#, mark.id);
+}
+
 fn emit_bookmark_markers(
     offset: usize,
-    starts: &mut BTreeMap<usize, Vec<(u32, &str)>>,
-    ends: &mut BTreeMap<usize, Vec<u32>>,
+    starts: &mut BTreeMap<usize, Vec<&BookmarkSpan>>,
+    ends: &mut BTreeMap<usize, Vec<&BookmarkSpan>>,
     out: &mut String,
 ) {
-    if let Some(list) = ends.remove(&offset) {
-        for id in list {
-            let _ = write!(out, r#"<w:bookmarkEnd w:id="{id}"/>"#);
-        }
+    // Something empty starts and ends here.
+    let empty = |m: &BookmarkSpan| (m.start_para, m.start_offset) == (m.end_para, m.end_offset);
+    let ending = ends.remove(&offset).unwrap_or_default();
+    for mark in ending.iter().filter(|m| !empty(m)) {
+        write_mark_end(mark, out);
     }
-    if let Some(list) = starts.remove(&offset) {
-        for (id, name) in list {
-            let _ = write!(
-                out,
-                r#"<w:bookmarkStart w:id="{id}" w:name="{}"/>"#,
-                xml_escape(name)
-            );
-        }
+    for mark in starts.remove(&offset).unwrap_or_default() {
+        write_mark_start(mark, out);
+    }
+    for mark in ending.iter().filter(|m| empty(m)) {
+        write_mark_end(mark, out);
     }
 }
 
@@ -718,34 +825,74 @@ fn write_table(doc: &Document, tbl: &Table, ctx: &WriteCtx, out: &mut String) {
         let _ = write!(out, r#"<w:gridCol w:w="{}"/>"#, col.0);
     }
     out.push_str("</w:tblGrid>");
-    for row in &tbl.rows {
+    let rows = Around::find(doc, ctx, |mark, control| {
+        let fits = control.level == ControlLevel::Rows;
+        fits.then(|| doc.rows_marked(tbl, mark)).flatten()
+    });
+    for (n, row) in tbl.rows.iter().enumerate() {
+        rows.open(n, doc, ctx, out);
         out.push_str("<w:tr>");
-        if row.is_header || row.cant_split || row.height.is_some() {
-            out.push_str("<w:trPr>");
-            if row.cant_split {
-                out.push_str("<w:cantSplit/>");
-            }
-            if let Some(h) = row.height {
-                let _ = write!(out, r#"<w:trHeight w:val="{}" w:hRule="atLeast"/>"#, h.0);
-            }
-            if row.is_header {
-                out.push_str("<w:tblHeader/>");
-            }
-            out.push_str("</w:trPr>");
-        }
+        write_row_props(row, out);
         let mut col = 0_usize;
         for cell in &row.cells {
             let next = col + usize::from(cell.grid_span.max(1));
             let columns = tbl.grid_cols.get(col..next).unwrap_or(&[]);
             col = next;
+            if cell.spacer {
+                continue;
+            }
+            let around = Around::find(doc, ctx, |mark, control| {
+                let edges = doc.edges(&cell.blocks);
+                (control.level == ControlLevel::Cells
+                    && edges == Some((mark.start_para, mark.end_para)))
+                .then_some((0, 0))
+            });
+            around.open(0, doc, ctx, out);
             out.push_str("<w:tc>");
             write_cell_props(cell, columns, &doc.theme, out);
             write_blocks(doc, &cell.blocks, ctx, out);
             out.push_str("</w:tc>");
+            around.close(0, out);
         }
         out.push_str("</w:tr>");
+        rows.close(n, out);
     }
     out.push_str("</w:tbl>\n");
+}
+
+/// The element that says that the end of a paragraph or a row was added or deleted.
+pub(crate) fn mark_xml(revision: &kata_model::RunRevision) -> String {
+    let mut out = String::new();
+    for r in outermost_first(revision) {
+        let _ = write!(out, "<w:{} {}/>", change_tag(r), revision_attrs(&r.meta));
+    }
+    out
+}
+
+/// Insertions and deletions, the earliest first.
+fn outermost_first(revision: &kata_model::RunRevision) -> Vec<&kata_model::RunRevision> {
+    let mut all: Vec<_> = revision.layers().collect();
+    all.retain(|r| r.kind != RevisionKind::FormatChange);
+    all.reverse();
+    all
+}
+
+/// The tags around text or objects that somebody inserted or deleted.
+pub(crate) fn change_tags(revision: Option<&kata_model::RunRevision>) -> (String, String) {
+    let (mut open, mut close) = (String::new(), String::new());
+    for r in revision.map(outermost_first).unwrap_or_default() {
+        let tag = change_tag(r);
+        let _ = write!(open, "<w:{tag} {}>", revision_attrs(&r.meta));
+        close.insert_str(0, &format!("</w:{tag}>"));
+    }
+    (open, close)
+}
+fn change_tag(revision: &kata_model::RunRevision) -> &'static str {
+    if revision.kind == RevisionKind::Delete {
+        "del"
+    } else {
+        "ins"
+    }
 }
 
 fn revision_attrs(meta: &kata_model::RevisionMeta) -> String {
@@ -761,34 +908,170 @@ fn revision_attrs(meta: &kata_model::RevisionMeta) -> String {
     out
 }
 
-fn write_run(ctx: &WriteCtx, run: &Run, theme: &Theme, out: &mut String) {
-    if let InlineKind::Math { expr, display } = &run.content {
-        write_omml(expr, *display, out);
-        return;
+/// The code of a field with those inside of it, up to the start of the next run.
+fn field_code(code: &str, tag: &str, open: &str) -> String {
+    use kata_model::field::{Piece, pieces};
+    let mut out = String::new();
+    for (n, piece) in pieces(code.trim()).into_iter().enumerate() {
+        let _ = match piece {
+            Piece::Text(text) => write!(
+                out,
+                r#"<{tag} xml:space="preserve">{}{} </{tag}></w:r>{open}"#,
+                if n == 0 { " " } else { "" },
+                xml_escape(text)
+            ),
+            Piece::Start => write!(out, r#"<w:fldChar w:fldCharType="begin"/></w:r>{open}"#),
+            Piece::End => write!(out, r#"<w:fldChar w:fldCharType="end"/></w:r>{open}"#),
+        };
     }
-    let mut wrapped_tag: Option<&str> = None;
-    let is_del = run
-        .revision
-        .as_ref()
-        .is_some_and(|r| r.kind == RevisionKind::Delete);
-    if let Some(rev) = &run.revision {
-        match rev.kind {
-            RevisionKind::Insert => {
-                let _ = write!(out, "<w:ins {}>", revision_attrs(&rev.meta));
-                wrapped_tag = Some("</w:ins>");
-            }
-            RevisionKind::Delete => {
-                let _ = write!(out, "<w:del {}>", revision_attrs(&rev.meta));
-                wrapped_tag = Some("</w:del>");
-            }
-            RevisionKind::FormatChange => {}
+    out
+}
+
+/// What a field shows, which can have several lines.
+fn field_result(text: &str, tag: &str) -> String {
+    let mut out = String::new();
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push_str("<w:br/>");
         }
+        for (n, part) in line.split('\t').enumerate() {
+            if n > 0 {
+                out.push_str("<w:tab/>");
+            }
+            if !part.is_empty() || text.is_empty() {
+                let _ = write!(
+                    out,
+                    r#"<{tag} xml:space="preserve">{}</{tag}>"#,
+                    xml_escape(part)
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Writes a word with its reading or an enclosed character, inside a run that `open` began.
+fn write_combined(code: &str, run: &Run, open: &str, deleted: bool, out: &mut String) -> bool {
+    use kata_model::combined::{Combined, ReadingAlign};
+    let Some(combined) = Combined::parse(code) else {
+        return false;
+    };
+    let size = run.props.size.unwrap_or(HalfPt::DEFAULT_BODY);
+    // The inner runs look like the outer one, but have a size of their own.
+    let sized = |size: u16, raise: i32| {
+        let props = open.strip_prefix("<w:r>").unwrap_or("");
+        let inner = props
+            .strip_prefix("<w:rPr>")
+            .and_then(|p| p.strip_suffix("</w:rPr>"));
+        let mut inner = inner.unwrap_or("").to_string();
+        for tag in ["<w:sz ", "<w:szCs ", "<w:position "] {
+            if let Some(at) = inner.find(tag) {
+                let end = inner[at..].find("/>").map_or(at, |e| at + e + 2);
+                inner.replace_range(at..end, "");
+            }
+        }
+        let raise = if raise == 0 {
+            String::new()
+        } else {
+            format!(r#"<w:position w:val="{raise}"/>"#)
+        };
+        // These come before the other settings that follow the size.
+        let after = [
+            "<w:highlight",
+            "<w:u ",
+            "<w:effect",
+            "<w:bdr",
+            "<w:shd",
+            "<w:fitText",
+            "<w:vertAlign",
+            "<w:rtl",
+            "<w:cs/",
+            "<w:em ",
+            "<w:lang",
+            "<w:eastAsianLayout",
+            "<w:specVanish",
+            "<w:oMath",
+            "<w14:",
+        ];
+        let at = after.iter().filter_map(|t| inner.find(t)).min();
+        let sizes = format!(r#"{raise}<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>"#);
+        inner.insert_str(at.unwrap_or(inner.len()), &sizes);
+        format!("<w:r><w:rPr>{inner}</w:rPr>")
+    };
+    match combined {
+        Combined::Reading(r) => {
+            let align = ReadingAlign::ALL.iter().find(|a| a.0 == r.align);
+            let _ = write!(
+                out,
+                concat!(
+                    r#"<w:ruby><w:rubyPr><w:rubyAlign w:val="{}"/><w:hps w:val="{}"/>"#,
+                    r#"<w:hpsRaise w:val="{}"/><w:hpsBaseText w:val="{}"/><w:lid w:val="{}"/>"#,
+                    r#"</w:rubyPr><w:rt>{}<w:t xml:space="preserve">{}</w:t></w:r></w:rt>"#,
+                    r#"<w:rubyBase>{}<w:t xml:space="preserve">{}</w:t></w:r></w:rubyBase>"#,
+                    r#"</w:ruby>"#
+                ),
+                align.map_or("distributeSpace", |a| a.1),
+                r.size,
+                r.raise,
+                size.0,
+                xml_escape(run.props.lang.as_deref().unwrap_or("ja-JP")),
+                sized(r.size, 0),
+                xml_escape(&r.text),
+                sized(size.0, 0),
+                xml_escape(&r.base)
+            );
+        }
+        // Word puts the shape in the size of the text and the character smaller inside it.
+        Combined::Enclosed { .. } => {
+            let code = combined.code();
+            let (before, after) = code.split_once(',').unwrap_or((&code, ")"));
+            let tag = if deleted {
+                "w:delInstrText"
+            } else {
+                "w:instrText"
+            };
+            let inside = after.strip_suffix(')').unwrap_or(after);
+            let small = (size.0 * 62 / 100).max(2);
+            let _ = write!(
+                out,
+                concat!(
+                    r#"<w:fldChar w:fldCharType="begin"/></w:r>"#,
+                    r#"{open}<{tag} xml:space="preserve"> {before},</{tag}></w:r>"#,
+                    r#"{inner}<{tag} xml:space="preserve">{inside}</{tag}></w:r>"#,
+                    r#"{open}<{tag} xml:space="preserve">) </{tag}></w:r>"#,
+                    r#"{open}<w:fldChar w:fldCharType="end"/>"#
+                ),
+                open = open,
+                tag = tag,
+                before = xml_escape(before),
+                inner = sized(small, i32::from(size.0) * 15 / 100),
+                inside = xml_escape(inside),
+            );
+        }
+    }
+    true
+}
+
+fn write_run(doc: &Document, ctx: &WriteCtx, run: &Run, out: &mut String) {
+    let theme = &doc.theme;
+    let is_del = run.is_marked(RevisionKind::Delete);
+    let (before, after) = change_tags(run.revision.as_ref());
+    out.push_str(&before);
+    if let InlineKind::Math {
+        expr,
+        display,
+        align,
+    } = &run.content
+    {
+        write_omml(expr, *display, *align, &run.props, theme, out);
+        out.push_str(&after);
+        return;
     }
     let mut open = String::from("<w:r>");
     let old_format = run
         .revision
         .as_ref()
-        .filter(|r| r.kind == RevisionKind::FormatChange);
+        .and_then(|r| r.layers().find(|r| r.kind == RevisionKind::FormatChange));
     if !run.props.is_empty() || old_format.is_some() {
         open.push_str("<w:rPr>");
         write_rpr_inner(&run.props, theme, &mut open);
@@ -826,6 +1109,30 @@ fn write_run(ctx: &WriteCtx, run: &Run, theme: &Theme, out: &mut String) {
         InlineKind::Field {
             code,
             cached_result,
+            ..
+        } if write_combined(code, run, &open, is_del, out) => {
+            let _ = cached_result;
+        }
+        InlineKind::Field { code, .. } if is_mark(code) => {
+            let tag = if is_del {
+                "w:delInstrText"
+            } else {
+                "w:instrText"
+            };
+            let _ = write!(
+                out,
+                concat!(
+                    r#"<w:fldChar w:fldCharType="begin"/></w:r>{0}"#,
+                    r#"{1}<w:fldChar w:fldCharType="end"/>"#
+                ),
+                open,
+                field_code(code, tag, &open),
+            );
+        }
+        InlineKind::Field {
+            code,
+            cached_result,
+            flags,
         } => {
             let (code_tag, text_tag) = if is_del {
                 ("w:delInstrText", "w:delText")
@@ -835,24 +1142,27 @@ fn write_run(ctx: &WriteCtx, run: &Run, theme: &Theme, out: &mut String) {
             let _ = write!(
                 out,
                 concat!(
-                    r#"<w:fldChar w:fldCharType="begin"/></w:r>{0}"#,
-                    r#"<{1} xml:space="preserve"> {2} </{1}></w:r>{0}"#,
-                    r#"<w:fldChar w:fldCharType="separate"/></w:r>{0}"#,
-                    r#"<{3} xml:space="preserve">{4}</{3}></w:r>{0}"#,
-                    r#"<w:fldChar w:fldCharType="end"/>"#
+                    r#"<w:fldChar w:fldCharType="begin"{3}/></w:r>{0}"#,
+                    r#"{1}<w:fldChar w:fldCharType="separate"/></w:r>{0}"#,
+                    r#"{2}</w:r>{0}<w:fldChar w:fldCharType="end"/>"#
                 ),
                 open,
-                code_tag,
-                xml_escape(code.trim()),
-                text_tag,
-                xml_escape(cached_result)
+                field_code(code, code_tag, &open),
+                field_result(cached_result, text_tag),
+                if flags.locked {
+                    r#" w:fldLock="1""#
+                } else {
+                    ""
+                },
             );
         }
         InlineKind::FootnoteRef(id) => {
-            let _ = write!(out, r#"<w:footnoteReference w:id="{id}"/>"#);
+            let mark = doc.footnotes.get(id).and_then(|n| n.mark.as_deref());
+            write_note_reference("footnote", *id, mark, out);
         }
         InlineKind::EndnoteRef(id) => {
-            let _ = write!(out, r#"<w:endnoteReference w:id="{id}"/>"#);
+            let mark = doc.endnotes.get(id).and_then(|n| n.mark.as_deref());
+            write_note_reference("endnote", *id, mark, out);
         }
         InlineKind::InlineImage {
             media_id,
@@ -861,29 +1171,29 @@ fn write_run(ctx: &WriteCtx, run: &Run, theme: &Theme, out: &mut String) {
             crop,
             alt,
             transform,
+            format,
         } => {
             let picture = Picture {
                 media_id,
                 crop: *crop,
                 alt,
                 transform: *transform,
-                shape_xml: run
-                    .passthrough
-                    .as_ref()
-                    .and_then(|bag| bag.raw_children.first())
-                    .map(String::as_str),
+                format,
             };
-            write_inline_picture(ctx, picture, *width, *height, out);
+            write_inline_picture(ctx, doc, picture, *width, *height, out);
         }
         InlineKind::Math { .. } => {}
     }
     out.push_str("</w:r>");
-    if let Some(close) = wrapped_tag {
-        out.push_str(close);
-    }
+    out.push_str(&after);
 }
 
-fn write_ppr_inner(ppr: &ParagraphProps, theme: &Theme, out: &mut String) {
+pub(crate) fn write_ppr_inner(ppr: &ParagraphProps, theme: &Theme, out: &mut String) {
+    let kept = |names: &[&str], out: &mut String| {
+        for name in names {
+            write_kept(&ppr.extras, name, out);
+        }
+    };
     if let Some(style) = &ppr.style_id {
         let _ = write!(out, r#"<w:pStyle w:val="{}"/>"#, xml_escape(style));
     }
@@ -896,6 +1206,15 @@ fn write_ppr_inner(ppr: &ParagraphProps, theme: &Theme, out: &mut String) {
     if let Some(pbb) = ppr.page_break_before {
         write_bool_tag("w:pageBreakBefore", pbb, out);
     }
+    if let Some(cap) = ppr.drop_cap {
+        let kind = if cap.in_margin { "margin" } else { "drop" };
+        let side = if cap.in_margin { "page" } else { "text" };
+        let _ = write!(
+            out,
+            r#"<w:framePr w:dropCap="{kind}" w:lines="{}" w:hSpace="{}" w:wrap="around" w:vAnchor="text" w:hAnchor="{side}"/>"#,
+            cap.lines, cap.distance.0
+        );
+    }
     if let Some(wc) = ppr.widow_control {
         write_bool_tag("w:widowControl", wc, out);
     }
@@ -905,6 +1224,9 @@ fn write_ppr_inner(ppr: &ParagraphProps, theme: &Theme, out: &mut String) {
             r#"<w:numPr><w:ilvl w:val="{}"/><w:numId w:val="{}"/></w:numPr>"#,
             lr.ilvl, lr.num_id
         );
+    }
+    if let Some(off) = ppr.no_line_numbers {
+        write_bool_tag("w:suppressLineNumbers", off, out);
     }
     if let Some(borders) = &ppr.borders {
         write_paragraph_borders(borders, theme, out);
@@ -938,9 +1260,22 @@ fn write_ppr_inner(ppr: &ParagraphProps, theme: &Theme, out: &mut String) {
         }
         out.push_str("</w:tabs>");
     }
+    if let Some(off) = ppr.no_hyphenation {
+        write_bool_tag("w:suppressAutoHyphens", off, out);
+    }
+    let asian = [
+        "kinsoku",
+        "wordWrap",
+        "overflowPunct",
+        "topLinePunct",
+        "autoSpaceDE",
+    ];
+    kept(&asian, out);
+    kept(&["autoSpaceDN"], out);
     if let Some(bidi) = ppr.bidi {
         write_bool_tag("w:bidi", bidi, out);
     }
+    kept(&["adjustRightInd", "snapToGrid"], out);
     if ppr.space_before.is_some() || ppr.space_after.is_some() || ppr.line_spacing.is_some() {
         out.push_str("<w:spacing");
         if let Some(b) = ppr.space_before {
@@ -984,6 +1319,7 @@ fn write_ppr_inner(ppr: &ParagraphProps, theme: &Theme, out: &mut String) {
     if let Some(cs) = ppr.contextual_spacing {
         write_bool_tag("w:contextualSpacing", cs, out);
     }
+    kept(&["mirrorIndents", "suppressOverlap"], out);
     if let Some(al) = ppr.alignment {
         let v = match al {
             Alignment::Left => "left",
@@ -994,6 +1330,7 @@ fn write_ppr_inner(ppr: &ParagraphProps, theme: &Theme, out: &mut String) {
         };
         let _ = write!(out, r#"<w:jc w:val="{v}"/>"#);
     }
+    kept(&["textDirection", "textAlignment", "textboxTightWrap"], out);
     if let Some(lvl) = ppr.outline_level {
         let _ = write!(out, r#"<w:outlineLvl w:val="{lvl}"/>"#);
     }
@@ -1003,19 +1340,49 @@ pub(crate) fn write_rpr_inner(rpr: &RunProps, theme: &Theme, out: &mut String) {
     if let Some(cs) = &rpr.char_style {
         let _ = write!(out, r#"<w:rStyle w:val="{}"/>"#, xml_escape(cs));
     }
-    if let Some(font) = &rpr.font {
+    let kept = |names: &[&str], out: &mut String| {
+        for name in names {
+            write_kept(&rpr.extras, name, out);
+        }
+    };
+    let mut fonts = String::new();
+    for (font, faces, themes, script) in [
+        (
+            &rpr.font,
+            ["ascii", "hAnsi"].as_slice(),
+            ["asciiTheme", "hAnsiTheme"].as_slice(),
+            "HAnsi",
+        ),
+        (
+            &rpr.asian_font,
+            &["eastAsia"],
+            &["eastAsiaTheme"],
+            "EastAsia",
+        ),
+        (&rpr.complex_font, &["cs"], &["cstheme"], "Bidi"),
+    ] {
         match font {
-            FontRef::Direct(f) => {
-                let esc = xml_escape(f);
-                let _ = write!(out, r#"<w:rFonts w:ascii="{esc}" w:hAnsi="{esc}"/>"#);
+            None => {}
+            // The same as the other text.
+            Some(FontRef::Direct(name)) if name.is_empty() => {}
+            Some(FontRef::Direct(name)) => {
+                for face in faces {
+                    let _ = write!(fonts, r#" w:{face}="{}""#, xml_escape(name));
+                }
             }
-            FontRef::Theme(ThemeFontSlot::MajorAscii) => {
-                out.push_str(r#"<w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi"/>"#);
-            }
-            FontRef::Theme(ThemeFontSlot::MinorAscii) => {
-                out.push_str(r#"<w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"/>"#);
+            Some(FontRef::Theme(slot)) => {
+                let kind = match slot {
+                    ThemeFontSlot::MajorAscii => "major",
+                    ThemeFontSlot::MinorAscii => "minor",
+                };
+                for theme in themes {
+                    let _ = write!(fonts, r#" w:{theme}="{kind}{script}""#);
+                }
             }
         }
+    }
+    if !fonts.is_empty() {
+        let _ = write!(out, "<w:rFonts{fonts}/>");
     }
     write_toggle_tag("w:b", rpr.bold, out);
     write_toggle_tag("w:i", rpr.italic, out);
@@ -1023,7 +1390,14 @@ pub(crate) fn write_rpr_inner(rpr: &RunProps, theme: &Theme, out: &mut String) {
     write_toggle_tag("w:smallCaps", rpr.small_caps, out);
     write_toggle_tag("w:strike", rpr.strike, out);
     write_toggle_tag("w:dstrike", rpr.double_strike, out);
+    write_toggle_tag("w:outline", rpr.outline, out);
+    write_toggle_tag("w:shadow", rpr.shadow, out);
+    write_toggle_tag("w:emboss", rpr.emboss, out);
+    write_toggle_tag("w:imprint", rpr.engrave, out);
+    kept(&["noProof"], out);
+    kept(&["snapToGrid"], out);
     write_toggle_tag("w:vanish", rpr.vanish, out);
+    kept(&["webHidden"], out);
     if let Some(c) = &rpr.color {
         match c {
             ColorValue::Auto => out.push_str(r#"<w:color w:val="auto"/>"#),
@@ -1047,23 +1421,26 @@ pub(crate) fn write_rpr_inner(rpr: &RunProps, theme: &Theme, out: &mut String) {
     if let Some(spacing) = rpr.spacing {
         let _ = write!(out, r#"<w:spacing w:val="{}"/>"#, spacing.0);
     }
+    if let Some(scale) = rpr.scale {
+        let _ = write!(out, r#"<w:w w:val="{scale}"/>"#);
+    }
+    kept(&["kern"], out);
+    if let Some(raise) = rpr.raise {
+        let _ = write!(out, r#"<w:position w:val="{}"/>"#, raise.0 / 10);
+    }
     if let Some(sz) = rpr.size {
         let _ = write!(out, r#"<w:sz w:val="{}"/><w:szCs w:val="{}"/>"#, sz.0, sz.0);
     }
     if let Some(hl) = rpr.highlight {
-        let name = color_to_highlight_name(hl);
+        let name = if hl.a == 0 {
+            "none"
+        } else {
+            color_to_highlight_name(hl)
+        };
         let _ = write!(out, r#"<w:highlight w:val="{name}"/>"#);
     }
     if let Some(u) = rpr.underline {
-        let v = match u {
-            UnderlineStyle::None => "none",
-            UnderlineStyle::Single => "single",
-            UnderlineStyle::Double => "double",
-            UnderlineStyle::Thick => "thick",
-            UnderlineStyle::Dotted => "dotted",
-            UnderlineStyle::Dashed => "dash",
-            UnderlineStyle::Wave => "wave",
-        };
+        let v = u.word_name();
         let _ = write!(out, r#"<w:u w:val="{v}""#);
         if let Some(color) = &rpr.underline_color {
             let hex = color.resolve(theme, Color::BLACK).to_hex_rgb();
@@ -1071,6 +1448,14 @@ pub(crate) fn write_rpr_inner(rpr: &RunProps, theme: &Theme, out: &mut String) {
         }
         out.push_str("/>");
     }
+    kept(&["effect"], out);
+    if let Some(border) = &rpr.border {
+        crate::tables::write_border("bdr", border, theme, out);
+    }
+    if let Some(shading) = &rpr.shading {
+        crate::tables::write_shading(shading, theme, out);
+    }
+    kept(&["fitText"], out);
     if let Some(va) = rpr.vertical_align {
         let v = match va {
             VerticalAlign::Baseline => "baseline",
@@ -1079,12 +1464,71 @@ pub(crate) fn write_rpr_inner(rpr: &RunProps, theme: &Theme, out: &mut String) {
         };
         let _ = write!(out, r#"<w:vertAlign w:val="{v}"/>"#);
     }
+    kept(&["rtl"], out);
+    kept(&["cs"], out);
+    if let Some(mark) = rpr.emphasis {
+        let name = EmphasisMark::ALL.iter().find(|(m, ..)| *m == mark);
+        let _ = write!(out, r#"<w:em w:val="{}"/>"#, name.map_or("none", |n| n.1));
+    }
     if let Some(lang) = &rpr.lang {
         let _ = write!(out, r#"<w:lang w:val="{}"/>"#, xml_escape(lang));
     }
+    for name in ["eastAsianLayout", "specVanish", "oMath"] {
+        kept(&[name], out);
+    }
+    if let Some(effects) = rpr.effects.as_ref().filter(|e| !e.is_none()) {
+        write_text_effects(effects, theme, out);
+    }
+    for name in ["ligatures", "numForm", "numSpacing", "cntxtAlts"] {
+        kept(&[name], out);
+    }
 }
 
-fn write_sect_pr(sp: &SectionProps, refs: &str, theme: &Theme, out: &mut String) {
+/// Whether a field only marks something, such as an entry for the index.
+fn is_mark(code: &str) -> bool {
+    kata_model::field::MARKS.contains(&FieldCode::parse(code).name.as_str())
+}
+
+fn write_note_reference(tag: &str, id: u32, mark: Option<&str>, out: &mut String) {
+    let _ = match mark {
+        Some(mark) => write!(
+            out,
+            r#"<w:{tag}Reference w:customMarkFollows="1" w:id="{id}"/><w:t>{}</w:t>"#,
+            xml_escape(mark)
+        ),
+        None => write!(out, r#"<w:{tag}Reference w:id="{id}"/>"#),
+    };
+}
+
+fn write_note_numbering(n: NoteNumbering, usual: NoteNumbering, out: &mut String) {
+    if n.place != usual.place {
+        let is_footnote = usual.format == NumFmt::Decimal;
+        let place = if is_footnote {
+            "beneathText"
+        } else {
+            "sectEnd"
+        };
+        let _ = write!(out, r#"<w:pos w:val="{place}"/>"#);
+    }
+    if n.format != usual.format {
+        let _ = write!(out, r#"<w:numFmt w:val="{}"/>"#, n.format.word_name());
+    }
+    if n.start != usual.start {
+        let _ = write!(out, r#"<w:numStart w:val="{}"/>"#, n.start);
+    }
+    let restart = match n.restart {
+        NoteRestart::Continuous => return,
+        NoteRestart::Section => "eachSect",
+        NoteRestart::Page => "eachPage",
+    };
+    let _ = write!(out, r#"<w:numRestart w:val="{restart}"/>"#);
+}
+
+fn write_sect_pr(sp: &SectionProps, refs: &str, doc: &Document, out: &mut String) {
+    let theme = &doc.theme;
+    // Other programs look for the numbering of notes in the sections only.
+    let whole =
+        |all: NoteNumbering, endnotes| Some(all).filter(|n| *n != NoteNumbering::usual(endnotes));
     out.push_str("<w:sectPr>");
     out.push_str(refs);
     let bt = match sp.break_type {
@@ -1093,6 +1537,24 @@ fn write_sect_pr(sp: &SectionProps, refs: &str, theme: &Theme, out: &mut String)
         SectionBreakType::EvenPage => "evenPage",
         SectionBreakType::OddPage => "oddPage",
     };
+    for (tag, own, endnotes) in [
+        (
+            "footnotePr",
+            sp.footnotes.or(whole(doc.settings.footnotes, false)),
+            false,
+        ),
+        (
+            "endnotePr",
+            sp.endnotes.or(whole(doc.settings.endnotes, true)),
+            true,
+        ),
+    ] {
+        if let Some(own) = own {
+            let _ = write!(out, "<w:{tag}>");
+            write_note_numbering(own, NoteNumbering::usual(endnotes), out);
+            let _ = write!(out, "</w:{tag}>");
+        }
+    }
     let _ = write!(out, r#"<w:type w:val="{bt}"/>"#);
     if sp.orientation == Orientation::Landscape {
         let _ = write!(
@@ -1118,7 +1580,7 @@ fn write_sect_pr(sp: &SectionProps, refs: &str, theme: &Theme, out: &mut String)
         sp.footer_distance.0,
         sp.gutter.0
     );
-    write_page_borders(&sp.page_borders, theme, out);
+    write_page_borders(sp, theme, out);
     if let Some(numbers) = sp.line_numbers {
         let restart = match numbers.restart {
             LineNumberRestart::Page => "newPage",
@@ -1154,13 +1616,42 @@ fn write_sect_pr(sp: &SectionProps, refs: &str, theme: &Theme, out: &mut String)
             sp.column_spacing.0
         );
     }
+    let align = match sp.vertical_align {
+        PageVerticalAlign::Top => "",
+        PageVerticalAlign::Center => "center",
+        PageVerticalAlign::Justified => "both",
+        PageVerticalAlign::Bottom => "bottom",
+    };
+    if !align.is_empty() {
+        let _ = write!(out, r#"<w:vAlign w:val="{align}"/>"#);
+    }
     if sp.different_first_page {
         out.push_str("<w:titlePg/>");
+    }
+    match sp.text_direction {
+        PageTextDirection::Horizontal => {}
+        PageTextDirection::Vertical => out.push_str(r#"<w:textDirection w:val="tbRl"/>"#),
+        PageTextDirection::Upwards => out.push_str(r#"<w:textDirection w:val="btLr"/>"#),
+    }
+    if sp.right_to_left {
+        out.push_str("<w:bidi/>");
+    }
+    if let Some(grid) = sp.grid {
+        let kind = if grid.characters {
+            "linesAndChars"
+        } else {
+            "lines"
+        };
+        let _ = write!(
+            out,
+            r#"<w:docGrid w:type="{kind}" w:linePitch="{}" w:charSpace="{}"/>"#,
+            grid.line_pitch.0, grid.char_space
+        );
     }
     out.push_str("</w:sectPr>\n");
 }
 
-fn serialize_styles_xml(doc: &Document) -> String {
+pub(crate) fn serialize_styles_xml(doc: &Document) -> String {
     let mut s = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="{W_NS}" xmlns:r="{R_NS}"{DRAWING_NAMESPACES}>
@@ -1201,6 +1692,22 @@ fn serialize_styles_xml(doc: &Document) -> String {
         if let Some(lk) = &style.linked_style {
             let _ = write!(s, r#"<w:link w:val="{}"/>"#, xml_escape(lk));
         }
+        if style.automatic {
+            s.push_str("<w:autoRedefine/>");
+        }
+        if let Some(priority) = style.priority {
+            let _ = write!(s, r#"<w:uiPriority w:val="{priority}"/>"#);
+        }
+        for (on, tag) in [
+            (style.hidden, "<w:semiHidden/>"),
+            (style.show_when_used, "<w:unhideWhenUsed/>"),
+            (style.quick, "<w:qFormat/>"),
+            (style.locked, "<w:locked/>"),
+        ] {
+            if on {
+                s.push_str(tag);
+            }
+        }
         if style.ppr != ParagraphProps::default() {
             s.push_str("<w:pPr>");
             write_ppr_inner(&style.ppr, &doc.theme, &mut s);
@@ -1219,31 +1726,98 @@ fn serialize_styles_xml(doc: &Document) -> String {
     s
 }
 
+fn write_protection(p: &Protection, out: &mut String) {
+    let edit = match p.editing {
+        Editing::Anything => "",
+        Editing::Nothing => r#" w:edit="readOnly""#,
+        Editing::Comments => r#" w:edit="comments""#,
+        Editing::TrackedChanges => r#" w:edit="trackedChanges""#,
+        Editing::Forms => r#" w:edit="forms""#,
+    };
+    let _ = write!(out, "  <w:documentProtection{edit}");
+    if p.styles_only {
+        out.push_str(r#" w:formatting="1""#);
+    }
+    let _ = write!(out, r#" w:enforcement="{}""#, u8::from(p.enforced));
+    if let Some(password) = &p.password {
+        let sid = match password.algorithm.as_str() {
+            "SHA-256" => 12,
+            "SHA-384" => 13,
+            "SHA-512" => 14,
+            _ => 4,
+        };
+        let _ = write!(
+            out,
+            concat!(
+                r#" w:cryptProviderType="rsaAES" w:cryptAlgorithmClass="hash" "#,
+                r#"w:cryptAlgorithmType="typeAny" w:cryptAlgorithmSid="{}" "#,
+                r#"w:cryptSpinCount="{}" w:hash="{}" w:salt="{}""#
+            ),
+            sid,
+            password.spins,
+            xml_escape(&password.hash),
+            xml_escape(&password.salt)
+        );
+    }
+    out.push_str("/>\n");
+}
+
 fn serialize_settings_xml(doc: &Document) -> String {
     let mut s = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:settings xmlns:w="{W_NS}">
-  <w:zoom w:percent="{}"/>
+<w:settings xmlns:w="{W_NS}" xmlns:r="{R_NS}">
+{}  <w:zoom w:percent="{}"/>
 "#,
+        if doc.settings.read_only_recommended {
+            "  <w:writeProtection w:recommended=\"1\"/>\n"
+        } else {
+            ""
+        },
         doc.settings.zoom_percent
     );
     if doc.settings.page_color.is_some() {
         s.push_str("  <w:displayBackgroundShape/>\n");
     }
+    if let Some(merge) = &doc.settings.merge {
+        crate::merge_xml::write(merge, &mut s);
+    }
     if doc.track_changes {
         s.push_str("  <w:trackRevisions/>\n");
+    }
+    if let Some(protection) = &doc.settings.protection {
+        write_protection(protection, &mut s);
     }
     let _ = writeln!(
         s,
         r#"  <w:defaultTabStop w:val="{}"/>"#,
         doc.settings.default_tab_stop.0
     );
+    let hyphens = doc.settings.hyphenation;
+    if hyphens != kata_model::Hyphenation::default() {
+        if hyphens.automatic {
+            s.push_str("  <w:autoHyphenation/>\n");
+        }
+        if hyphens.limit > 0 {
+            let limit = hyphens.limit;
+            let _ = writeln!(s, r#"  <w:consecutiveHyphenLimit w:val="{limit}"/>"#);
+        }
+        let _ = writeln!(s, r#"  <w:hyphenationZone w:val="{}"/>"#, hyphens.zone.0);
+        if !hyphens.capitals {
+            s.push_str("  <w:doNotHyphenateCaps/>\n");
+        }
+    }
     if doc.sections.iter().any(|sec| sec.props.different_odd_even) {
         s.push_str("  <w:evenAndOddHeaders/>\n");
     }
     for (tag, notes) in [("footnote", &doc.footnotes), ("endnote", &doc.endnotes)] {
-        if !notes.is_empty() {
+        let numbering = match tag {
+            "footnote" => doc.settings.footnotes,
+            _ => doc.settings.endnotes,
+        };
+        let usual = NoteNumbering::usual(tag == "endnote");
+        if !notes.is_empty() || numbering != usual {
             let _ = write!(s, "  <w:{tag}Pr>");
+            write_note_numbering(numbering, usual, &mut s);
             for id in separator_ids(notes) {
                 let _ = write!(s, r#"<w:{tag} w:id="{id}"/>"#);
             }
@@ -1271,6 +1845,9 @@ fn serialize_settings_xml(doc: &Document) -> String {
         let _ = writeln!(s, "    {extra}");
     }
     s.push_str("  </w:compat>\n");
+    if let Some(merge) = &doc.settings.merge {
+        crate::merge_xml::write_left_out(merge, &mut s);
+    }
     for extra in extras.iter().filter(|x| !is_compat(x)) {
         let _ = writeln!(s, "  {extra}");
     }
@@ -1362,20 +1939,77 @@ pub(crate) fn theme_color_slot_name(slot: ThemeColorSlot) -> &'static str {
     }
 }
 
-fn color_to_highlight_name(c: Color) -> &'static str {
-    if c.r > 200 && c.g > 200 && c.b < 100 {
-        "yellow"
-    } else if c.g > 200 && c.r < 100 && c.b < 100 {
-        "green"
-    } else if c.g > 200 && c.b > 200 {
-        "cyan"
-    } else if c.r > 200 && c.b > 200 {
-        "magenta"
-    } else if c.r > 200 {
-        "red"
-    } else if c.b > 200 {
-        "blue"
-    } else {
-        "lightGray"
+/// The colours a highlighter has in a file.
+pub(crate) const HIGHLIGHTS: [(&str, [u8; 3]); 16] = [
+    ("yellow", [255, 255, 0]),
+    ("green", [0, 255, 0]),
+    ("cyan", [0, 255, 255]),
+    ("magenta", [255, 0, 255]),
+    ("blue", [0, 0, 255]),
+    ("red", [255, 0, 0]),
+    ("darkBlue", [0, 0, 139]),
+    ("darkCyan", [0, 139, 139]),
+    ("darkGreen", [0, 100, 0]),
+    ("darkMagenta", [139, 0, 139]),
+    ("darkRed", [139, 0, 0]),
+    ("darkYellow", [128, 128, 0]),
+    ("darkGray", [128, 128, 128]),
+    ("lightGray", [192, 192, 192]),
+    ("black", [0, 0, 0]),
+    ("white", [255, 255, 255]),
+];
+
+/// Settings of a paragraph that Kata keeps but does not use itself.
+pub(crate) const KEPT_PARAGRAPH_SETTINGS: [&str; 13] = [
+    "kinsoku",
+    "wordWrap",
+    "overflowPunct",
+    "topLinePunct",
+    "autoSpaceDE",
+    "autoSpaceDN",
+    "adjustRightInd",
+    "snapToGrid",
+    "mirrorIndents",
+    "suppressOverlap",
+    "textDirection",
+    "textAlignment",
+    "textboxTightWrap",
+];
+
+fn write_kept(extras: &std::collections::BTreeMap<String, String>, name: &str, out: &mut String) {
+    for (full, attributes) in extras {
+        if full.rsplit_once(':').map_or(full.as_str(), |(_, n)| n) == name {
+            let room = if attributes.is_empty() { "" } else { " " };
+            let _ = write!(out, "<{full}{room}{attributes}/>");
+        }
     }
+}
+
+/// Settings of a run that Kata keeps but does not use itself.
+pub(crate) const KEPT_RUN_SETTINGS: [&str; 15] = [
+    "noProof",
+    "snapToGrid",
+    "webHidden",
+    "kern",
+    "effect",
+    "fitText",
+    "rtl",
+    "cs",
+    "eastAsianLayout",
+    "specVanish",
+    "oMath",
+    "ligatures",
+    "numForm",
+    "numSpacing",
+    "cntxtAlts",
+];
+
+/// The name of the nearest colour.
+fn color_to_highlight_name(c: Color) -> &'static str {
+    let far = |[r, g, b]: [u8; 3]| {
+        let part = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+        part(r, c.r) + part(g, c.g) + part(b, c.b)
+    };
+    let nearest = HIGHLIGHTS.iter().min_by_key(|(_, rgb)| far(*rgb));
+    nearest.map_or("yellow", |(name, _)| name)
 }

@@ -4,10 +4,11 @@ use kata_primitives::{CaretAffinity, Color, Emu, NodeId, Pct50, RectTwip, StoryI
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::math::MathExpr;
+use crate::math::{MathAlign, MathExpr};
 use crate::numbering::NumFmt;
-use crate::review::RunRevision;
-use crate::style::{BorderSpec, ColorValue, ParagraphProps, RunProps};
+use crate::review::{ParagraphRevision, RunRevision};
+use crate::shape::{Fill, PictureFormat, Shape};
+use crate::style::{ColorValue, ParagraphProps, RunProps};
 use crate::table_style::{
     CellBorders, CellVerticalAlign, TableAutoFit, TableStyleDef, TableStyleFlags,
 };
@@ -44,6 +45,9 @@ pub struct OoxmlPassthroughStore {
     /// Relationships of header, footer and note parts, by story (`header1`, `footnotes`).
     #[serde(default)]
     pub story_rels: BTreeMap<String, Vec<RawRelationship>>,
+    /// Ids of those that the text never named, so nothing can say that they are not needed.
+    #[serde(default)]
+    pub loose_rels: std::collections::BTreeSet<String>,
     /// Table styles as read from the file.
     #[serde(default)]
     pub table_styles: BTreeMap<String, RawTableStyle>,
@@ -87,6 +91,39 @@ pub struct Watermark {
     pub color: Color,
     pub font_family: String,
     pub diagonal: bool,
+    #[serde(default)]
+    pub see_through: bool,
+    /// Width and height into which the text is stretched or the picture is put. Text without
+    /// it has 48 points.
+    #[serde(default)]
+    pub frame: Option<(Twip, Twip)>,
+    /// A picture instead of the text.
+    #[serde(default)]
+    pub media_id: Option<String>,
+    /// Pale colours for the picture.
+    #[serde(default)]
+    pub washout: bool,
+}
+
+impl Default for Watermark {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            color: Color::rgb(0xC0, 0xC0, 0xC0),
+            font_family: "Calibri".into(),
+            diagonal: true,
+            see_through: false,
+            frame: None,
+            media_id: None,
+            washout: true,
+        }
+    }
+}
+
+impl Watermark {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.media_id.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,6 +159,63 @@ pub struct SectionProps {
     pub page_number_format: NumFmt,
     #[serde(default)]
     pub line_numbers: Option<LineNumbers>,
+    #[serde(default)]
+    pub vertical_align: PageVerticalAlign,
+    #[serde(default)]
+    pub grid: Option<DocGrid>,
+    /// Columns go from right to left.
+    #[serde(default)]
+    pub right_to_left: bool,
+    #[serde(default)]
+    pub text_direction: PageTextDirection,
+    /// Which pages have the border, and from where its distance counts.
+    #[serde(default)]
+    pub border_pages: BorderPages,
+    #[serde(default)]
+    pub border_from_text: bool,
+    /// Notes that are numbered in another way than in the rest of the document.
+    #[serde(default)]
+    pub footnotes: Option<crate::NoteNumbering>,
+    #[serde(default)]
+    pub endnotes: Option<crate::NoteNumbering>,
+}
+
+/// Where the text of a page is when it does not fill it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PageVerticalAlign {
+    #[default]
+    Top,
+    Center,
+    Justified,
+    Bottom,
+}
+
+/// Fixed places for lines and characters, as used for Chinese and Japanese.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DocGrid {
+    /// Distance between lines.
+    pub line_pitch: Twip,
+    /// Change of the width of characters, in 4096ths of a point.
+    pub char_space: i32,
+    pub characters: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PageTextDirection {
+    #[default]
+    Horizontal,
+    /// Lines go down and follow each other from right to left.
+    Vertical,
+    /// Lines go up and follow each other from left to right.
+    Upwards,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BorderPages {
+    #[default]
+    All,
+    First,
+    NotFirst,
 }
 
 /// Numbers in the margin next to the lines of the text.
@@ -170,6 +264,14 @@ impl Default for SectionProps {
             page_number_start: None,
             page_number_format: NumFmt::Decimal,
             line_numbers: None,
+            vertical_align: PageVerticalAlign::Top,
+            grid: None,
+            right_to_left: false,
+            text_direction: PageTextDirection::Horizontal,
+            border_pages: BorderPages::All,
+            border_from_text: false,
+            footnotes: None,
+            endnotes: None,
         }
     }
 }
@@ -318,17 +420,20 @@ pub enum FloatContent {
         alt: String,
         #[serde(default)]
         transform: ObjectTransform,
+        #[serde(default)]
+        format: Box<PictureFormat>,
     },
-    TextBox {
-        blocks: Vec<Block>,
-        rotation_deg: i16,
-        fill: Option<ColorValue>,
-        border: Option<BorderSpec>,
-    },
+    Shape(Box<Shape>),
 }
 
-/// Anchored floating image or `DrawingML` text box (`wp:anchor`, `TC-OBJ-002`..`004`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl Default for FloatContent {
+    fn default() -> Self {
+        Self::Shape(Box::default())
+    }
+}
+
+/// A picture, shape or text box that text flows around (`wp:anchor`, `TC-OBJ-002`..`004`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloatingObject {
     pub id: u32,
     pub anchor_para: NodeId,
@@ -340,16 +445,119 @@ pub struct FloatingObject {
     pub rel_h: AnchorRelH,
     pub rel_v: AnchorRelV,
     pub content: FloatContent,
+    /// Objects with higher numbers cover those with lower ones.
+    #[serde(default)]
+    pub z: i64,
+    /// Shown in the Selection pane; empty for a name made from what it is.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub hidden: bool,
+    /// Objects with the same number are moved and sized together.
+    #[serde(default)]
+    pub group: Option<u32>,
+    /// The object was added or deleted while changes were tracked.
+    #[serde(default)]
+    pub revision: Option<RunRevision>,
 }
 
 impl FloatingObject {
     pub fn transform(&self) -> ObjectTransform {
         match &self.content {
             FloatContent::Image { transform, .. } => *transform,
-            FloatContent::TextBox { rotation_deg, .. } => {
-                ObjectTransform::default().with_degrees(f64::from(*rotation_deg))
+            FloatContent::Shape(shape) => shape.transform,
+        }
+    }
+
+    pub fn set_transform(&mut self, new: ObjectTransform) {
+        match &mut self.content {
+            FloatContent::Image { transform, .. } => *transform = new,
+            FloatContent::Shape(shape) => shape.transform = new,
+        }
+    }
+
+    pub fn shape(&self) -> Option<&Shape> {
+        match &self.content {
+            FloatContent::Shape(shape) => Some(shape),
+            FloatContent::Image { .. } => None,
+        }
+    }
+
+    pub fn shape_mut(&mut self) -> Option<&mut Shape> {
+        match &mut self.content {
+            FloatContent::Shape(shape) => Some(shape),
+            FloatContent::Image { .. } => None,
+        }
+    }
+
+    pub fn alt(&self) -> &str {
+        match &self.content {
+            FloatContent::Image { alt, .. } => alt,
+            FloatContent::Shape(shape) => &shape.alt,
+        }
+    }
+
+    /// Paragraphs and tables inside the object.
+    pub fn blocks(&self) -> &[Block] {
+        self.shape().map_or(&[], |shape| &shape.blocks)
+    }
+
+    /// The pictures it shows.
+    pub fn media_ids(&self) -> impl Iterator<Item = &str> {
+        let (own, source, fill) = match &self.content {
+            FloatContent::Image {
+                media_id, format, ..
+            } => {
+                let source = format.look.source.as_ref();
+                (Some(media_id), source.map(|s| &s.media_id), None)
+            }
+            FloatContent::Shape(shape) => match &shape.fill {
+                Fill::Picture { media_id, .. } => (None, None, Some(media_id)),
+                _ => (None, None, None),
+            },
+        };
+        [own, source, fill]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            // A chart has no picture.
+            .filter(|id| !id.is_empty())
+    }
+
+    /// What is drawn in the frame instead of a picture.
+    pub fn graphic(&self) -> Option<&crate::Graphic> {
+        match &self.content {
+            FloatContent::Image { format, .. } => format.graphic.as_deref(),
+            FloatContent::Shape(_) => None,
+        }
+    }
+
+    /// Uses the picture `new` wherever `old` was used.
+    pub fn rename_media(&mut self, old: &str, new: &str) {
+        let rename = |id: &mut String| {
+            if id == old {
+                *id = new.to_string();
+            }
+        };
+        match &mut self.content {
+            FloatContent::Image {
+                media_id, format, ..
+            } => {
+                rename(media_id);
+                if let Some(source) = &mut format.look.source {
+                    rename(&mut source.media_id);
+                }
+            }
+            FloatContent::Shape(shape) => {
+                if let Fill::Picture { media_id, .. } = &mut shape.fill {
+                    rename(media_id);
+                }
             }
         }
+    }
+
+    pub fn frame(&self) -> RectTwip {
+        RectTwip::new(self.x_offset, self.y_offset, self.width, self.height)
     }
 }
 
@@ -363,6 +571,9 @@ pub struct HeaderFooterStory {
 pub struct NoteStory {
     pub id: u32,
     pub blocks: Vec<Block>,
+    /// A mark such as `*` instead of a number.
+    #[serde(default)]
+    pub mark: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -380,6 +591,8 @@ pub enum InlineKind {
     Field {
         code: String,
         cached_result: String,
+        #[serde(default)]
+        flags: FieldFlags,
     },
     /// Inline image (`wp:inline`).
     InlineImage {
@@ -390,6 +603,8 @@ pub enum InlineKind {
         alt: String,
         #[serde(default)]
         transform: ObjectTransform,
+        #[serde(default)]
+        format: Box<PictureFormat>,
     },
     /// Footnote reference marker (`<w:footnoteReference w:id="..."/>`).
     FootnoteRef(u32),
@@ -398,8 +613,21 @@ pub enum InlineKind {
     /// Office Math equation (`<m:oMath>` or centered `<m:oMathPara>`, `TC-OBJ-005`).
     Math {
         expr: MathExpr,
+        /// In a line of its own.
         display: bool,
+        #[serde(default)]
+        align: MathAlign,
     },
+}
+
+/// How a field behaves.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FieldFlags {
+    /// Its result stays as it is when fields are updated.
+    pub locked: bool,
+    /// It shows its code for now. This is not saved.
+    #[serde(skip)]
+    pub show_code: bool,
 }
 
 impl InlineKind {
@@ -486,7 +714,11 @@ impl Run {
     pub fn math(expr: MathExpr, display: bool, props: RunProps) -> Self {
         Self {
             props,
-            content: InlineKind::Math { expr, display },
+            content: InlineKind::Math {
+                expr,
+                display,
+                align: MathAlign::default(),
+            },
             revision: None,
             passthrough: None,
         }
@@ -514,6 +746,12 @@ pub struct BookmarkSpan {
     pub start_offset: usize,
     pub end_para: NodeId,
     pub end_offset: usize,
+    /// Not a bookmark but a part that these people may change in a protected document.
+    #[serde(default)]
+    pub editors: Option<String>,
+    /// Not a bookmark but a part to fill in.
+    #[serde(default)]
+    pub control: Option<Box<crate::ContentControl>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +761,8 @@ pub struct Paragraph {
     pub runs: Vec<Run>,
     pub hyperlinks: Vec<HyperlinkSpan>,
     pub passthrough: Option<UnknownXmlBag>,
+    #[serde(default)]
+    pub revision: ParagraphRevision,
 }
 
 impl Paragraph {
@@ -533,6 +773,7 @@ impl Paragraph {
             runs: Vec::new(),
             hyperlinks: Vec::new(),
             passthrough: None,
+            revision: ParagraphRevision::default(),
         }
     }
 
@@ -547,8 +788,7 @@ impl Paragraph {
             id,
             props,
             runs,
-            hyperlinks: Vec::new(),
-            passthrough: None,
+            ..Self::new(id, ParagraphProps::default())
         }
     }
 
@@ -721,14 +961,33 @@ pub struct TableCell {
     /// Overrides the margins of the table.
     #[serde(default)]
     pub margins: CellMargins,
+    /// Lines from corner to corner: from the top left, and from the bottom left.
+    #[serde(default)]
+    pub diagonals: [Option<crate::style::BorderSpec>; 2],
+    #[serde(default)]
+    pub direction: CellDirection,
+    /// Only keeps a place free before the first cell of a row that begins further in.
+    #[serde(default)]
+    pub spacer: bool,
     /// Properties Kata has no setting for, as raw XML.
     #[serde(default)]
     pub extra_props: Vec<String>,
     pub blocks: Vec<Block>,
 }
 
-impl TableCell {
-    pub fn simple(para_id: NodeId) -> Self {
+/// Which way the text of a cell runs.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CellDirection {
+    #[default]
+    Across,
+    /// Turned to the right: lines run down.
+    Down,
+    /// Turned to the left: lines run up.
+    Up,
+}
+
+impl Default for TableCell {
+    fn default() -> Self {
         Self {
             grid_span: 1,
             v_merge: VMerge::None,
@@ -738,18 +997,45 @@ impl TableCell {
             shading: None,
             v_align: CellVerticalAlign::Top,
             margins: CellMargins::default(),
+            diagonals: [None, None],
+            direction: CellDirection::Across,
+            spacer: false,
             extra_props: Vec::new(),
-            blocks: vec![Block::Paragraph(para_id)],
+            blocks: Vec::new(),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl TableCell {
+    pub fn simple(para_id: NodeId) -> Self {
+        Self {
+            blocks: vec![Block::Paragraph(para_id)],
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableRow {
     pub is_header: bool,
     pub cant_split: bool,
     pub height: Option<Twip>,
+    /// The height does not grow with the text.
+    #[serde(default)]
+    pub exact: bool,
     pub cells: Vec<TableCell>,
+    /// The row was added or deleted while changes were tracked.
+    #[serde(default)]
+    pub revision: Option<RunRevision>,
+}
+
+/// Where a table is between the margins.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TableAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -761,6 +1047,16 @@ pub struct Table {
     /// Distance from the left margin; see [`Table::edge_indent`].
     #[serde(default)]
     pub indent: Option<Twip>,
+    #[serde(default)]
+    pub align: TableAlign,
+    /// The first column is on the right.
+    #[serde(default)]
+    pub right_to_left: bool,
+    /// Title and description for people who cannot see the table.
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
     /// Borders of every cell.
     pub borders: CellBorders,
     /// Overrides `borders` along the outline of the table.
@@ -777,6 +1073,34 @@ pub struct Table {
     pub grid_cols: Vec<Twip>,
     pub rows: Vec<TableRow>,
     pub passthrough: Option<UnknownXmlBag>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            id: NodeId(0),
+            style_id: None,
+            auto_fit: TableAutoFit::Fixed,
+            width_pct: None,
+            indent: None,
+            align: TableAlign::Left,
+            right_to_left: false,
+            title: String::new(),
+            description: String::new(),
+            borders: CellBorders::default(),
+            outer_borders: CellBorders::default(),
+            cell_margins: CellMargins::default(),
+            first_row: true,
+            last_row: false,
+            first_col: true,
+            last_col: false,
+            band_rows: true,
+            band_cols: false,
+            grid_cols: Vec::new(),
+            rows: Vec::new(),
+            passthrough: None,
+        }
+    }
 }
 
 impl Table {
@@ -849,6 +1173,64 @@ pub struct DocumentSettings {
     /// Colour of the paper, on screen and in exported files.
     #[serde(default)]
     pub page_color: Option<Color>,
+    #[serde(default)]
+    pub hyphenation: Hyphenation,
+    /// Settings that are kept for other programs, as elements.
+    #[serde(default)]
+    pub extras: Vec<String>,
+    /// What citations refer to.
+    #[serde(default)]
+    pub sources: Vec<crate::Source>,
+    #[serde(default)]
+    pub citation_style: crate::CitationStyle,
+    #[serde(default = "footnotes")]
+    pub footnotes: crate::NoteNumbering,
+    #[serde(default = "endnotes")]
+    pub endnotes: crate::NoteNumbering,
+    #[serde(default)]
+    pub properties: crate::DocProperties,
+    #[serde(default)]
+    pub protection: Option<crate::Protection>,
+    /// The author is done with it. Nothing may be changed until this is taken back.
+    #[serde(default)]
+    pub is_final: bool,
+    /// The author would like others to open it only for reading.
+    #[serde(default)]
+    pub read_only_recommended: bool,
+    /// The document is made for the people on a list.
+    #[serde(default)]
+    pub merge: Option<crate::MergeSettings>,
+}
+
+fn footnotes() -> crate::NoteNumbering {
+    crate::NoteNumbering::FOOTNOTES
+}
+
+fn endnotes() -> crate::NoteNumbering {
+    crate::NoteNumbering::ENDNOTES
+}
+
+/// How words are divided at the end of lines.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Hyphenation {
+    pub automatic: bool,
+    /// Words in capitals are divided too.
+    pub capitals: bool,
+    /// Room at the end of a line that is left as it is.
+    pub zone: Twip,
+    /// How many lines in a row may end with a hyphen. Zero: any number.
+    pub limit: u16,
+}
+
+impl Default for Hyphenation {
+    fn default() -> Self {
+        Self {
+            automatic: false,
+            capitals: true,
+            zone: Twip(360),
+            limit: 0,
+        }
+    }
 }
 
 impl Default for DocumentSettings {
@@ -858,6 +1240,17 @@ impl Default for DocumentSettings {
             compat: CompatFlags::default(),
             zoom_percent: 100,
             page_color: None,
+            hyphenation: Hyphenation::default(),
+            extras: Vec::new(),
+            sources: Vec::new(),
+            citation_style: crate::CitationStyle::default(),
+            footnotes: footnotes(),
+            endnotes: endnotes(),
+            properties: crate::DocProperties::default(),
+            protection: None,
+            is_final: false,
+            read_only_recommended: false,
+            merge: None,
         }
     }
 }

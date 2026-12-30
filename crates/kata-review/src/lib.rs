@@ -1,22 +1,33 @@
 #![forbid(unsafe_code)]
 
+pub mod citations;
 pub mod compare;
 pub mod fields;
 mod formula;
+pub mod grammar;
 mod hunspell;
+pub mod merge;
 pub mod search;
 pub mod spellcheck;
+pub mod thesaurus;
 
 use kata_model::{Block, Document, RevisionKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use compare::compare_documents;
-pub use fields::{TocEntry, generate_toc_entries, update_document_fields};
+pub use compare::{CompareOptions, combine_documents, compare_documents, compare_with};
+pub use fields::{
+    FieldSource, TocEntry, generate_toc_entries, marked_text, update_document_fields, update_fields,
+};
+pub use grammar::{GrammarIssue, GrammarRule, check_grammar};
+pub use merge::{
+    ADDRESS_FORMAT, Merged, Question, check_merge, merge_document, merge_questions, preview_merge,
+};
 pub use search::{
     FindOptions, SearchMatch, find_all_with_options, replace_all, word_wildcard_to_regex,
 };
 pub use spellcheck::{SpellChecker, SpellIssue};
+pub use thesaurus::{Meaning, synonyms};
 
 #[derive(Debug, Error)]
 pub enum ReviewError {

@@ -6,17 +6,19 @@
 use std::collections::BTreeMap;
 
 use kata_model::{
-    AnchorRelH, AnchorRelV, DocOp, DocPos, Document, FloatContent, FloatingObject, ImageCrop,
-    InlineKind, ObjectTransform, RunProps, Selection, Transaction, WrapMode,
+    AnchorRelH, AnchorRelV, DocOp, DocPos, Document, FloatContent, FloatingObject, Graphic, Holder,
+    ImageCrop, InlineKind, ObjectTransform, PictureFormat, RunProps, Selection, Transaction,
+    WrapMode,
 };
-use kata_primitives::{Emu, NodeId, PointTwip, RectTwip, Twip};
+use kata_primitives::{Emu, NodeId, RectTwip, Twip};
 use kata_render::picture::import_picture;
 
 use crate::controller::{AppController, DragMode, Modifiers, RibbonTab, UiKey};
 use crate::object_geometry::{
-    DragKind, DragModifiers, ObjectDrag, ObjectRef, ObjectState, ScreenFrame, format_inches,
+    DragKind, DragModifiers, ObjectDrag, ObjectRef, ObjectState, ResizeHandle, ScreenFrame,
+    bounds_of, follow_group, format_inches,
 };
-use crate::widgets::{HitTarget, WidgetAction, build_word_ui_frame};
+use crate::widgets::{HitTarget, WidgetAction};
 
 /// Run index of the inline picture at logical `offset`.
 fn picture_run(doc: &Document, para: NodeId, offset: usize) -> Option<usize> {
@@ -57,24 +59,79 @@ fn apply_to_float(fl: &mut FloatingObject, state: &ObjectState) {
     fl.y_offset = state.y;
     fl.width = state.width;
     fl.height = state.height;
-    match &mut fl.content {
-        FloatContent::Image { transform, .. } => *transform = state.transform,
-        FloatContent::TextBox { rotation_deg, .. } => {
-            *rotation_deg = (state.transform.degrees().round() as i16).rem_euclid(360);
+    fl.set_transform(state.transform);
+}
+
+/// What makes up a picture apart from its size and place.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PictureParts {
+    pub media_id: String,
+    pub crop: ImageCrop,
+    pub alt: String,
+    pub format: Box<PictureFormat>,
+}
+
+impl PictureParts {
+    fn inline(self, state: &ObjectState) -> InlineKind {
+        InlineKind::InlineImage {
+            media_id: self.media_id,
+            width: Emu::from_twip(state.width),
+            height: Emu::from_twip(state.height),
+            crop: self.crop,
+            alt: self.alt,
+            transform: state.transform,
+            format: self.format,
+        }
+    }
+
+    fn floating(self, state: &ObjectState) -> FloatContent {
+        FloatContent::Image {
+            media_id: self.media_id,
+            crop: self.crop,
+            alt: self.alt,
+            transform: state.transform,
+            format: self.format,
         }
     }
 }
 
+/// Stores an object whose text stays as it is.
+pub(crate) fn upsert(float: FloatingObject) -> DocOp {
+    DocOp::UpsertFloat {
+        float,
+        owned_paragraphs: Vec::new(),
+        owned_tables: Vec::new(),
+    }
+}
+
 impl AppController {
+    pub(crate) fn next_float_id(&self) -> u32 {
+        self.doc
+            .floats
+            .keys()
+            .next_back()
+            .map_or(1, |last| last + 1)
+    }
+
+    /// The layer in front of all objects.
+    pub(crate) fn top_layer(&self) -> i64 {
+        self.doc
+            .floats
+            .values()
+            .map(|f| f.z)
+            .max()
+            .map_or(1, |z| z + 1)
+    }
+
     /// The selected picture or text box. An inline picture counts as selected when the text
     /// selection covers exactly that picture, so copy, delete and undo need no special cases.
     pub fn selected_object(&self) -> Option<ObjectRef> {
         if let Some(id) = self.selected_float {
-            return self
-                .doc
-                .floats
-                .contains_key(&id)
-                .then_some(ObjectRef::Float(id));
+            let group = self.doc.floats.get(&id)?.group;
+            return Some(match group.filter(|_| !self.inside_group) {
+                Some(group) => ObjectRef::Group(group),
+                None => ObjectRef::Float(id),
+            });
         }
         let Selection { anchor, head } = self.doc.selection;
         let offset = anchor.byte_offset.min(head.byte_offset);
@@ -88,9 +145,51 @@ impl AppController {
         )
     }
 
+    /// The selected floating objects, with every member of a selected group.
+    pub fn selected_floats(&self) -> Vec<u32> {
+        let Some(first) = self.selected_float else {
+            return Vec::new();
+        };
+        let mut out: Vec<u32> = Vec::new();
+        for id in std::iter::once(first).chain(self.also_selected.iter().copied()) {
+            let Some(fl) = self.doc.floats.get(&id) else {
+                continue;
+            };
+            let members = match fl.group.filter(|_| !self.inside_group) {
+                Some(group) => self.group_members(group),
+                None => vec![id],
+            };
+            for id in members {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Objects of a group from the back to the front.
+    pub(crate) fn group_members(&self, group: u32) -> Vec<u32> {
+        let floats = self.doc.floats.values();
+        let mut members: Vec<_> = floats
+            .filter(|f| f.group == Some(group))
+            .map(|f| (f.z, f.id))
+            .collect();
+        members.sort_unstable();
+        members.into_iter().map(|(_, id)| id).collect()
+    }
+
     pub fn select_object(&mut self, object: ObjectRef) {
+        self.also_selected.clear();
         match object {
-            ObjectRef::Float(id) => self.selected_float = Some(id),
+            ObjectRef::Float(id) => {
+                self.inside_group = self.doc.floats.get(&id).is_some_and(|f| f.group.is_some());
+                self.selected_float = Some(id);
+            }
+            ObjectRef::Group(group) => {
+                self.inside_group = false;
+                self.selected_float = self.group_members(group).first().copied();
+            }
             ObjectRef::Inline { para, offset } => {
                 self.selected_float = None;
                 self.doc.selection = Selection {
@@ -99,7 +198,83 @@ impl AppController {
                 };
             }
         }
-        self.active_tab = RibbonTab::PictureFormat;
+        self.leave_text_of_other_objects();
+        self.active_tab = self.object_tab();
+    }
+
+    /// The cursor stays in an object only as long as that is the selected one.
+    fn leave_text_of_other_objects(&mut self) {
+        let here = self.doc.selection.head.paragraph;
+        if let Some((Holder::Float(id), _)) = self.doc.text_holder(here)
+            && self.selected_float != Some(id)
+            && let Some(fl) = self.doc.floats.get(&id)
+        {
+            self.doc.selection = Selection::caret(DocPos::body(fl.anchor_para, 0));
+        }
+    }
+
+    /// The tab for what is selected.
+    pub(crate) fn object_tab(&self) -> RibbonTab {
+        let picture = |o| self.picture_source(o).is_some();
+        if let Some(graphic) = self.selected_graphic() {
+            return match graphic {
+                Graphic::Chart(_) => RibbonTab::ChartDesign,
+                Graphic::Diagram(_) => RibbonTab::SmartArtDesign,
+                Graphic::Object(_) | Graphic::Signature(_) | Graphic::Ink(_) => {
+                    RibbonTab::PictureFormat
+                }
+            };
+        }
+        if self.selected_object().is_some_and(picture) {
+            RibbonTab::PictureFormat
+        } else {
+            RibbonTab::ShapeFormat
+        }
+    }
+
+    /// Shift or Ctrl adds another object to the selection, or takes it out again.
+    pub(crate) fn add_to_selection(&mut self, id: u32) {
+        let known = |id: &u32| self.doc.floats.contains_key(id);
+        let Some(first) = self.selected_float.filter(known) else {
+            self.pick_object(id);
+            return;
+        };
+        if self.selected_floats().contains(&id) {
+            let same = |other: u32| {
+                let group = |id| self.doc.floats.get(&id).and_then(|f| f.group);
+                other == id || (group(id).is_some() && group(id) == group(other))
+            };
+            let mut left = vec![first];
+            left.extend(self.also_selected.iter().copied());
+            left.retain(|other| !same(*other));
+            self.selected_float = left.first().copied();
+            self.also_selected = left.into_iter().skip(1).collect();
+            self.leave_picture_tab();
+        } else {
+            self.inside_group = false;
+            self.also_selected.push(id);
+        }
+    }
+
+    /// A click selects a whole group first and then the object in it.
+    pub(crate) fn pick_object(&mut self, id: u32) {
+        let group = self.doc.floats.get(&id).and_then(|f| f.group);
+        let object = match group {
+            Some(group) => {
+                let selected = self.selected_float;
+                let inside = selected.is_some_and(|other| {
+                    let same = self.doc.floats.get(&other).and_then(|f| f.group) == Some(group);
+                    same && self.also_selected.is_empty()
+                });
+                if inside {
+                    ObjectRef::Float(id)
+                } else {
+                    ObjectRef::Group(group)
+                }
+            }
+            None => ObjectRef::Float(id),
+        };
+        self.select_object(object);
     }
 
     /// Leaves object editing, placing the caret after an inline picture.
@@ -108,26 +283,75 @@ impl AppController {
             self.doc.selection = Selection::caret(DocPos::body(para, offset + 1));
         }
         self.selected_float = None;
+        self.also_selected.clear();
+        self.cropping = false;
+        self.pending_run_props = None;
+        self.leave_text_of_other_objects();
         self.leave_picture_tab();
     }
 
     pub(crate) fn leave_picture_tab(&mut self) {
-        if self.active_tab == RibbonTab::PictureFormat && self.selected_object().is_none() {
-            self.active_tab = RibbonTab::Home;
+        if matches!(
+            self.active_tab,
+            RibbonTab::PictureFormat
+                | RibbonTab::ShapeFormat
+                | RibbonTab::ChartDesign
+                | RibbonTab::SmartArtDesign
+        ) {
+            self.active_tab = if self.selected_object().is_none() {
+                RibbonTab::Home
+            } else {
+                self.object_tab()
+            };
+        }
+    }
+
+    fn float_state(&self, id: u32) -> Option<ObjectState> {
+        let fl = self.doc.floats.get(&id)?;
+        Some(ObjectState {
+            x: fl.x_offset,
+            y: fl.y_offset,
+            width: fl.width,
+            height: fl.height,
+            transform: fl.transform(),
+        })
+    }
+
+    /// The floating objects of `object` as they were before a running drag.
+    fn members_of(&self, object: ObjectRef) -> Vec<(u32, ObjectState)> {
+        if !self.drag_members.is_empty() {
+            return self.drag_members.clone();
+        }
+        let ids = match object {
+            ObjectRef::Float(id) => vec![id],
+            ObjectRef::Group(group) => self.group_members(group),
+            ObjectRef::Inline { .. } => Vec::new(),
+        };
+        let state = |id| Some((id, self.float_state(id)?));
+        ids.into_iter().filter_map(state).collect()
+    }
+
+    /// What the floating objects become when `object` gets this geometry.
+    fn followed(&self, object: ObjectRef, state: &ObjectState) -> Vec<(u32, ObjectState)> {
+        let members = self.members_of(object);
+        match object {
+            ObjectRef::Group(_) => {
+                let from = bounds_of(members.iter().map(|(_, s)| *s));
+                let from = from.unwrap_or(*state);
+                let follow = |(id, s)| (id, follow_group(s, from, *state));
+                members.into_iter().map(follow).collect()
+            }
+            ObjectRef::Float(id) => vec![(id, *state)],
+            ObjectRef::Inline { .. } => Vec::new(),
         }
     }
 
     pub fn object_state(&self, object: ObjectRef) -> Option<ObjectState> {
         match object {
-            ObjectRef::Float(id) => {
-                let fl = self.doc.floats.get(&id)?;
-                Some(ObjectState {
-                    x: fl.x_offset,
-                    y: fl.y_offset,
-                    width: fl.width,
-                    height: fl.height,
-                    transform: fl.transform(),
-                })
+            ObjectRef::Float(id) => self.float_state(id),
+            ObjectRef::Group(group) => {
+                let members = self.group_members(group);
+                bounds_of(members.into_iter().filter_map(|id| self.float_state(id)))
             }
             ObjectRef::Inline { para, offset } => {
                 let run = picture_run(&self.doc, para, offset)?;
@@ -150,22 +374,43 @@ impl AppController {
         }
     }
 
-    pub fn is_text_box(&self, object: ObjectRef) -> bool {
-        matches!(object, ObjectRef::Float(id) if self.doc.floats.get(&id)
-            .is_some_and(|fl| matches!(fl.content, FloatContent::TextBox { .. })))
+    /// Whether this is a shape or text box and not a picture.
+    /// Pictures look wrong when they are stretched, charts do not.
+    fn keeps_ratio(&self, object: ObjectRef) -> bool {
+        let parts = self.picture_source(object);
+        let drawn = parts.is_some_and(|p| p.format.graphic.is_some());
+        !drawn && !self.is_text_box(object)
     }
 
-    fn picture_source(&self, object: ObjectRef) -> Option<(String, ImageCrop, String)> {
+    pub fn is_text_box(&self, object: ObjectRef) -> bool {
+        match object {
+            ObjectRef::Float(id) => {
+                let fl = self.doc.floats.get(&id);
+                fl.is_some_and(|fl| fl.shape().is_some())
+            }
+            ObjectRef::Group(_) => true,
+            ObjectRef::Inline { .. } => false,
+        }
+    }
+
+    pub(crate) fn picture_source(&self, object: ObjectRef) -> Option<PictureParts> {
         match object {
             ObjectRef::Float(id) => match &self.doc.floats.get(&id)?.content {
                 FloatContent::Image {
                     media_id,
                     crop,
                     alt,
+                    format,
                     ..
-                } => Some((media_id.clone(), *crop, alt.clone())),
-                FloatContent::TextBox { .. } => None,
+                } => Some(PictureParts {
+                    media_id: media_id.clone(),
+                    crop: *crop,
+                    alt: alt.clone(),
+                    format: format.clone(),
+                }),
+                FloatContent::Shape(_) => None,
             },
+            ObjectRef::Group(_) => None,
             ObjectRef::Inline { para, offset } => {
                 let run = picture_run(&self.doc, para, offset)?;
                 match &self.doc.paragraph(para)?.runs[run].content {
@@ -173,22 +418,36 @@ impl AppController {
                         media_id,
                         crop,
                         alt,
+                        format,
                         ..
-                    } => Some((media_id.clone(), *crop, alt.clone())),
+                    } => Some(PictureParts {
+                        media_id: media_id.clone(),
+                        crop: *crop,
+                        alt: alt.clone(),
+                        format: format.clone(),
+                    }),
                     _ => None,
                 }
             }
         }
     }
 
+    /// The same for pictures with pixels, not for charts and the like.
+    pub(crate) fn pixels_of(&self, object: ObjectRef) -> Option<PictureParts> {
+        self.picture_source(object)
+            .filter(|p| p.format.graphic.is_none())
+    }
+
     /// Writes geometry without touching Undo history; used only for live drag previews.
     fn preview_object_state(&mut self, object: ObjectRef, state: &ObjectState) {
         match object {
-            ObjectRef::Float(id) => {
-                if let Some(fl) = self.doc.floats.get_mut(&id) {
-                    apply_to_float(fl, state);
-                    self.doc.mark_all_dirty();
+            ObjectRef::Float(_) | ObjectRef::Group(_) => {
+                for (id, state) in self.followed(object, state) {
+                    if let Some(fl) = self.doc.floats.get_mut(&id) {
+                        apply_to_float(fl, &state);
+                    }
                 }
+                self.doc.mark_all_dirty();
             }
             ObjectRef::Inline { para, offset } => {
                 if let Some(run) = picture_run(&self.doc, para, offset)
@@ -206,29 +465,40 @@ impl AppController {
         if self.object_state(object).as_ref() == Some(state) {
             return;
         }
-        let op = match object {
-            ObjectRef::Float(id) => self.doc.floats.get(&id).cloned().map(|mut float| {
-                apply_to_float(&mut float, state);
-                DocOp::UpsertFloat {
-                    float,
-                    owned_paragraphs: Vec::new(),
-                }
-            }),
+        let ops = match object {
+            ObjectRef::Float(_) | ObjectRef::Group(_) => {
+                self.moved_ops(self.followed(object, state))
+            }
             ObjectRef::Inline { para, offset } => {
-                picture_run(&self.doc, para, offset).and_then(|idx| {
+                let op = picture_run(&self.doc, para, offset).and_then(|idx| {
                     let mut runs = self.doc.paragraph(para)?.runs.clone();
                     apply_to_inline(&mut runs[idx].content, state);
                     Some(DocOp::ReplaceRuns { para, runs })
-                })
+                });
+                op.into_iter().collect()
             }
         };
-        if let Some(op) = op {
-            self.commit_in_place(label, vec![op], self.doc.selection);
+        if !ops.is_empty() {
+            self.commit_in_place(label, ops, self.doc.selection);
         }
     }
 
+    /// Gives floating objects new geometry; the ones that stay are left out.
+    fn moved_ops(&self, states: Vec<(u32, ObjectState)>) -> Vec<DocOp> {
+        let mut ops = Vec::new();
+        for (id, state) in states {
+            if self.float_state(id) != Some(state)
+                && let Some(mut float) = self.doc.floats.get(&id).cloned()
+            {
+                apply_to_float(&mut float, &state);
+                ops.push(upsert(float));
+            }
+        }
+        ops
+    }
+
     /// Commits without scrolling to the caret, which may be far from the object being edited.
-    fn commit_in_place(&mut self, label: &str, ops: Vec<DocOp>, after: Selection) {
+    pub(crate) fn commit_in_place(&mut self, label: &str, ops: Vec<DocOp>, after: Selection) {
         let scroll = self.scroll_y_px;
         self.commit_tx(Transaction::new(label, ops).with_selections(self.doc.selection, after));
         self.scroll_y_px = scroll;
@@ -253,24 +523,26 @@ impl AppController {
         });
         let floats = page.floats.iter().filter_map(|pf| {
             let fl = self.doc.floats.get(&pf.float_id)?;
+            if self.doc.hide_ink && fl.graphic().is_some_and(|g| g.ink().is_some()) {
+                return None;
+            }
             Some((ObjectRef::Float(pf.float_id), pf.rect, fl.transform()))
         });
-        inline.chain(floats).collect()
-    }
-
-    /// Pages with their window rectangle (`x`, `y`, `w`, `h`).
-    fn page_rects(&self) -> Vec<(usize, [f32; 4])> {
-        let canvas = build_word_ui_frame(self).canvas_rect;
-        let dpi = self.effective_dpi();
-        let mut top = canvas.y + Self::PAGE_GAP_PX - self.scroll_y_px;
-        let mut out = Vec::with_capacity(self.layout.pages.len());
-        for (idx, page) in self.layout.pages.iter().enumerate() {
-            let (w, h) = (page.width.to_px_f32(dpi), page.height.to_px_f32(dpi));
-            let left = canvas.x + ((canvas.w - w) * 0.5).max(20.0);
-            out.push((idx, [left, top, w, h]));
-            top += h + Self::PAGE_GAP_PX;
+        let mut all: Vec<_> = inline.chain(floats).collect();
+        // A group is around its members.
+        let mut groups: BTreeMap<u32, RectTwip> = BTreeMap::new();
+        for (object, rect, transform) in &all {
+            if let ObjectRef::Float(id) = object
+                && let Some(group) = self.doc.floats.get(id).and_then(|f| f.group)
+            {
+                let bounds = transform.bounding_rect(*rect);
+                let frame = groups.entry(group).or_insert(bounds);
+                *frame = frame.union(bounds);
+            }
         }
-        out
+        let group = |(id, rect)| (ObjectRef::Group(id), rect, ObjectTransform::default());
+        all.extend(groups.into_iter().map(group));
+        all
     }
 
     /// Window frame of `object`. Rows of a repeated table header show one picture on several
@@ -290,18 +562,9 @@ impl AppController {
     }
 
     fn doc_pos_at(&self, x: f32, y: f32) -> Option<DocPos> {
-        let dpi = self.effective_dpi();
-        let (idx, [px, py, ..]) = self
-            .page_rects()
-            .into_iter()
-            .find(|(_, [_, py, _, ph])| y >= *py && y <= py + ph)?;
-        self.layout.hit_test(
-            self.layout.pages[idx].page_index,
-            PointTwip {
-                x: Twip::from_px_f32((x - px).max(0.0), dpi),
-                y: Twip::from_px_f32((y - py).max(0.0), dpi),
-            },
-        )
+        let (page, mut at) = self.page_point(x, y)?;
+        (at.x, at.y) = (at.x.max_zero(), at.y.max_zero());
+        self.layout.hit_test(page, at)
     }
 
     /// Whether a hit target really covers the point; turned objects do not fill their bounds.
@@ -310,6 +573,7 @@ impl AppController {
             && match &hit.action {
                 WidgetAction::ObjectSelect(frame) => {
                     frame.contains(x, y)
+                        && self.is_on_ink(frame.object, x, y)
                         && !(self.is_behind_text(frame.object) && self.is_over_text(frame, x, y))
                 }
                 _ => true,
@@ -347,10 +611,16 @@ impl AppController {
     // --------------------------------------------------------------------------------- dragging
 
     pub(crate) fn begin_object_drag(&mut self, object: ObjectRef, kind: DragKind, x: f32, y: f32) {
-        self.select_object(object);
+        if self.selected_object() != Some(object) {
+            self.select_object(object);
+        }
+        self.drag_members.clear();
         if let (Some(origin), Some(frame)) =
             (self.object_state(object), self.object_frame(object, (x, y)))
         {
+            let ids = self.selected_floats();
+            let state = |id| Some((id, self.float_state(id)?));
+            self.drag_members = ids.into_iter().filter_map(state).collect();
             self.drag_mode = DragMode::Object(ObjectDrag {
                 kind,
                 start: (x, y),
@@ -361,12 +631,30 @@ impl AppController {
         }
     }
 
+    /// Whether other objects that are not in one group with it move along.
+    fn moves_others(&self, drag: &ObjectDrag) -> bool {
+        drag.kind == DragKind::Move && !self.also_selected.is_empty()
+    }
+
+    fn others_moved(&self, drag: &ObjectDrag, state: &ObjectState) -> Vec<(u32, ObjectState)> {
+        let (dx, dy) = (state.x - drag.origin.x, state.y - drag.origin.y);
+        let moved = |(id, s): &(u32, ObjectState)| {
+            let state = ObjectState {
+                x: s.x + dx,
+                y: s.y + dy,
+                ..*s
+            };
+            (*id, state)
+        };
+        self.drag_members.iter().map(moved).collect()
+    }
+
     fn drag_state(&self, drag: &ObjectDrag, x: f32, y: f32) -> ObjectState {
         let mods = DragModifiers {
             shift: self.held_modifiers.shift,
             ctrl: self.held_modifiers.primary(),
         };
-        let keep_ratio = !self.is_text_box(drag.frame.object);
+        let keep_ratio = self.keeps_ratio(drag.frame.object);
         drag.state_at(x, y, mods, keep_ratio, self.effective_dpi())
     }
 
@@ -388,7 +676,18 @@ impl AppController {
         if self.object_state(object) == Some(state) {
             return;
         }
-        self.preview_object_state(object, &state);
+        if let DragKind::Crop(_) = drag.kind {
+            self.preview_crop(object, &drag.origin, &state);
+        } else if self.moves_others(&drag) {
+            for (id, state) in self.others_moved(&drag, &state) {
+                if let Some(fl) = self.doc.floats.get_mut(&id) {
+                    apply_to_float(fl, &state);
+                }
+            }
+            self.doc.mark_all_dirty();
+        } else {
+            self.preview_object_state(object, &state);
+        }
         self.relayout();
         self.status_message = Some(match drag.kind {
             DragKind::Rotate => format!("Rotation: {:.0}°", state.transform.degrees()),
@@ -405,7 +704,12 @@ impl AppController {
             return;
         };
         self.drag_mode = DragMode::None;
+        let into = self.click_into.take();
         if !drag.active {
+            self.drag_members.clear();
+            if let Some(id) = into {
+                self.pick_object(id);
+            }
             return;
         }
         let object = drag.frame.object;
@@ -415,10 +719,21 @@ impl AppController {
             return;
         }
         let state = self.drag_state(&drag, x, y);
-        self.preview_object_state(object, &drag.origin);
+        self.undo_preview(&drag);
+        if let DragKind::Crop(_) = drag.kind {
+            self.finish_crop(object, &drag.origin, &state);
+            return;
+        }
+        if self.moves_others(&drag) {
+            let ops = self.moved_ops(self.others_moved(&drag, &state));
+            self.drag_members.clear();
+            self.commit_in_place("Move Objects", ops, self.doc.selection);
+            return;
+        }
+        self.drag_members.clear();
         let label = match drag.kind {
             DragKind::Move => "Move Object",
-            DragKind::Resize(_) => "Resize Object",
+            DragKind::Resize(_) | DragKind::Crop(_) => "Resize Object",
             DragKind::Rotate => "Rotate Object",
         };
         self.status_message = None;
@@ -432,10 +747,152 @@ impl AppController {
             return false;
         };
         self.drag_mode = DragMode::None;
-        self.preview_object_state(drag.frame.object, &drag.origin);
+        self.undo_preview(&drag);
+        self.drag_members.clear();
         self.relayout();
         self.status_message = None;
         true
+    }
+
+    /// Puts everything back to where it was when the drag began.
+    fn undo_preview(&mut self, drag: &ObjectDrag) {
+        for (id, state) in self.drag_members.clone() {
+            if let Some(fl) = self.doc.floats.get_mut(&id) {
+                apply_to_float(fl, &state);
+            }
+        }
+        match drag.kind {
+            DragKind::Crop(_) => {
+                self.restore_crop(drag.frame.object, &drag.origin);
+            }
+            _ => self.preview_object_state(drag.frame.object, &drag.origin),
+        }
+        self.doc.mark_all_dirty();
+    }
+
+    /// The crop that keeps the scale of a picture when its frame changes, and the frame that is
+    /// possible: no edge goes beyond the picture.
+    fn cropped(
+        &self,
+        origin: &ObjectState,
+        state: &ObjectState,
+    ) -> Option<(ObjectState, ImageCrop)> {
+        let old = self.crop_before?;
+        let kept = |a: u16, b: u16| f64::from(1000 - (a + b).min(990)) / 1000.0;
+        let full_w = f64::from(origin.width.0) / kept(old.left_permille, old.right_permille);
+        let full_h = f64::from(origin.height.0) / kept(old.top_permille, old.bottom_permille);
+        // How far the edges moved, in the picture's own directions
+        let middle = |s: &ObjectState| {
+            let half = |at: Twip, side: Twip| f64::from(at.0) + f64::from(side.0) / 2.0;
+            (half(s.x, s.width), half(s.y, s.height))
+        };
+        let ((ox, oy), (nx, ny)) = (middle(origin), middle(state));
+        let (sin, cos) = origin.transform.degrees().to_radians().sin_cos();
+        let (dx, dy) = (nx - ox, ny - oy);
+        let (mut mx, mut my) = (dx * cos + dy * sin, -dx * sin + dy * cos);
+        let wider = f64::from(state.width.0 - origin.width.0) / 2.0;
+        let higher = f64::from(state.height.0 - origin.height.0) / 2.0;
+        if origin.transform.flip_h {
+            mx = -mx;
+        }
+        if origin.transform.flip_v {
+            my = -my;
+        }
+        let edge = |old: u16, outward: f64, full: f64| {
+            (f64::from(old) - outward / full.max(1.0) * 1000.0).clamp(0.0, 950.0)
+        };
+        let left = edge(old.left_permille, wider - mx, full_w);
+        let right = edge(old.right_permille, wider + mx, full_w).min(980.0 - left);
+        let top = edge(old.top_permille, higher - my, full_h);
+        let bottom = edge(old.bottom_permille, higher + my, full_h).min(980.0 - top);
+        let round = |v: f64| v.round().max(0.0) as u16;
+        let crop = ImageCrop {
+            left_permille: round(left),
+            top_permille: round(top),
+            right_permille: round(right),
+            bottom_permille: round(bottom),
+        };
+        let width = full_w * (1000.0 - left - right) / 1000.0;
+        let height = full_h * (1000.0 - top - bottom) / 1000.0;
+        // The middle of the new frame, from the edges that were really possible
+        let shift = |lo: f64, hi: f64, before: (u16, u16), full: f64| {
+            let lo = lo - f64::from(before.0);
+            let hi = hi - f64::from(before.1);
+            (lo - hi) / 2000.0 * full
+        };
+        let mut sx = shift(left, right, (old.left_permille, old.right_permille), full_w);
+        let mut sy = shift(top, bottom, (old.top_permille, old.bottom_permille), full_h);
+        if origin.transform.flip_h {
+            sx = -sx;
+        }
+        if origin.transform.flip_v {
+            sy = -sy;
+        }
+        let (cx, cy) = (ox + sx * cos - sy * sin, oy + sx * sin + sy * cos);
+        let frame = ObjectState {
+            x: Twip((cx - width / 2.0).round() as i32),
+            y: Twip((cy - height / 2.0).round() as i32),
+            width: Twip((width.round() as i32).max(1)),
+            height: Twip((height.round() as i32).max(1)),
+            transform: origin.transform,
+        };
+        Some((frame, crop))
+    }
+
+    fn show_crop(&mut self, object: ObjectRef, state: &ObjectState, new: ImageCrop) {
+        self.preview_object_state(object, state);
+        match object {
+            ObjectRef::Float(id) => {
+                if let Some(FloatContent::Image { crop, .. }) =
+                    self.doc.floats.get_mut(&id).map(|f| &mut f.content)
+                {
+                    *crop = new;
+                }
+            }
+            ObjectRef::Inline { para, offset } => {
+                if let Some(run) = picture_run(&self.doc, para, offset)
+                    && let Some(p) = self.doc.paragraphs.get_mut(&para)
+                    && let InlineKind::InlineImage { crop, .. } = &mut p.runs[run].content
+                {
+                    *crop = new;
+                }
+            }
+            ObjectRef::Group(_) => {}
+        }
+    }
+
+    fn preview_crop(&mut self, object: ObjectRef, origin: &ObjectState, state: &ObjectState) {
+        if let Some((frame, crop)) = self.cropped(origin, state) {
+            self.show_crop(object, &frame, crop);
+        }
+    }
+
+    fn restore_crop(&mut self, object: ObjectRef, origin: &ObjectState) {
+        if let Some(crop) = self.crop_before {
+            self.show_crop(object, origin, crop);
+        }
+    }
+
+    fn finish_crop(&mut self, object: ObjectRef, origin: &ObjectState, state: &ObjectState) {
+        let new = self.cropped(origin, state);
+        self.drag_members.clear();
+        self.crop_before = None;
+        if let Some((frame, crop)) = new.filter(|_| self.selected_object() == Some(object)) {
+            self.edit_picture("Crop Picture", Vec::new(), Some(frame), |p| p.crop = crop);
+        }
+        self.relayout();
+    }
+
+    /// Starts moving an edge of the visible part.
+    pub(crate) fn begin_crop_drag(
+        &mut self,
+        object: ObjectRef,
+        handle: ResizeHandle,
+        x: f32,
+        y: f32,
+    ) {
+        self.crop_before = self.pixels_of(object).map(|p| p.crop);
+        self.begin_object_drag(object, DragKind::Crop(handle), x, y);
     }
 
     fn move_inline_picture(&mut self, para: NodeId, offset: usize, x: f32, y: f32) {
@@ -478,11 +935,37 @@ impl AppController {
 
     // --------------------------------------------------------------------------------- commands
 
-    fn edit_selected(&mut self, label: &str, edit: impl FnOnce(ObjectState) -> ObjectState) {
-        if let Some(object) = self.selected_object()
-            && let Some(state) = self.object_state(object)
-        {
-            self.commit_object_state(label, object, &edit(state));
+    pub(crate) fn edit_selected(&mut self, label: &str, edit: impl Fn(ObjectState) -> ObjectState) {
+        let Some(object) = self.selected_object() else {
+            return;
+        };
+        if self.also_selected.is_empty() {
+            if let Some(state) = self.object_state(object) {
+                let new = edit(state);
+                if let Some(graphic) = self.selected_graphic()
+                    && new.transform != state.transform
+                    && !graphic.turns()
+                {
+                    let name = graphic.name();
+                    self.say(format!("{name}: this cannot be turned or flipped"));
+                    return;
+                }
+                self.commit_object_state(label, object, &new);
+            }
+            return;
+        }
+        let ids = self.selected_floats().into_iter();
+        let states = ids.filter_map(|id| {
+            let old = self.float_state(id)?;
+            let mut new = edit(old);
+            if self.doc.floats.get(&id)?.graphic().is_some() {
+                new.transform = old.transform;
+            }
+            Some((id, new))
+        });
+        let ops = self.moved_ops(states.collect());
+        if !ops.is_empty() {
+            self.commit_in_place(label, ops, self.doc.selection);
         }
     }
 
@@ -501,14 +984,10 @@ impl AppController {
         });
     }
 
-    /// Mirrors the picture as seen on the page. The model mirrors before turning, so the turn has
-    /// to be reversed to flip along the page axis rather than the picture's own.
+    /// Mirrors the object as seen on the page. The model mirrors before turning, so the turn has
+    /// to be reversed to flip along the page axis rather than the object's own.
     pub fn flip_selected_object(&mut self, horizontal: bool) {
-        if self.selected_object().is_some_and(|o| self.is_text_box(o)) {
-            self.status_message = Some("Text boxes cannot be flipped".into());
-            return;
-        }
-        self.edit_selected("Flip Picture", |s| {
+        self.edit_selected("Flip Object", |s| {
             let mut transform = s.transform.with_rotation(-i64::from(s.transform.rotation));
             if horizontal {
                 transform.flip_h = !transform.flip_h;
@@ -521,7 +1000,7 @@ impl AppController {
 
     /// Sets one side; pictures keep their proportions, text boxes do not.
     pub fn set_selected_object_side(&mut self, side: Twip, is_width: bool) {
-        let keep_ratio = self.selected_object().is_some_and(|o| !self.is_text_box(o));
+        let keep_ratio = self.selected_object().is_some_and(|o| self.keeps_ratio(o));
         self.edit_selected("Resize Object", |s| {
             let current = if is_width { s.width } else { s.height };
             if keep_ratio {
@@ -541,7 +1020,7 @@ impl AppController {
         };
         let original = self
             .picture_source(object)
-            .and_then(|(id, crop, _)| Some((self.doc.media.get(&id)?.clone(), crop)))
+            .and_then(|p| Some((self.doc.media.get(&p.media_id)?.clone(), p.crop)))
             .and_then(|(bytes, crop)| Some((import_picture(bytes).ok()?, crop)));
         let Some((picture, crop)) = original else {
             self.status_message = Some("Only pictures can be reset".into());
@@ -567,72 +1046,77 @@ impl AppController {
     }
 
     pub(crate) fn selected_alt_text(&self) -> String {
-        let source = self.selected_object().and_then(|o| self.picture_source(o));
-        source.map_or_else(String::new, |(_, _, alt)| alt)
+        let Some(object) = self.selected_object() else {
+            return String::new();
+        };
+        if let ObjectRef::Float(id) = object
+            && let Some(fl) = self.doc.floats.get(&id)
+        {
+            return fl.alt().to_string();
+        }
+        self.picture_source(object)
+            .map_or_else(String::new, |p| p.alt)
     }
 
     pub(crate) fn set_selected_alt_text(&mut self, text: &str) {
         let text = text.to_string();
-        self.edit_picture("Alt Text", Vec::new(), None, |_, _, alt| *alt = text);
+        if self.selected_object().is_some_and(|o| self.is_text_box(o)) {
+            self.edit_shapes("Alt Text", |shape| shape.alt.clone_from(&text));
+        } else {
+            self.edit_picture("Alt Text", Vec::new(), None, |p| p.alt = text);
+        }
     }
 
-    /// Changes which picture is shown, how it is cropped, or its description.
-    fn edit_picture(
+    /// Changes the selected picture as one step.
+    pub(crate) fn edit_picture(
         &mut self,
         label: &str,
         mut ops: Vec<DocOp>,
         state: Option<ObjectState>,
-        edit: impl FnOnce(&mut String, &mut ImageCrop, &mut String),
+        edit: impl FnOnce(&mut PictureParts),
     ) {
-        let op = match self.selected_object() {
-            Some(ObjectRef::Float(id)) => {
-                self.doc.floats.get(&id).cloned().and_then(|mut float| {
-                    if let Some(state) = &state {
-                        apply_to_float(&mut float, state);
-                    }
-                    let FloatContent::Image {
-                        media_id,
-                        crop,
-                        alt,
-                        ..
-                    } = &mut float.content
-                    else {
-                        return None;
-                    };
-                    edit(media_id, crop, alt);
-                    Some(DocOp::UpsertFloat {
-                        float,
-                        owned_paragraphs: Vec::new(),
-                    })
-                })
-            }
-            Some(ObjectRef::Inline { para, offset }) => picture_run(&self.doc, para, offset)
-                .and_then(|idx| {
+        let object = self.selected_object();
+        let picture = object.and_then(|o| {
+            let state = state.or_else(|| self.object_state(o));
+            Some((o, self.picture_source(o)?, state?))
+        });
+        let Some((object, mut parts, state)) = picture else {
+            self.say("Select a picture first");
+            return;
+        };
+        edit(&mut parts);
+        let op = match object {
+            ObjectRef::Float(id) => self.doc.floats.get(&id).cloned().map(|mut float| {
+                apply_to_float(&mut float, &state);
+                float.content = parts.floating(&state);
+                upsert(float)
+            }),
+            ObjectRef::Inline { para, offset } => {
+                picture_run(&self.doc, para, offset).and_then(|idx| {
                     let mut runs = self.doc.paragraph(para)?.runs.clone();
                     let content = &mut runs[idx].content;
-                    if let Some(state) = &state {
-                        apply_to_inline(content, state);
-                    }
-                    let InlineKind::InlineImage {
+                    apply_to_inline(content, &state);
+                    if let InlineKind::InlineImage {
                         media_id,
                         crop,
                         alt,
+                        format,
                         ..
                     } = content
-                    else {
-                        return None;
-                    };
-                    edit(media_id, crop, alt);
+                    {
+                        *media_id = parts.media_id;
+                        *crop = parts.crop;
+                        *alt = parts.alt;
+                        *format = parts.format;
+                    }
                     Some(DocOp::ReplaceRuns { para, runs })
-                }),
-            None => None,
-        };
-        match op {
-            Some(op) => {
-                ops.push(op);
-                self.commit_in_place(label, ops, self.doc.selection);
+                })
             }
-            None => self.say("Select a picture first"),
+            ObjectRef::Group(_) => None,
+        };
+        if let Some(op) = op {
+            ops.push(op);
+            self.commit_in_place(label, ops, self.doc.selection);
         }
     }
 
@@ -652,7 +1136,7 @@ impl AppController {
             && top + bottom <= 95.0;
         let picture = self
             .selected_object()
-            .and_then(|o| Some((self.picture_source(o)?.1, self.object_state(o)?)));
+            .and_then(|o| Some((self.pixels_of(o)?.crop, self.object_state(o)?)));
         let Some((old, mut state)) = picture.filter(|_| fits) else {
             return false;
         };
@@ -678,9 +1162,7 @@ impl AppController {
             old.top_permille + old.bottom_permille,
             new.top_permille + new.bottom_permille,
         );
-        self.edit_picture("Crop Picture", Vec::new(), Some(state), |_, crop, _| {
-            *crop = new;
-        });
+        self.edit_picture("Crop Picture", Vec::new(), Some(state), |p| p.crop = new);
         true
     }
 
@@ -706,19 +1188,27 @@ impl AppController {
             bytes: picture.bytes,
         }];
         let name = name.to_string();
-        self.edit_picture("Change Picture", ops, Some(state), |media_id, crop, alt| {
-            *media_id = new_id;
-            *crop = ImageCrop::default();
-            *alt = name;
+        self.edit_picture("Change Picture", ops, Some(state), |p| {
+            p.media_id = new_id;
+            p.crop = ImageCrop::default();
+            p.alt = name;
         });
     }
 
     pub fn delete_selected_object(&mut self) {
         match self.selected_object() {
-            Some(ObjectRef::Float(id)) => {
+            Some(ObjectRef::Float(_) | ObjectRef::Group(_)) => {
+                let ids = self.selected_floats();
+                let anchor = ids.first().and_then(|id| self.doc.floats.get(id));
+                let anchor = anchor.map(|f| f.anchor_para);
+                let after = match (self.text_object(), anchor) {
+                    (Some(_), Some(para)) => Selection::caret(DocPos::body(para, 0)),
+                    _ => self.doc.selection,
+                };
                 self.selected_float = None;
-                let ops = vec![DocOp::RemoveFloat { id }];
-                self.commit_in_place("Delete Object", ops, self.doc.selection);
+                self.also_selected.clear();
+                let ops = ids.into_iter().map(|id| DocOp::RemoveFloat { id });
+                self.commit_in_place("Delete Object", ops.collect(), after);
             }
             Some(ObjectRef::Inline { para, offset }) => {
                 let ops = vec![DocOp::DeleteRange {
@@ -737,20 +1227,8 @@ impl AppController {
     /// Changes text wrapping. `None` puts a picture in line with the text.
     pub fn set_selected_object_wrap(&mut self, wrap: Option<WrapMode>) {
         match (self.selected_object(), wrap) {
-            (Some(ObjectRef::Float(id)), Some(wrap_mode)) => {
-                if let Some(fl) = self.doc.floats.get(&id)
-                    && fl.wrap_mode != wrap_mode
-                {
-                    let float = FloatingObject {
-                        wrap_mode,
-                        ..fl.clone()
-                    };
-                    let ops = vec![DocOp::UpsertFloat {
-                        float,
-                        owned_paragraphs: Vec::new(),
-                    }];
-                    self.commit_in_place("Wrap Text", ops, self.doc.selection);
-                }
+            (Some(ObjectRef::Float(_) | ObjectRef::Group(_)), Some(wrap)) => {
+                self.edit_floats("Wrap Text", |fl| fl.wrap_mode = wrap);
             }
             (Some(object @ ObjectRef::Float(_)), None) => self.float_to_inline(object),
             (Some(object @ ObjectRef::Inline { .. }), Some(wrap)) => {
@@ -760,24 +1238,34 @@ impl AppController {
         }
     }
 
+    /// Changes every selected floating object as one step.
+    pub(crate) fn edit_floats(&mut self, label: &str, edit: impl Fn(&mut FloatingObject)) {
+        let mut ops = Vec::new();
+        for id in self.selected_floats() {
+            if let Some(old) = self.doc.floats.get(&id) {
+                let mut float = old.clone();
+                edit(&mut float);
+                if float != *old {
+                    ops.push(upsert(float));
+                }
+            }
+        }
+        if !ops.is_empty() {
+            self.commit_in_place(label, ops, self.doc.selection);
+        }
+    }
+
     fn float_to_inline(&mut self, object: ObjectRef) {
         let ObjectRef::Float(id) = object else { return };
-        let (Some((media_id, crop, alt)), Some(state), Some(para)) = (
+        let (Some(parts), Some(state), Some(para)) = (
             self.picture_source(object),
             self.object_state(object),
             self.doc.floats.get(&id).map(|fl| fl.anchor_para),
         ) else {
-            self.status_message = Some("Text boxes cannot be placed in line with text".into());
+            self.status_message = Some("Shapes cannot be placed in line with text".into());
             return;
         };
-        let item = InlineKind::InlineImage {
-            media_id,
-            width: Emu::from_twip(state.width),
-            height: Emu::from_twip(state.height),
-            crop,
-            alt,
-            transform: state.transform,
-        };
+        let item = parts.inline(&state);
         let ops = vec![
             DocOp::RemoveFloat { id },
             DocOp::InsertInline {
@@ -811,19 +1299,14 @@ impl AppController {
             let top = page.lines.iter().find(|l| l.line.para_id == para)?.y;
             Some((frame.x - page.body_rect.x, frame.y - top))
         });
-        let (Some((x_offset, y_offset)), Some((media_id, crop, alt)), Some(state)) = (
+        let (Some((x_offset, y_offset)), Some(parts), Some(state)) = (
             placed,
             self.picture_source(object),
             self.object_state(object),
         ) else {
             return;
         };
-        let id = self
-            .doc
-            .floats
-            .keys()
-            .next_back()
-            .map_or(1, |last| last + 1);
+        let id = self.next_float_id();
         let float = FloatingObject {
             id,
             anchor_para: para,
@@ -834,12 +1317,9 @@ impl AppController {
             wrap_mode,
             rel_h: AnchorRelH::Margin,
             rel_v: AnchorRelV::Paragraph,
-            content: FloatContent::Image {
-                media_id,
-                crop,
-                alt,
-                transform: state.transform,
-            },
+            content: parts.floating(&state),
+            z: self.top_layer(),
+            ..FloatingObject::default()
         };
         let ops = vec![
             DocOp::DeleteRange {
@@ -847,10 +1327,7 @@ impl AppController {
                 start: offset,
                 end: offset + 1,
             },
-            DocOp::UpsertFloat {
-                float,
-                owned_paragraphs: Vec::new(),
-            },
+            upsert(float),
         ];
         self.commit_in_place(
             "Wrap Text",
@@ -865,8 +1342,30 @@ impl AppController {
         let Some(object) = self.selected_object() else {
             return false;
         };
-        let floating = matches!(object, ObjectRef::Float(_));
+        let floating = !matches!(object, ObjectRef::Inline { .. });
+        if self.cropping && matches!(key, UiKey::Escape | UiKey::Enter) {
+            self.cropping = false;
+            return true;
+        }
+        if self.text_object().is_some() {
+            // The keys are for the text in it. Escape selects the object as a whole.
+            if key == UiKey::Escape {
+                self.leave_object_text();
+                return true;
+            }
+            return false;
+        }
         match key {
+            UiKey::Enter | UiKey::F(2) if self.is_text_box(object) && !mods.primary() => {
+                return self.write_in_selected();
+            }
+            UiKey::Enter | UiKey::F(2) if self.selected_graphic().is_some() && !mods.primary() => {
+                return self.open_object(object);
+            }
+            UiKey::Tab if !mods.primary() && self.choose_next_entry(mods.shift) => {}
+            UiKey::Escape if self.chosen_entry().is_some() => self.diagram_entry = None,
+            UiKey::Delete | UiKey::Backspace if self.delete_chosen_entry() => {}
+            UiKey::Tab if floating && !mods.primary() => self.select_next_object(mods.shift),
             UiKey::Left if mods.alt => self.rotate_selected_object(-15.0),
             UiKey::Right if mods.alt => self.rotate_selected_object(15.0),
             UiKey::Escape => self.deselect_object(),
@@ -908,10 +1407,10 @@ impl AppController {
                 self.copy_selected_float(cut);
             }
             _ => {
-                // Any other editing key goes to the text, as it does in Word.
-                if floating && !mods.primary() && !mods.alt {
-                    self.selected_float = None;
-                    self.leave_picture_tab();
+                // Typing goes into a shape, and next to a picture into the text of the document.
+                let types = matches!(key, UiKey::Char(_) | UiKey::Space);
+                if floating && !mods.primary() && !mods.alt && types && !self.write_in_selected() {
+                    self.deselect_object();
                 }
                 return false;
             }
@@ -921,30 +1420,32 @@ impl AppController {
 
     /// Copies a floating picture; pasting inserts it in line with the text.
     pub(crate) fn copy_selected_float(&mut self, cut: bool) {
-        let Some(object @ ObjectRef::Float(_)) = self.selected_object() else {
+        let Some(object @ (ObjectRef::Float(_) | ObjectRef::Group(_))) = self.selected_object()
+        else {
             return;
         };
-        let (Some((media_id, crop, alt)), Some(state)) =
-            (self.picture_source(object), self.object_state(object))
-        else {
-            self.status_message = Some("Text boxes cannot be copied yet".into());
+        let packed = self.pack_selected_objects();
+        let picture = self
+            .picture_source(object)
+            .filter(|_| self.also_selected.is_empty());
+        let (Some(parts), Some(state)) = (picture, self.object_state(object)) else {
+            let mut bundle = kata_io::ClipboardBundle::from_plain_text("");
+            bundle.plain_text = self.text_of_selected_objects();
+            self.store_clipboard(bundle);
+            self.copied_objects = packed;
+            if cut {
+                self.delete_selected_object();
+            }
             return;
         };
         let media: BTreeMap<_, _> = self
             .doc
             .media
-            .get_key_value(&media_id)
+            .get_key_value(&parts.media_id)
             .map(|(k, v)| (k.clone(), v.clone()))
             .into_iter()
             .collect();
-        let item = InlineKind::InlineImage {
-            media_id,
-            width: Emu::from_twip(state.width),
-            height: Emu::from_twip(state.height),
-            crop,
-            alt,
-            transform: state.transform,
-        };
+        let item = parts.inline(&state);
         self.store_clipboard(kata_io::ClipboardBundle::from_picture(item, media));
         if cut {
             self.delete_selected_object();
@@ -954,7 +1455,7 @@ impl AppController {
     // -------------------------------------------------------------------------------- inserting
 
     /// Factor that shrinks an object to the text area around the caret; never enlarges.
-    fn fit_factor(&self, state: &ObjectState) -> f64 {
+    pub(crate) fn fit_factor(&self, state: &ObjectState) -> f64 {
         let para = self.doc.selection.head.paragraph;
         let page = self
             .layout
@@ -974,12 +1475,44 @@ impl AppController {
             .min(1.0)
     }
 
-    fn unused_media_id(&self, extension: &str) -> String {
+    pub(crate) fn unused_media_id(&self, extension: &str) -> String {
+        self.new_media_id(extension, 0)
+    }
+
+    /// A free name when `taken` others are about to be used.
+    pub(crate) fn new_media_id(&self, extension: &str, taken: usize) -> String {
         // One more name than there are pictures, so at least one of them is free.
-        (1..=self.doc.media.len() + 1)
+        (1..=self.doc.media.len() + taken + 1)
             .map(|n| format!("image{n}.{extension}"))
-            .find(|id| !self.doc.media.contains_key(id))
+            .filter(|id| !self.doc.media.contains_key(id))
+            .nth(taken)
             .expect("more names than pictures")
+    }
+
+    /// Shows other pictures at these places of a paragraph.
+    pub(crate) fn replace_inline_pictures(
+        &self,
+        para: NodeId,
+        pictures: Vec<(usize, PictureParts)>,
+    ) -> Option<DocOp> {
+        let mut runs = self.doc.paragraph(para)?.runs.clone();
+        for (offset, parts) in pictures {
+            let idx = picture_run(&self.doc, para, offset)?;
+            if let InlineKind::InlineImage {
+                media_id,
+                crop,
+                alt,
+                format,
+                ..
+            } = &mut runs[idx].content
+            {
+                *media_id = parts.media_id;
+                *crop = parts.crop;
+                *alt = parts.alt;
+                *format = parts.format;
+            }
+        }
+        Some(DocOp::ReplaceRuns { para, runs })
     }
 
     /// Inserts a picture at its natural size, shrunk to fit the text area, replacing any selection.
@@ -1016,6 +1549,7 @@ impl AppController {
                 crop: ImageCrop::default(),
                 alt: alt.to_string(),
                 transform: state.transform,
+                format: Box::default(),
             },
             props: RunProps::default(),
         });

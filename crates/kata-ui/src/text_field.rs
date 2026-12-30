@@ -13,6 +13,10 @@ pub enum FieldId {
     FolderName,
     PrintCopies,
     PrintPages,
+    /// A field of a dialog.
+    Form(&'static str),
+    /// A line of a field with several lines.
+    Line(&'static str, usize),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -21,6 +25,8 @@ pub struct TextField {
     cursor: usize,
     /// Where the selection started; the same as `cursor` when nothing is selected.
     anchor: usize,
+    /// Whether line breaks can be typed.
+    lines: bool,
 }
 
 impl TextField {
@@ -32,7 +38,52 @@ impl TextField {
             text,
             cursor: end,
             anchor: end,
+            lines: false,
         }
+    }
+
+    /// A field with several lines.
+    pub fn with_lines(text: impl Into<String>) -> Self {
+        Self {
+            lines: true,
+            ..Self::new(text)
+        }
+    }
+
+    pub fn has_lines(&self) -> bool {
+        self.lines
+    }
+
+    /// Where a line starts, and its text.
+    pub fn line(&self, n: usize) -> (usize, &str) {
+        let mut start = 0;
+        for (at, line) in self.text.split('\n').enumerate() {
+            if at == n {
+                return (start, line);
+            }
+            start += line.len() + 1;
+        }
+        (self.text.len(), "")
+    }
+
+    /// The same place in the line above or below, by letters.
+    fn beside_line(&self, down: bool) -> usize {
+        let n = self.text[..self.cursor].matches('\n').count();
+        let (start, _) = self.line(n);
+        let letters = self.text[start..self.cursor].graphemes(true).count();
+        let to = match (n, down) {
+            (0, false) => return 0,
+            (n, false) => n - 1,
+            (n, true) if n == self.text.matches('\n').count() => return self.text.len(),
+            (n, true) => n + 1,
+        };
+        let (start, line) = self.line(to);
+        start
+            + line
+                .graphemes(true)
+                .take(letters)
+                .map(str::len)
+                .sum::<usize>()
     }
 
     pub fn text(&self) -> &str {
@@ -87,7 +138,8 @@ impl TextField {
 
     /// Types text in place of the selection. Line breaks and other control characters are left out.
     pub fn insert(&mut self, text: &str) {
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        let kept = |c: &char| !c.is_control() || (self.lines && *c == '\n');
+        let text: String = text.chars().filter(kept).collect();
         let selected = self.selection();
         self.text.replace_range(selected.clone(), &text);
         self.place_cursor(selected.start + text.len(), false);
@@ -126,6 +178,20 @@ impl TextField {
             }
             UiKey::Right if whole_words => {
                 self.place_cursor(self.word_after(self.cursor), mods.shift);
+            }
+            UiKey::Enter if self.lines => self.insert("\n"),
+            UiKey::Up | UiKey::Down if self.lines => {
+                self.place_cursor(self.beside_line(key == UiKey::Down), mods.shift);
+            }
+            UiKey::Home | UiKey::End if self.lines && !mods.primary() => {
+                let n = self.text[..self.cursor].matches('\n').count();
+                let (start, line) = self.line(n);
+                let at = if key == UiKey::Home {
+                    start
+                } else {
+                    start + line.len()
+                };
+                self.place_cursor(at, mods.shift);
             }
             UiKey::Left => self.place_cursor(self.before(self.cursor), mods.shift),
             UiKey::Right => self.place_cursor(self.after(self.cursor), mods.shift),
@@ -226,5 +292,22 @@ mod tests {
         for key in [UiKey::Left, UiKey::Right, UiKey::Backspace, UiKey::Delete] {
             assert!(field.press(key, ctrl) && field.text().is_empty());
         }
+    }
+
+    #[test]
+    fn lines_can_be_typed() {
+        let mut field = TextField::with_lines("Ann\r\nMain Street");
+        field.select_all();
+        field.insert("Ann\r\nMain Street");
+        field.press(UiKey::Enter, PLAIN);
+        field.insert("Rome");
+        assert_eq!(field.text(), "Ann\nMain Street\nRome");
+        field.press(UiKey::Up, PLAIN);
+        field.insert("*");
+        field.press(UiKey::Up, PLAIN);
+        field.press(UiKey::Home, PLAIN);
+        field.insert("*");
+        assert_eq!(field.text(), "*Ann\nMain* Street\nRome");
+        assert_eq!(field.line(1), (5, "Main* Street"));
     }
 }

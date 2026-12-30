@@ -3,10 +3,12 @@ use std::io::{Cursor, Read};
 
 use kata_io::{export_pdf_bytes, import_html, import_rtf};
 use kata_layout::LayoutEngine;
+use kata_model::shape::Shape;
 use kata_model::{
     Alignment, AnchorRelH, AnchorRelV, Block, ColorValue, Comment, DocOp, Document, FloatContent,
-    FloatingObject, ListRef, MathExpr, NoteStory, Orientation, Paragraph, ParagraphProps, Run,
-    RunProps, Section, SectionBreakType, SectionProps, ToggleProp, Transaction, WrapMode,
+    FloatingObject, ListRef, MathExpr, NoteStory, ObjectTransform, Orientation, Paragraph,
+    ParagraphProps, Run, RunProps, Section, SectionBreakType, SectionProps, ToggleProp,
+    Transaction, WrapMode,
 };
 use kata_ooxml::{read_docx_bytes, write_docx_bytes};
 use kata_primitives::{Color, Twip};
@@ -250,6 +252,7 @@ fn tc_oox_004_and_008_fifty_document_corpus_and_opc_schema_validation() {
                     NoteStory {
                         id: 1,
                         blocks: vec![Block::Paragraph(fn_p)],
+                        mark: None,
                     },
                 );
                 let mut runs = doc.paragraph(p0).unwrap().runs.clone();
@@ -278,6 +281,7 @@ fn tc_oox_004_and_008_fifty_document_corpus_and_opc_schema_validation() {
                             )],
                             hyperlinks: Vec::new(),
                             passthrough: None,
+                            revision: kata_model::ParagraphRevision::default(),
                         },
                     }],
                 ))
@@ -433,12 +437,11 @@ fn tc_fuzz_003_and_004_adversarial_rtf_html_and_pathological_layout() {
             wrap_mode: WrapMode::Square,
             rel_h: AnchorRelH::Page,
             rel_v: AnchorRelV::Page,
-            content: FloatContent::TextBox {
-                blocks: vec![],
-                rotation_deg: 90,
-                fill: None,
-                border: None,
-            },
+            content: FloatContent::Shape(Box::new(Shape {
+                transform: ObjectTransform::default().with_degrees(90.0),
+                ..Shape::default()
+            })),
+            ..FloatingObject::default()
         },
     );
 

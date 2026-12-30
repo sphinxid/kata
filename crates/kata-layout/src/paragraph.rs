@@ -2,18 +2,20 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use kata_model::{
-    Alignment, CompatFlags, Document, ImageCrop, InlineKind, LineSpacing, MarkupDisplayMode,
-    NumFmt, ObjectTransform, Paragraph, ResolvedParagraphProps, ResolvedRunProps, RevisionKind,
-    TabAlignment, TabLeader, TabStop, UnderlineStyle, VerticalAlign, format_number,
+    Alignment, ChangeLook, ChangeShown, CompatFlags, Document, FontRef, ImageCrop, InlineKind,
+    LineSpacing, MathAlign, NumAlign, NumFmt, NumFollow, ObjectTransform, Paragraph, PictureFormat,
+    ResolvedParagraphProps, ResolvedRunProps, TabAlignment, TabLeader, TabStop, UnderlineStyle,
+    VerticalAlign, format_number,
 };
 use kata_primitives::{Color, NodeId, RectTwip, Twip};
 use serde::{Deserialize, Serialize};
 use unicode_bidi::BidiInfo;
 use unicode_linebreak::linebreaks;
 
-use crate::display::PositionedGlyph;
+use crate::display::{PathOp, PositionedGlyph};
 use crate::fonts::{FontDatabase, FontId};
-use crate::math::{LaidOutMathBox, MathLayouter};
+use crate::math::{LaidOutMathBox, MathLayouter, MathPlace};
+use crate::objects::{EMU_PER_TWIP, to_op};
 
 /// Horizontal exclusion rectangle on a page (relative to body content origin) produced by floating objects.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,6 +43,12 @@ pub struct ListMarker {
 }
 
 impl ListMarker {
+    fn width(&self) -> Twip {
+        self.glyphs
+            .last()
+            .map_or(Twip::ZERO, |g| g.x_offset + g.advance)
+    }
+
     fn new(text: &str, x: Twip, props: ResolvedRunProps, fonts: &FontDatabase) -> Self {
         // Word writes bullets as codes of its symbol fonts.
         let text: String = text
@@ -105,6 +113,8 @@ pub struct LineImage {
     pub crop: ImageCrop,
     #[serde(default)]
     pub transform: ObjectTransform,
+    #[serde(default)]
+    pub format: Box<PictureFormat>,
     pub byte_start: usize,
 }
 
@@ -126,6 +136,9 @@ pub struct LineSpan {
     pub byte_end: usize,
     pub is_tab_leader: Option<TabLeader>,
     pub is_rtl: bool,
+    /// Outlines of the glyphs from the start of the baseline, for text with effects.
+    #[serde(default)]
+    pub outline: Vec<PathOp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +163,9 @@ pub struct LineBox {
     pub right_edge: Twip,
     pub height: Twip,
     pub baseline: Twip,
+    /// Part of `height` that is skipped as an object is there.
+    #[serde(default)]
+    pub gap_above: Twip,
     /// Parts of `height` that keep the text away from the border above and below the paragraph.
     #[serde(default)]
     pub space_above: Twip,
@@ -213,7 +229,8 @@ struct Atom {
     has_revision: bool,
     footnote_ref: Option<u32>,
     image: Option<LineImage>,
-    math: Option<(LaidOutMathBox, bool)>,
+    /// `Some` with its alignment for equations in lines of their own.
+    math: Option<(LaidOutMathBox, Option<MathAlign>)>,
 }
 
 pub struct ParagraphLayouter;
@@ -229,6 +246,13 @@ impl ParagraphLayouter {
         para.id.hash(&mut h);
         para.props.hash(&mut h);
         doc.markup_mode.hash(&mut h);
+        doc.change_view.hash(&mut h);
+        para.revision.hash(&mut h);
+        (doc.show_field_codes, doc.numerals, doc.highlight_merge).hash(&mut h);
+        let own = (para.id, 0)..=(para.id, usize::MAX);
+        for shown in doc.merge_preview.range(own) {
+            shown.hash(&mut h);
+        }
         for run in &para.runs {
             run.props.hash(&mut h);
             run.content.hash(&mut h);
@@ -242,6 +266,7 @@ impl ParagraphLayouter {
         available_width.hash(&mut h);
         default_tab_stop.hash(&mut h);
         doc.settings.compat.hash(&mut h);
+        doc.settings.hyphenation.hash(&mut h);
         if let Some(rp) = doc.resolve_paragraph_props(para.id) {
             rp.hash(&mut h);
         }
@@ -327,6 +352,7 @@ impl ParagraphLayouter {
         let compat = doc.settings.compat;
 
         // Apply list level indents when paragraph carries a list marker (`TC-STY-006`)
+        let mut text_start = None;
         let marker_info = list_marker.map(|(marker_text, lvl_indent, lvl_hanging)| {
             if para.props.indent_left.is_none() {
                 resolved_ppr.indent_left = lvl_indent;
@@ -336,17 +362,59 @@ impl ParagraphLayouter {
             }
             // Bullets and numbers look like the text they belong to.
             let own = para.runs.first().map(|r| r.props.clone());
-            let own = kata_model::RunProps {
+            let mut own = kata_model::RunProps {
                 underline: None,
                 highlight: None,
                 ..own.unwrap_or_default()
             };
+            // The mark at the end of the paragraph and the list itself have their say.
+            if let Some(mark) = &para.props.rpr_mark {
+                own.apply_delta(mark);
+            }
+            let level = resolved_ppr
+                .list_ref
+                .and_then(|l| doc.numbering.get_level(l));
+            if let Some(level) = level {
+                let mut props = level.props.clone();
+                // These only say how a bullet is written in the file.
+                if let Some(FontRef::Direct(name)) = &props.font
+                    && ["Symbol", "Wingdings"].iter().any(|n| name.starts_with(n))
+                {
+                    props.font = None;
+                }
+                own.apply_delta(&props);
+            }
             let props = doc.resolve_run_props(para.id, &own).unwrap_or_else(|| {
                 doc.styles
-                    .resolve_run_props(&para.props, &own, None, &doc.theme)
+                    .resolve_run_props(&para.props, &own, doc.cell_text(para.id), &doc.theme)
             });
             let x = (resolved_ppr.indent_left + resolved_ppr.first_line_indent).max_zero();
-            ListMarker::new(&marker_text, x, props, fonts)
+            let mut marker = ListMarker::new(&marker_text, x, props, fonts);
+            if let Some(level) = level {
+                let wide = marker.width();
+                marker.x = match level.align {
+                    NumAlign::Left => x,
+                    NumAlign::Center => (x - Twip(wide.0 / 2)).max_zero(),
+                    NumAlign::Right => (x - wide).max_zero(),
+                };
+                let end = marker.x + wide;
+                let start = match level.follow {
+                    NumFollow::Tab if end <= resolved_ppr.indent_left => None,
+                    // A number that is too long for its place moves the text to the next stop.
+                    NumFollow::Tab => {
+                        let (stop, _) =
+                            resolve_next_tab_stop(end, &resolved_ppr.tabs, default_tab_stop);
+                        Some(stop)
+                    }
+                    NumFollow::Space => {
+                        let size = marker.props.size;
+                        Some(end + fonts.measure_char(marker.font_id, size, ' ').1)
+                    }
+                    NumFollow::Nothing => Some(end),
+                };
+                text_start = start;
+            }
+            marker
         });
 
         if resolved_ppr.first_line_indent < Twip::ZERO {
@@ -362,7 +430,13 @@ impl ParagraphLayouter {
         }
         resolved_ppr.tabs.sort_by_key(|t| t.position);
 
-        let atoms = build_atoms(doc, para, fonts, field_ctx);
+        let room = available_width - resolved_ppr.indent_left - resolved_ppr.indent_right;
+        let room = room.max(Twip(720));
+        let mut atoms = build_atoms(doc, para, fonts, room, field_ctx);
+        let hyphens = doc.settings.hyphenation;
+        let divides = hyphens.automatic && !resolved_ppr.no_hyphenation;
+        // Lines in a row that end with a hyphen.
+        let mut hyphenated = 0_u16;
         let left_indent = resolved_ppr.indent_left;
         let right_indent = resolved_ppr.indent_right;
         let first_line_delta = resolved_ppr.first_line_indent;
@@ -384,6 +458,8 @@ impl ParagraphLayouter {
                 compute_line_height(resolved_ppr.line_spacing, natural_h, asc);
             let line_x = (left_indent + first_line_delta).max_zero();
             let line_w = (available_width - line_x - right_indent).max(Twip(20));
+            let (gap, line_x, line_w) =
+                constrain_line_by_exclusions(line_x, line_w, start_y_rel, height, exclusions);
             let mut lines = vec![LineBox {
                 para_id: para.id,
                 line_index: 0,
@@ -395,6 +471,7 @@ impl ParagraphLayouter {
                 right_edge: line_x + line_w,
                 height,
                 baseline,
+                gap_above: Twip::ZERO,
                 space_above: Twip::ZERO,
                 space_below: Twip::ZERO,
                 clip_vertically: clip,
@@ -409,6 +486,7 @@ impl ParagraphLayouter {
                 list_marker: marker_info,
                 spans: Vec::new(),
             }];
+            skip_gap(&mut lines[0], gap);
             add_border_space(&mut lines, &resolved_ppr);
             return LaidOutParagraph {
                 para_id: para.id,
@@ -427,7 +505,7 @@ impl ParagraphLayouter {
             let line_index = lines.len();
             let base_line_x = if line_index == 0 {
                 if marker_info.is_some() {
-                    left_indent.max_zero()
+                    text_start.unwrap_or(left_indent).max_zero()
                 } else {
                     (left_indent + first_line_delta).max_zero()
                 }
@@ -437,11 +515,13 @@ impl ParagraphLayouter {
             let base_max_w = (available_width - base_line_x - right_indent).max(Twip(20));
 
             // Apply floating object exclusion zones at `cur_y_rel` (`TC-OBJ-002`)
-            let (line_x, max_line_w) = constrain_line_by_exclusions(
+            let first = &atoms[idx];
+            let natural = fonts.line_metrics_twips(first.font_id, first.props.size).2;
+            let (gap, line_x, max_line_w) = constrain_line_by_exclusions(
                 base_line_x,
                 base_max_w,
                 cur_y_rel,
-                Twip(240),
+                natural.max(first.inline_height),
                 exclusions,
             );
 
@@ -451,6 +531,8 @@ impl ParagraphLayouter {
             let mut aligned: Option<AlignedText> = None;
             let mut ended_soft_break = false;
             let mut ended_page_break = false;
+            let mut width_at_break = Twip::ZERO;
+            let mut divided = false;
 
             while idx < atoms.len() {
                 let atom = &atoms[idx];
@@ -492,7 +574,17 @@ impl ParagraphLayouter {
                 };
 
                 if !atom.is_space && next_x > limit && idx > line_start_idx {
-                    if let Some(brk) = last_break_end {
+                    let from = last_break_end.unwrap_or(line_start_idx);
+                    let free = limit - width_at_break;
+                    let may = hyphens.limit == 0 || hyphenated < hyphens.limit;
+                    let point = (divides && may && aligned.is_none() && free > hyphens.zone)
+                        .then(|| division_point(&atoms, from, free, hyphens.capitals, fonts))
+                        .flatten();
+                    if let Some(point) = point {
+                        atoms.insert(point, hyphen_atom(&atoms[point - 1], fonts));
+                        idx = point + 1;
+                        divided = true;
+                    } else if let Some(brk) = last_break_end {
                         idx = brk;
                     }
                     break;
@@ -503,8 +595,10 @@ impl ParagraphLayouter {
 
                 if atom.can_break_after || atom.is_soft_hyphen {
                     last_break_end = Some(idx);
+                    width_at_break = cur_x;
                 }
             }
+            hyphenated = if divided { hyphenated + 1 } else { 0 };
 
             if idx == line_start_idx {
                 idx += 1;
@@ -529,6 +623,7 @@ impl ParagraphLayouter {
             if line_index == 0 {
                 line_box.list_marker.clone_from(&marker_info);
             }
+            skip_gap(&mut line_box, gap);
             cur_y_rel += line_box.height;
             lines.push(line_box);
 
@@ -554,6 +649,7 @@ impl ParagraphLayouter {
                     right_edge: next_x + next_w,
                     height,
                     baseline,
+                    gap_above: Twip::ZERO,
                     space_above: Twip::ZERO,
                     space_below: Twip::ZERO,
                     clip_vertically: clip,
@@ -572,6 +668,14 @@ impl ParagraphLayouter {
         }
 
         add_border_space(&mut lines, &resolved_ppr);
+        if para.revision.before.is_some() {
+            for l in &mut lines {
+                l.has_revision = true;
+            }
+        }
+        if let Some(line) = lines.last_mut() {
+            line.has_revision |= para.revision.mark.is_some();
+        }
         LaidOutParagraph {
             para_id: para.id,
             content_hash,
@@ -610,46 +714,113 @@ fn add_border_space(lines: &mut [LineBox], props: &ResolvedParagraphProps) {
     }
 }
 
-/// Computes available `(line_x, line_width)` after subtracting intersecting `Square`/`Tight` floats (`TC-OBJ-002`).
+/// Moves the text of a line down, below an object.
+fn skip_gap(line: &mut LineBox, gap: Twip) {
+    line.gap_above = gap;
+    line.height += gap;
+    line.baseline += gap;
+}
+
+/// Where a line fits next to or below the objects text goes around (`TC-OBJ-002`): how far down it
+/// has to move, where it starts and how wide it is.
 fn constrain_line_by_exclusions(
     base_x: Twip,
     base_w: Twip,
     y: Twip,
-    est_h: Twip,
+    height: Twip,
     exclusions: &[ExclusionZone],
-) -> (Twip, Twip) {
-    let mut left = base_x;
-    let mut right = base_x + base_w;
-
-    for ex in exclusions {
-        if ex.top_and_bottom_only {
-            continue;
+) -> (Twip, Twip, Twip) {
+    /// Less room than this next to an object is left empty.
+    const NARROWEST: Twip = Twip(720);
+    let base_right = base_x + base_w;
+    let mut top = y;
+    // Every round goes below one of them.
+    for _ in 0..=exclusions.len() {
+        let mut left = base_x;
+        let mut right = base_right;
+        let mut below: Option<Twip> = None;
+        for ex in exclusions {
+            let beside = ex.rect.right() <= left || ex.rect.x >= right;
+            if beside || top >= ex.rect.bottom() || top + height <= ex.rect.y {
+                continue;
+            }
+            let end = ex.rect.bottom();
+            below = Some(below.map_or(end, |b| b.min(end)));
+            if ex.top_and_bottom_only {
+                right = left;
+                continue;
+            }
+            // The wider side takes the text.
+            let left_space = (ex.rect.x - left).max_zero();
+            let right_space = (right - ex.rect.right()).max_zero();
+            if right_space >= left_space {
+                left = ex.rect.right().max(left);
+            } else {
+                right = ex.rect.x.min(right);
+            }
         }
-        let overlaps_y = y < ex.rect.bottom() && (y + est_h) > ex.rect.y;
-        if !overlaps_y {
-            continue;
-        }
-        let ex_l = ex.rect.x;
-        let ex_r = ex.rect.right();
-        if ex_r <= left || ex_l >= right {
-            continue;
-        }
-        // Choose whichever side (left of float or right of float) gives the wider flow segment
-        let left_space = (ex_l - left).max_zero();
-        let right_space = (right - ex_r).max_zero();
-        if right_space >= left_space && right_space >= Twip(360) {
-            left = ex_r.max(left);
-        } else if left_space >= Twip(360) {
-            right = ex_l.min(right);
+        match below {
+            Some(below) if right - left < NARROWEST.min(base_w) => top = below,
+            _ => return (top - y, left, right - left),
         }
     }
-    (left, (right - left).max(Twip(120)))
+    (top - y, base_x, base_w)
+}
+
+/// Where the word that starts at `from` can be divided so that its first part and a hyphen fit
+/// into `room`.
+fn division_point(
+    atoms: &[Atom],
+    from: usize,
+    room: Twip,
+    capitals: bool,
+    fonts: &FontDatabase,
+) -> Option<usize> {
+    let is_letter = |a: &Atom| a.ch.is_alphabetic() || matches!(a.ch, '\'' | '\u{2019}');
+    let start = from + atoms[from..].iter().position(|a| a.ch.is_alphabetic())?;
+    if atoms[from..start].iter().any(|a| a.is_space || a.is_tab) {
+        return None;
+    }
+    let count = atoms[start..].iter().take_while(|a| is_letter(a)).count();
+    let word: String = atoms[start..start + count].iter().map(|a| a.ch).collect();
+    if !capitals && !word.chars().any(char::is_lowercase) {
+        return None;
+    }
+    let first = &atoms[start];
+    let hyphen = fonts.measure_char(first.font_id, first.props.size, '-').1;
+    let points = crate::hyphenation::divide(&word, &first.props.lang);
+    points.into_iter().rev().find_map(|at| {
+        let letters = word[..at].chars().count();
+        let point = start + letters;
+        let wide = atoms[from..point]
+            .iter()
+            .fold(hyphen, |sum, a| sum + a.advance);
+        // Emoji and the like are more than one letter.
+        let joined = atoms.get(point).is_some_and(|a| a.byte_start == a.byte_end);
+        (wide <= room && !joined).then_some(point)
+    })
+}
+
+/// The hyphen at the end of a line that divides a word.
+fn hyphen_atom(before: &Atom, fonts: &FontDatabase) -> Atom {
+    let advance = fonts.measure_char(before.font_id, before.props.size, '-').1;
+    Atom {
+        byte_start: before.byte_end,
+        byte_end: before.byte_end,
+        ch: '-',
+        glyph_id: 0,
+        advance,
+        is_soft_hyphen: true,
+        can_break_after: true,
+        ..before.clone()
+    }
 }
 
 fn build_atoms(
     doc: &Document,
     para: &Paragraph,
     fonts: &FontDatabase,
+    room: Twip,
     field_ctx: FieldEvalContext,
 ) -> Vec<Atom> {
     let full_text = para.plain_text();
@@ -660,7 +831,8 @@ fn build_atoms(
 
     let mut atoms = Vec::new();
     let mut byte_cursor = 0_usize;
-    let mode = doc.markup_mode;
+    // Whether the letters before are Arabic
+    let mut after_arabic = false;
 
     for run in &para.runs {
         let run_len = run.logical_len();
@@ -668,53 +840,38 @@ fn build_atoms(
         // Filter & style Track Changes runs strictly per Word's 4 Markup Display Modes (`TC-REV-002`)
         let mut has_rev = false;
         let mut effective_rpr = run.props.clone();
-        let mut force_rev_color: Option<Color> = None;
-        let mut force_rev_underline = false;
-        let mut force_rev_strike = false;
-
+        let mut change_look = None;
         if let Some(rev) = &run.revision {
             has_rev = true;
-            match (mode, rev.kind) {
-                (
-                    MarkupDisplayMode::NoMarkup | MarkupDisplayMode::SimpleMarkup,
-                    RevisionKind::Delete,
-                )
-                | (MarkupDisplayMode::Original, RevisionKind::Insert) => {
-                    byte_cursor += run_len;
-                    continue;
+            if doc.hides(rev) {
+                byte_cursor += run_len;
+                continue;
+            }
+            match doc.change_shown(rev) {
+                ChangeShown::Marked => {
+                    change_look = Some(doc.change_view.look(rev.kind, &rev.meta.author));
                 }
-                (MarkupDisplayMode::Original, RevisionKind::FormatChange) => {
-                    if let Some(orig) = &rev.prev_props {
+                ChangeShown::After => {}
+                ChangeShown::Before => {
+                    if let Some(orig) = rev.layers().filter_map(|r| r.prev_props.as_ref()).last() {
                         effective_rpr = (**orig).clone();
                     }
                 }
-                (MarkupDisplayMode::AllMarkup, RevisionKind::Insert) => {
-                    force_rev_color = Some(Color::rgb(0xB5, 0x08, 0x2E));
-                    force_rev_underline = true;
-                }
-                (MarkupDisplayMode::AllMarkup, RevisionKind::Delete) => {
-                    force_rev_color = Some(Color::rgb(0xB5, 0x08, 0x2E));
-                    force_rev_strike = true;
-                }
-                _ => {}
             }
         }
 
         let mut resolved = doc
             .resolve_run_props(para.id, &effective_rpr)
             .unwrap_or_else(|| {
-                doc.styles
-                    .resolve_run_props(&para.props, &effective_rpr, None, &doc.theme)
+                doc.styles.resolve_run_props(
+                    &para.props,
+                    &effective_rpr,
+                    doc.cell_text(para.id),
+                    &doc.theme,
+                )
             });
-        if let Some(rc) = force_rev_color {
-            resolved.color = rc;
-            resolved.underline_color = rc;
-        }
-        if force_rev_underline {
-            resolved.underline = UnderlineStyle::Single;
-        }
-        if force_rev_strike {
-            resolved.strike = true;
+        if let Some((look, color)) = change_look {
+            show_change(&mut resolved, look, color);
         }
 
         let font_id = fonts.resolve_font(&resolved.font_family, resolved.bold, resolved.italic);
@@ -741,8 +898,12 @@ fn build_atoms(
                     } else if resolved.all_caps || small.is_some() {
                         ch.to_uppercase().next().unwrap_or(ch)
                     } else {
-                        ch
+                        if ch.is_alphabetic() {
+                            after_arabic = is_arabic(ch);
+                        }
+                        doc.numerals.show(ch, after_arabic)
                     };
+                    let font_id = script_font(fonts, &resolved, ch).unwrap_or(font_id);
                     let (chosen_font_id, glyph_id, advance) = if resolved.vanish || is_shy {
                         (font_id, 0, Twip::ZERO)
                     } else if let Some(shaped_ar) = shape_arabic_at(&chars_vec, pos_i) {
@@ -776,7 +937,8 @@ fn build_atoms(
                     let advance = if resolved.vanish || is_shy {
                         advance
                     } else {
-                        (advance + resolved.spacing).max(Twip(1))
+                        let wide = Twip(advance.0 * i32::from(resolved.scale) / 100);
+                        (wide + resolved.spacing).max(Twip(1))
                     };
                     atoms.push(Atom {
                         byte_start: b_start,
@@ -877,14 +1039,58 @@ fn build_atoms(
             InlineKind::Field {
                 code,
                 cached_result,
+                flags,
             } => {
-                let evaluated = evaluate_field(code, cached_result, field_ctx);
+                let with_code = doc.show_field_codes || flags.show_code;
+                if let Some(combined) = kata_model::combined::Combined::parse(code)
+                    && !with_code
+                {
+                    let mbox = crate::combined::layout(&combined, fonts, font_id, &resolved);
+                    atoms.push(Atom {
+                        byte_start: byte_cursor,
+                        byte_end: byte_cursor + run_len,
+                        ch: '\u{FFFC}',
+                        glyph_id: 0,
+                        advance: mbox.width,
+                        inline_height: mbox.total_height(),
+                        font_id,
+                        props: resolved,
+                        is_tab: false,
+                        is_soft_break: false,
+                        is_page_break: false,
+                        is_space: false,
+                        is_soft_hyphen: false,
+                        can_break_after: false,
+                        has_revision: has_rev,
+                        footnote_ref: None,
+                        image: None,
+                        math: Some((mbox, None)),
+                    });
+                    byte_cursor += run_len;
+                    continue;
+                }
+                let mut resolved = resolved;
+                if doc.highlight_merge && kata_model::field::is_merge_field(code) {
+                    resolved.highlight = Some(kata_primitives::Color::rgb(0xD0, 0xD0, 0xD0));
+                }
+                let evaluated = if with_code {
+                    format!("{{ {} }}", kata_model::field::shown_code(code))
+                } else if let Some(shown) = doc.merge_preview.get(&(para.id, byte_cursor)) {
+                    shown.clone()
+                } else {
+                    match cached_result {
+                        kept if flags.locked && !kept.is_empty() => kept.clone(),
+                        _ => evaluate_field(code, cached_result, field_ctx),
+                    }
+                };
                 // Marks for an index or a list show nothing.
-                let is_mark = matches!(
-                    code.split_whitespace().next(),
-                    Some("XE" | "TC" | "TA" | "RD")
-                );
+                let is_mark = !with_code
+                    && matches!(
+                        code.split_whitespace().next(),
+                        Some("XE" | "TC" | "TA" | "RD")
+                    );
                 for (local_idx, ch) in evaluated.char_indices() {
+                    let ch = doc.numerals.show(ch, after_arabic);
                     let b_start = byte_cursor + local_idx.min(run_len.saturating_sub(1));
                     let b_end = (b_start + ch.len_utf8()).min(byte_cursor + run_len);
                     let (chosen_fid, glyph_id, advance) = fonts.measure_char_with_fallback(
@@ -894,21 +1100,24 @@ fn build_atoms(
                         effective_size,
                         ch,
                     );
+                    // An address has several lines.
+                    let (is_break, is_tab) = (ch == '\n', ch == '\t');
+                    let nothing = is_mark || is_break || is_tab;
                     atoms.push(Atom {
                         byte_start: b_start,
                         byte_end: b_end,
                         ch,
-                        glyph_id,
-                        advance: if is_mark { Twip::ZERO } else { advance },
+                        glyph_id: if is_break || is_tab { 0 } else { glyph_id },
+                        advance: if nothing { Twip::ZERO } else { advance },
                         inline_height: Twip::ZERO,
                         font_id: chosen_fid,
                         props: resolved.clone(),
-                        is_tab: false,
-                        is_soft_break: false,
+                        is_tab,
+                        is_soft_break: is_break,
                         is_page_break: false,
                         is_space: ch == ' ',
                         is_soft_hyphen: false,
-                        can_break_after: ch == ' ',
+                        can_break_after: ch == ' ' || is_break || is_tab,
                         has_revision: has_rev,
                         footnote_ref: None,
                         image: None,
@@ -923,6 +1132,7 @@ fn build_atoms(
                 height,
                 crop,
                 transform,
+                format,
                 ..
             } => {
                 let w_tw = width.to_twip().max(Twip(20));
@@ -952,6 +1162,7 @@ fn build_atoms(
                         height: h_tw,
                         crop: *crop,
                         transform: *transform,
+                        format: format.clone(),
                         byte_start: byte_cursor,
                     }),
                     math: None,
@@ -991,8 +1202,16 @@ fn build_atoms(
                 }
                 byte_cursor += 1;
             }
-            InlineKind::Math { expr, display } => {
-                let mbox = MathLayouter::layout(expr, fonts, font_id, &resolved);
+            InlineKind::Math {
+                expr,
+                display,
+                align,
+            } => {
+                let place = MathPlace {
+                    display: *display,
+                    room: Some(room),
+                };
+                let mbox = MathLayouter::layout(expr, fonts, font_id, &resolved, place);
                 let w = mbox.width;
                 let h = mbox.total_height();
                 atoms.push(Atom {
@@ -1013,7 +1232,7 @@ fn build_atoms(
                     has_revision: has_rev,
                     footnote_ref: None,
                     image: None,
-                    math: Some((mbox, *display)),
+                    math: Some((mbox, display.then_some(*align))),
                 });
                 byte_cursor += 1;
             }
@@ -1021,6 +1240,26 @@ fn build_atoms(
     }
 
     atoms
+}
+
+/// The font for characters that have one of their own beside the font of Latin text.
+fn is_arabic(c: char) -> bool {
+    matches!(u32::from(c), 0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+fn script_font(fonts: &FontDatabase, props: &ResolvedRunProps, ch: char) -> Option<FontId> {
+    let name = match u32::from(ch) {
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF => &props.complex_font,
+        0x1100..=0x11FF
+        | 0x2E80..=0x9FFF
+        | 0xAC00..=0xD7FF
+        | 0xF900..=0xFAFF
+        | 0xFF00..=0xFFEF
+        | 0x20000..=0x3FFFF => &props.asian_font,
+        _ => return None,
+    };
+    (!name.is_empty() && *name != props.font_family)
+        .then(|| fonts.resolve_font(name, props.bold, props.italic))
 }
 
 /// Size of the letters themselves; raised and lowered ones are smaller.
@@ -1035,9 +1274,9 @@ pub(crate) fn script_size(props: &ResolvedRunProps) -> kata_primitives::HalfPt {
 
 fn script_shift(props: &ResolvedRunProps) -> Twip {
     match props.vertical_align {
-        VerticalAlign::Baseline => Twip::ZERO,
-        VerticalAlign::Superscript => Twip(-(props.size.to_twip().0 * 35 / 100)),
-        VerticalAlign::Subscript => Twip(props.size.to_twip().0 * 20 / 100),
+        VerticalAlign::Baseline => -props.raise,
+        VerticalAlign::Superscript => Twip(-(props.size.to_twip().0 * 35 / 100)) - props.raise,
+        VerticalAlign::Subscript => Twip(props.size.to_twip().0 * 20 / 100) - props.raise,
     }
 }
 
@@ -1121,6 +1360,24 @@ fn resolve_next_tab_stop(
 
 type PositionedAtom = (usize, Twip, Twip, bool, Option<(Twip, Twip, TabLeader)>);
 
+/// Outlines of the glyphs of a span in EMU, from the start of its baseline.
+pub(crate) fn glyph_outlines(fonts: &FontDatabase, span: &LineSpan) -> Vec<PathOp> {
+    let size = f64::from(script_size(&span.props).to_twip().0) * EMU_PER_TWIP;
+    let wide = f64::from(span.props.scale) / 100.0;
+    let mut out = Vec::new();
+    for glyph in &span.glyphs {
+        let x = f64::from(glyph.x_offset.0) * EMU_PER_TWIP;
+        let y = f64::from(glyph.y_offset.0) * EMU_PER_TWIP;
+        let steps = fonts.glyph_outline(span.font_id, glyph.glyph_id, size);
+        out.extend(
+            steps
+                .iter()
+                .map(|s| to_op(s.map(|a, b| (a * wide + x, b + y)))),
+        );
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_line(
     para_id: NodeId,
@@ -1162,12 +1419,10 @@ fn finalize_line(
             footnote_refs.push(fn_id);
         }
         let (asc, _desc, nat) = fonts.line_metrics_twips(atom.font_id, atom.props.size);
-        if asc > max_asc {
-            max_asc = asc;
-        }
-        if nat > max_nat {
-            max_nat = nat;
-        }
+        // Raised and lowered text needs more room.
+        let raise = atom.props.raise;
+        max_asc = max_asc.max(asc + raise);
+        max_nat = max_nat.max(nat + Twip(raise.0.abs()));
         // Inline image or math box expands line ascent/descent naturally (`TC-OBJ-001`, `TC-OBJ-005`)
         if let Some((mbox, _)) = &atom.math {
             if mbox.ascent > max_asc {
@@ -1340,9 +1595,13 @@ fn finalize_line(
             }
         }
     } else {
-        let has_display_math = slice.iter().any(|a| matches!(a.math, Some((_, true))));
-        if has_display_math {
-            line_offset_x = Twip(residual.0 / 2);
+        let equation = slice.iter().find_map(|a| a.math.as_ref().and_then(|m| m.1));
+        if let Some(align) = equation {
+            line_offset_x = match align {
+                MathAlign::Left => Twip::ZERO,
+                MathAlign::Right => residual,
+                MathAlign::Center | MathAlign::CenterGroup => Twip(residual.0 / 2),
+            };
         } else {
             match resolved_ppr.alignment {
                 Alignment::Center => line_offset_x = Twip(residual.0 / 2),
@@ -1367,7 +1626,7 @@ fn finalize_line(
         if let Some((mbox, display)) = &atom.math {
             math_boxes.push(LineMathBox {
                 x,
-                display: *display,
+                display: display.is_some(),
                 byte_start: atom.byte_start,
                 math: mbox.clone(),
             });
@@ -1417,6 +1676,7 @@ fn finalize_line(
                     byte_end: atom.byte_end,
                     is_tab_leader: Some(l_kind),
                     is_rtl: false,
+                    outline: Vec::new(),
                 });
             }
         }
@@ -1471,8 +1731,13 @@ fn finalize_line(
                 byte_end: atom.byte_end,
                 is_tab_leader: None,
                 is_rtl,
+                outline: Vec::new(),
             });
         }
+    }
+
+    for span in spans.iter_mut().filter(|s| s.props.needs_outlines()) {
+        span.outline = glyph_outlines(fonts, span);
     }
 
     LineBox {
@@ -1490,6 +1755,7 @@ fn finalize_line(
         right_edge: line_x + max_line_w,
         height,
         baseline,
+        gap_above: Twip::ZERO,
         space_above: Twip::ZERO,
         space_below: Twip::ZERO,
         clip_vertically,
@@ -1748,4 +2014,22 @@ fn arabic_forms(c: char) -> Option<ArabicForms> {
         initial,
         medial,
     })
+}
+
+/// Makes text look like something that was changed.
+fn show_change(props: &mut ResolvedRunProps, look: ChangeLook, color: Color) {
+    if look == ChangeLook::Nothing {
+        return;
+    }
+    props.color = color;
+    props.underline_color = color;
+    match look {
+        ChangeLook::Bold => props.bold = true,
+        ChangeLook::Italic => props.italic = true,
+        ChangeLook::Underline => props.underline = UnderlineStyle::Single,
+        ChangeLook::DoubleUnderline => props.underline = UnderlineStyle::Double,
+        ChangeLook::Strike => props.strike = true,
+        ChangeLook::DoubleStrike => props.double_strike = true,
+        ChangeLook::Nothing | ChangeLook::ColorOnly | ChangeLook::Hidden => {}
+    }
 }

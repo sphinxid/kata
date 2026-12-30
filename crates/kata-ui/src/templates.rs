@@ -308,6 +308,7 @@ fn build_academic_paper() -> Document {
                     runs: vec![Run::math(eq, true, RunProps::default())],
                     hyperlinks: Vec::new(),
                     passthrough: None,
+                    revision: kata_model::ParagraphRevision::default(),
                 },
             },
         ],

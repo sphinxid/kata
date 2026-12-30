@@ -10,7 +10,6 @@ const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
 const FREESECT: u32 = 0xFFFF_FFFF;
 const FATSECT: u32 = 0xFFFF_FFFD;
-const DIFSECT: u32 = 0xFFFF_FFFC;
 
 /// Imports a legacy Microsoft Word 97–2003 binary `.doc` file (OLE2 Compound File Binary Format +
 /// `WordDocument` FIB + `0Table`/`1Table` CLX Piece Table) into a Kata `Document`.
@@ -21,198 +20,13 @@ pub fn import_legacy_doc_bytes(bytes: &[u8]) -> Result<Document, IoError> {
         ));
     }
 
-    let streams = parse_ole2_streams(bytes)?;
+    let streams = kata_ooxml::compound::read_streams(bytes)?;
     let word_doc = streams.get("WordDocument").ok_or_else(|| {
         IoError::Format("OLE2 container is missing the WordDocument stream".into())
     })?;
 
     let raw_text = extract_word_doc_text(word_doc, &streams)?;
     Ok(text_to_document(&raw_text))
-}
-
-fn parse_ole2_streams(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, IoError> {
-    let sector_shift = read_u16(bytes, 30).unwrap_or(9);
-    if !(9..=12).contains(&sector_shift) {
-        return Err(IoError::Format(format!(
-            "unsupported OLE2 sector shift {sector_shift}"
-        )));
-    }
-    let sector_size = 1_usize << sector_shift;
-    let mini_sector_shift = read_u16(bytes, 32).unwrap_or(6);
-    let mini_sector_size = 1_usize << mini_sector_shift.clamp(4, 9);
-    let dir_first_sect = read_u32(bytes, 48).unwrap_or(ENDOFCHAIN);
-    let mini_cutoff = read_u32(bytes, 56).unwrap_or(4096) as usize;
-    let mini_fat_first = read_u32(bytes, 60).unwrap_or(ENDOFCHAIN);
-    let difat_first = read_u32(bytes, 68).unwrap_or(ENDOFCHAIN);
-    let difat_count = read_u32(bytes, 72).unwrap_or(0) as usize;
-
-    // 1. Collect FAT sector indices from header DIFAT (109 entries) + extra DIFAT chain
-    let mut fat_sectors: Vec<u32> = Vec::new();
-    for i in 0..109 {
-        let s = read_u32(bytes, 76 + i * 4).unwrap_or(FREESECT);
-        if s < DIFSECT {
-            fat_sectors.push(s);
-        }
-    }
-    let mut cur_difat = difat_first;
-    let mut difat_steps = 0_usize;
-    while cur_difat < DIFSECT && difat_steps < difat_count.min(1024) {
-        let Some(sec) = sector_slice(bytes, cur_difat, sector_size) else {
-            break;
-        };
-        let entries = sector_size / 4;
-        for i in 0..entries.saturating_sub(1) {
-            let s = read_u32(sec, i * 4).unwrap_or(FREESECT);
-            if s < DIFSECT {
-                fat_sectors.push(s);
-            }
-        }
-        cur_difat = read_u32(sec, (entries - 1) * 4).unwrap_or(ENDOFCHAIN);
-        difat_steps += 1;
-    }
-
-    // 2. Build full FAT table
-    let mut fat: Vec<u32> = Vec::with_capacity(fat_sectors.len() * (sector_size / 4));
-    for &fs in &fat_sectors {
-        if let Some(sec) = sector_slice(bytes, fs, sector_size) {
-            for chunk in sec.as_chunks::<4>().0 {
-                fat.push(u32::from_le_bytes(*chunk));
-            }
-        }
-    }
-
-    // 3. Read Directory stream (128-byte entries)
-    let dir_bytes = read_fat_chain(bytes, &fat, dir_first_sect, sector_size, None);
-    let mut root_mini_start = ENDOFCHAIN;
-    let mut root_mini_size = 0_usize;
-    let mut entries: Vec<(String, u8, u32, usize)> = Vec::new();
-
-    for entry in dir_bytes.as_chunks::<128>().0 {
-        let obj_type = entry[66];
-        if obj_type == 0 {
-            continue;
-        }
-        let name_len = (read_u16(entry, 64).unwrap_or(0) as usize).min(64);
-        let mut utf16 = Vec::new();
-        for pair in entry[..name_len].as_chunks::<2>().0 {
-            let u = u16::from_le_bytes(*pair);
-            if u != 0 {
-                utf16.push(u);
-            }
-        }
-        let name = String::from_utf16_lossy(&utf16);
-        let start_sect = read_u32(entry, 116).unwrap_or(ENDOFCHAIN);
-        let size = read_u32(entry, 120).unwrap_or(0) as usize;
-        if obj_type == 5 {
-            // Root Storage holds the Mini Stream
-            root_mini_start = start_sect;
-            root_mini_size = size;
-        } else if obj_type == 2 {
-            // Regular Stream
-            entries.push((name, obj_type, start_sect, size));
-        }
-    }
-
-    // 4. Read MiniFAT & MiniStream if needed
-    let mini_fat_bytes = if mini_fat_first < DIFSECT {
-        read_fat_chain(bytes, &fat, mini_fat_first, sector_size, None)
-    } else {
-        Vec::new()
-    };
-    let mini_fat: Vec<u32> = mini_fat_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
-    let mini_stream = if root_mini_start < DIFSECT && root_mini_size > 0 {
-        read_fat_chain(
-            bytes,
-            &fat,
-            root_mini_start,
-            sector_size,
-            Some(root_mini_size),
-        )
-    } else {
-        Vec::new()
-    };
-
-    // 5. Extract all named streams
-    let mut out = BTreeMap::new();
-    for (name, _, start_sect, size) in entries {
-        let data = if size == 0 || start_sect >= DIFSECT {
-            Vec::new()
-        } else if size < mini_cutoff && !mini_stream.is_empty() && !mini_fat.is_empty() {
-            read_mini_chain(&mini_stream, &mini_fat, start_sect, mini_sector_size, size)
-        } else {
-            read_fat_chain(bytes, &fat, start_sect, sector_size, Some(size))
-        };
-        out.insert(name, data);
-    }
-
-    Ok(out)
-}
-
-fn sector_slice(bytes: &[u8], sect: u32, sector_size: usize) -> Option<&[u8]> {
-    let start = 512_usize.checked_add((sect as usize).checked_mul(sector_size)?)?;
-    let end = start.checked_add(sector_size)?;
-    bytes.get(start..end)
-}
-
-fn read_fat_chain(
-    bytes: &[u8],
-    fat: &[u32],
-    first: u32,
-    sector_size: usize,
-    limit: Option<usize>,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut cur = first;
-    let max_hops = fat.len().clamp(1, 65536);
-    let mut hops = 0_usize;
-    while cur < DIFSECT && hops < max_hops {
-        let Some(sec) = sector_slice(bytes, cur, sector_size) else {
-            break;
-        };
-        out.extend_from_slice(sec);
-        if let Some(lim) = limit
-            && out.len() >= lim
-        {
-            out.truncate(lim);
-            break;
-        }
-        cur = fat.get(cur as usize).copied().unwrap_or(ENDOFCHAIN);
-        hops += 1;
-    }
-    if let Some(lim) = limit {
-        out.truncate(lim);
-    }
-    out
-}
-
-fn read_mini_chain(
-    mini_stream: &[u8],
-    mini_fat: &[u32],
-    first: u32,
-    mini_sector_size: usize,
-    limit: usize,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(limit);
-    let mut cur = first;
-    let max_hops = mini_fat.len().clamp(1, 65536);
-    let mut hops = 0_usize;
-    while cur < DIFSECT && hops < max_hops && out.len() < limit {
-        let start = (cur as usize).saturating_mul(mini_sector_size);
-        let end = (start + mini_sector_size).min(mini_stream.len());
-        if start >= mini_stream.len() {
-            break;
-        }
-        out.extend_from_slice(&mini_stream[start..end]);
-        cur = mini_fat.get(cur as usize).copied().unwrap_or(ENDOFCHAIN);
-        hops += 1;
-    }
-    out.truncate(limit);
-    out
 }
 
 /// Extracts text from `WordDocument` using the MS-DOC FIB + `0Table`/`1Table` CLX Piece Table.

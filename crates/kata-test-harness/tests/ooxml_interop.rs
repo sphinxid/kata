@@ -110,6 +110,8 @@ fn tc_oox_001_full_feature_synthetic_roundtrip() {
             },
             DocOp::UpsertBookmark {
                 bookmark: BookmarkSpan {
+                    editors: None,
+                    control: None,
                     id: 7,
                     name: "sec_summary".into(),
                     start_para: p2,

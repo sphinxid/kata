@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+use kata_model::shape::{Fill, Shape};
 use kata_model::{
     Alignment, AnchorRelH, AnchorRelV, Block, BorderSpec, BorderStyle, CellBorders, CellMargins,
     CellVerticalAlign, ColorValue, Document, FloatContent, FloatingObject, FontRef,
@@ -1849,6 +1850,7 @@ impl Writer {
                     push(InlineKind::Field {
                         code: "PAGE".into(),
                         cached_result: text[at..end].into(),
+                        flags: kata_model::FieldFlags::default(),
                     });
                     push(InlineKind::Text(text[end..].into()));
                 } else {
@@ -2141,6 +2143,7 @@ impl Writer {
                 crop: ImageCrop::default(),
                 alt: String::new(),
                 transform,
+                format: Box::default(),
             };
             out.push(content, RunProps::default(), None, &mut self.next_link);
         }
@@ -2204,7 +2207,10 @@ impl Writer {
                     crop: ImageCrop::default(),
                     alt: String::new(),
                     transform,
+                    format: Box::default(),
                 },
+                z: i64::from(self.next_float),
+                ..FloatingObject::default()
             },
         );
         self.next_float += 1;
@@ -2213,7 +2219,6 @@ impl Writer {
     /// A line that belongs to no paragraph becomes a thin box, which moves with the text near it.
     fn line(&mut self, anchor: NodeId, rule: &Rule, item: &Item) {
         let thickness = rule.thickness.max(0.5);
-        let content = self.empty(1.0, false);
         self.doc.floats.insert(
             self.next_float,
             FloatingObject {
@@ -2226,12 +2231,12 @@ impl Writer {
                 wrap_mode: WrapMode::BehindText,
                 rel_h: AnchorRelH::Column,
                 rel_v: AnchorRelV::Paragraph,
-                content: FloatContent::TextBox {
-                    blocks: vec![content],
-                    rotation_deg: 0,
-                    fill: Some(ColorValue::Rgb(rule.color)),
-                    border: None,
-                },
+                content: FloatContent::Shape(Box::new(Shape {
+                    fill: Fill::color(rule.color),
+                    ..Shape::default()
+                })),
+                z: i64::from(self.next_float),
+                ..FloatingObject::default()
             },
         );
         self.next_float += 1;
@@ -2325,6 +2330,7 @@ impl Writer {
                     margins,
                     extra_props: Vec::new(),
                     blocks,
+                    ..TableCell::default()
                 });
             }
         }
@@ -2336,6 +2342,7 @@ impl Writer {
                 cant_split: false,
                 height: Some(twips(found.ys[r + 1] - found.ys[r])),
                 cells: cells.into_iter().flatten().collect(),
+                ..TableRow::default()
             })
             .collect();
         let table = Table {
@@ -2364,6 +2371,7 @@ impl Writer {
             grid_cols: found.xs.windows(2).map(|w| twips(w[1] - w[0])).collect(),
             rows,
             passthrough: None,
+            ..Table::default()
         };
         self.doc.tables.insert(id, table);
         Block::Table(id)

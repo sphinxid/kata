@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use kata_model::{
-    BorderSpec, BorderStyle, CellBorders, CellMargins, CellVerticalAlign, ColorValue, Document,
-    RawTableStyle, RunProps, Table, TableAutoFit, TableCell, TableCondKind, TableCondStyle,
-    TableRow, TableStyleDef, Theme, UnknownXmlBag, VMerge,
+    BorderPages, BorderSpec, BorderStyle, CellBorders, CellDirection, CellMargins,
+    CellVerticalAlign, ColorValue, Document, RawTableStyle, SectionProps, Table, TableAlign,
+    TableAutoFit, TableCell, TableCondKind, TableCondStyle, TableRow, TableStyleDef, Theme,
+    UnknownXmlBag, VMerge,
 };
 use kata_primitives::{Color, EighthPt, NodeId, Pct50, Twip};
 use quick_xml::Reader;
@@ -14,10 +15,10 @@ use quick_xml::events::{BytesStart, Event};
 use crate::OoxmlError;
 use crate::capture::root_children;
 use crate::reader::{
-    SecurityLimits, apply_rpr_element, attr_val, local_name, parse_bool_attr,
+    SecurityLimits, apply_ppr_element, apply_rpr_element, attr_val, local_name, parse_bool_attr,
     parse_theme_color_slot,
 };
-use crate::writer::{theme_color_slot_name, write_rpr_inner, xml_escape};
+use crate::writer::{theme_color_slot_name, write_ppr_inner, write_rpr_inner, xml_escape};
 
 /// Elements whose children are named after the four sides of a box.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -95,7 +96,7 @@ pub(crate) fn parse_shading(e: &BytesStart<'_>) -> Option<ColorValue> {
     }
 }
 
-fn write_border(side: &str, b: &BorderSpec, theme: &Theme, out: &mut String) {
+pub(crate) fn write_border(side: &str, b: &BorderSpec, theme: &Theme, out: &mut String) {
     let val = match b.style {
         BorderStyle::None => "nil",
         BorderStyle::Single => "single",
@@ -173,9 +174,17 @@ pub(crate) fn write_paragraph_borders(borders: &CellBorders, theme: &Theme, out:
     write_border_group("pBdr", borders, None, theme, out);
 }
 
-pub(crate) fn write_page_borders(borders: &CellBorders, theme: &Theme, out: &mut String) {
-    let tag = r#"pgBorders w:offsetFrom="page""#;
-    write_border_group(tag, borders, None, theme, out);
+pub(crate) fn write_page_borders(sp: &SectionProps, theme: &Theme, out: &mut String) {
+    let mut tag = "pgBorders".to_string();
+    match sp.border_pages {
+        BorderPages::All => {}
+        BorderPages::First => tag.push_str(r#" w:display="firstPage""#),
+        BorderPages::NotFirst => tag.push_str(r#" w:display="notFirstPage""#),
+    }
+    if !sp.border_from_text {
+        tag.push_str(r#" w:offsetFrom="page""#);
+    }
+    write_border_group(&tag, &sp.page_borders, None, theme, out);
 }
 
 /// Table borders as Word stores them: the outline and the lines between cells.
@@ -326,6 +335,10 @@ pub(crate) struct TableProps {
     width_pct: Option<Pct50>,
     indent: Option<Twip>,
     fixed: bool,
+    align: TableAlign,
+    right_to_left: bool,
+    title: String,
+    description: String,
     /// first row, last row, first column, last column, banded rows, banded columns
     look: Option<[bool; 6]>,
     raw: Vec<String>,
@@ -347,6 +360,16 @@ impl TableProps {
             }
             "tblLayout" => self.fixed = attr_val(e, "type").as_deref() == Some("fixed"),
             "tblLook" => self.look = Some(parse_look(e)),
+            "jc" => {
+                self.align = match attr_val(e, "val").as_deref() {
+                    Some("center") => TableAlign::Center,
+                    Some("right" | "end") => TableAlign::Right,
+                    _ => TableAlign::Left,
+                }
+            }
+            "bidiVisual" => self.right_to_left = parse_bool_attr(e),
+            "tblCaption" => self.title = attr_val(e, "val").unwrap_or_default(),
+            "tblDescription" => self.description = attr_val(e, "val").unwrap_or_default(),
             _ => self.raw.push(raw()),
         }
     }
@@ -384,6 +407,10 @@ impl TableProps {
             auto_fit,
             width_pct: self.width_pct,
             indent: self.indent,
+            align: self.align,
+            right_to_left: self.right_to_left,
+            title: self.title,
+            description: self.description,
             borders,
             outer_borders,
             cell_margins: self.margins,
@@ -459,12 +486,23 @@ pub(crate) fn apply_cell_prop(e: &BytesStart<'_>, cell: &mut TableCell) {
                 cell.width = number("w").map(|w| Twip(w.max(120)));
             }
         }
-        "shd" => cell.shading = parse_shading(e),
+        // "auto" takes the colour of a table style away.
+        "shd" => {
+            let stated = attr_val(e, "fill").is_some();
+            cell.shading = parse_shading(e).or(stated.then_some(ColorValue::Auto));
+        }
         "vAlign" => {
             cell.v_align = match attr_val(e, "val").as_deref() {
                 Some("center") => CellVerticalAlign::Center,
                 Some("bottom") => CellVerticalAlign::Bottom,
                 _ => CellVerticalAlign::Top,
+            };
+        }
+        "textDirection" => {
+            cell.direction = match attr_val(e, "val").as_deref() {
+                Some("tbRl" | "tbRlV" | "tb" | "rl") => CellDirection::Down,
+                Some("btLr" | "lr") => CellDirection::Up,
+                _ => CellDirection::Across,
             };
         }
         _ => cell.extra_props.push(format!("<{}/>", e.as_ref())),
@@ -508,6 +546,22 @@ pub(crate) fn write_table_props(tbl: &Table, theme: &Theme, out: &mut String) {
     }
     if let Some(indent) = tbl.indent {
         items.push(format!(r#"<w:tblInd w:w="{}" w:type="dxa"/>"#, indent.0));
+    }
+    match tbl.align {
+        TableAlign::Left => {}
+        TableAlign::Center => items.push(r#"<w:jc w:val="center"/>"#.to_string()),
+        TableAlign::Right => items.push(r#"<w:jc w:val="right"/>"#.to_string()),
+    }
+    if tbl.right_to_left {
+        items.push("<w:bidiVisual/>".to_string());
+    }
+    for (name, text) in [
+        ("tblCaption", &tbl.title),
+        ("tblDescription", &tbl.description),
+    ] {
+        if !text.is_empty() {
+            items.push(format!(r#"<w:{name} w:val="{}"/>"#, xml_escape(text)));
+        }
     }
     items.push(xml_of(|s| {
         let outline = outline_of(&tbl.borders, &tbl.outer_borders);
@@ -562,7 +616,23 @@ pub(crate) fn write_cell_props(
     }
     items.push(xml_of(|s| {
         write_border_group("tcBorders", &cell.borders, None, theme, s);
+        let mut own = String::new();
+        for (name, line) in ["tl2br", "tr2bl"].into_iter().zip(&cell.diagonals) {
+            if let Some(line) = line {
+                write_border(name, line, theme, &mut own);
+            }
+        }
+        match s.rfind("</w:tcBorders>") {
+            _ if own.is_empty() => {}
+            Some(end) => s.insert_str(end, &own),
+            None => *s = format!("<w:tcBorders>{own}</w:tcBorders>"),
+        }
     }));
+    match cell.direction {
+        CellDirection::Across => {}
+        CellDirection::Down => items.push(r#"<w:textDirection w:val="tbRl"/>"#.to_string()),
+        CellDirection::Up => items.push(r#"<w:textDirection w:val="btLr"/>"#.to_string()),
+    }
     if let Some(color) = &cell.shading {
         items.push(xml_of(|s| write_shading(color, theme, s)));
     }
@@ -640,6 +710,7 @@ pub(crate) fn parse_table_styles(
                 let target = merged.conditionals.entry(*kind).or_default();
                 target.borders.merge_from(&layer.borders);
                 target.rpr.apply_delta(&layer.rpr);
+                target.ppr.apply_delta(&layer.ppr);
                 if layer.shading.is_some() {
                     target.shading.clone_from(&layer.shading);
                 }
@@ -674,6 +745,7 @@ fn parse_table_style(id: &str, xml: &str) -> Result<(TableStyleDef, Option<Strin
     let mut whole_borders = ParsedBorders::default();
     let mut in_group = false;
     let mut in_rpr = false;
+    let mut in_ppr = false;
     let mut in_condition = false;
     loop {
         match reader.read_event_into(&mut buf) {
@@ -690,6 +762,7 @@ fn parse_table_style(id: &str, xml: &str) -> Result<(TableStyleDef, Option<Strin
                 }
                 "tblBorders" | "tcBorders" => in_group = true,
                 "rPr" => in_rpr = true,
+                "pPr" => in_ppr = true,
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => {
@@ -703,6 +776,8 @@ fn parse_table_style(id: &str, xml: &str) -> Result<(TableStyleDef, Option<Strin
                     lines.apply(e, &name);
                 } else if in_rpr {
                     apply_rpr_element(e, &mut style.rpr);
+                } else if in_ppr {
+                    apply_ppr_element(e, &mut style.ppr);
                 } else {
                     match name.as_str() {
                         "shd" => style.shading = parse_shading(e),
@@ -715,6 +790,7 @@ fn parse_table_style(id: &str, xml: &str) -> Result<(TableStyleDef, Option<Strin
             Ok(Event::End(ref e)) => match local_name(e.name().as_ref()).as_str() {
                 "tblBorders" | "tcBorders" => in_group = false,
                 "rPr" => in_rpr = false,
+                "pPr" => in_ppr = false,
                 "tblStylePr" => {
                     in_condition = false;
                     let mut done = std::mem::take(&mut layer);
@@ -731,8 +807,6 @@ fn parse_table_style(id: &str, xml: &str) -> Result<(TableStyleDef, Option<Strin
     }
     let (cells, outline) = whole_borders.split();
     whole.borders = cells;
-    // The text formatting of the whole table lives in the style itself.
-    whole.rpr = RunProps::default();
     if whole != TableCondStyle::default() {
         def.conditionals.insert(TableCondKind::WholeTable, whole);
     }
@@ -795,7 +869,12 @@ pub(crate) fn write_table_styles(doc: &Document, out: &mut String) {
 fn write_table_style(def: &TableStyleDef, theme: &Theme, out: &mut String) {
     let _ = write!(
         out,
-        r#"<w:style w:type="table" w:styleId="{}"><w:name w:val="{}"/>"#,
+        r#"<w:style w:type="table"{} w:styleId="{}"><w:name w:val="{}"/>"#,
+        if kata_model::table_design::is_design(&def.id) {
+            ""
+        } else {
+            r#" w:customStyle="1""#
+        },
         xml_escape(&def.id),
         xml_escape(&def.name)
     );
@@ -804,6 +883,7 @@ fn write_table_style(def: &TableStyleDef, theme: &Theme, out: &mut String) {
         .conditionals
         .get(&TableCondKind::WholeTable)
         .unwrap_or(&none);
+    write_look_text(whole, theme, out);
     out.push_str(
         r#"<w:tblPr><w:tblStyleRowBandSize w:val="1"/><w:tblStyleColBandSize w:val="1"/>"#,
     );
@@ -832,19 +912,83 @@ fn write_table_style(def: &TableStyleDef, theme: &Theme, out: &mut String) {
             continue;
         }
         let _ = write!(out, r#"<w:tblStylePr w:type="{name}">"#);
-        if !layer.rpr.is_empty() {
-            out.push_str("<w:rPr>");
-            write_rpr_inner(&layer.rpr, theme, out);
-            out.push_str("</w:rPr>");
-        }
+        write_look_text(layer, theme, out);
         write_layer(layer, Some(&layer.borders), out);
         out.push_str("</w:tblStylePr>");
     }
     out.push_str("</w:style>\n");
 }
 
+/// How a part of a table style wants its paragraphs and letters.
+fn write_look_text(look: &TableCondStyle, theme: &Theme, out: &mut String) {
+    let mut ppr = String::new();
+    write_ppr_inner(&look.ppr, theme, &mut ppr);
+    if !ppr.is_empty() {
+        let _ = write!(out, "<w:pPr>{ppr}</w:pPr>");
+    }
+    if !look.rpr.is_empty() {
+        out.push_str("<w:rPr>");
+        write_rpr_inner(&look.rpr, theme, out);
+        out.push_str("</w:rPr>");
+    }
+}
+
+/// Everything about a row that is not in its cells.
+pub(crate) fn write_row_props(row: &TableRow, out: &mut String) {
+    let mut props = String::new();
+    let before = row.cells.iter().take_while(|c| c.spacer);
+    let (columns, width) = before.fold((0, 0), |(n, w), c| {
+        (n + c.grid_span.max(1), w + c.width.map_or(0, |w| w.0))
+    });
+    if columns > 0 {
+        let _ = write!(props, r#"<w:gridBefore w:val="{columns}"/>"#);
+        if width > 0 {
+            let _ = write!(props, r#"<w:wBefore w:w="{width}" w:type="dxa"/>"#);
+        }
+    }
+    if row.cant_split {
+        props.push_str("<w:cantSplit/>");
+    }
+    if let Some(h) = row.height {
+        let rule = if row.exact { "exact" } else { "atLeast" };
+        let _ = write!(props, r#"<w:trHeight w:val="{}" w:hRule="{rule}"/>"#, h.0);
+    }
+    if row.is_header {
+        props.push_str("<w:tblHeader/>");
+    }
+    if let Some(revision) = &row.revision {
+        props.push_str(&crate::writer::mark_xml(revision));
+    }
+    if !props.is_empty() {
+        let _ = write!(out, "<w:trPr>{props}</w:trPr>");
+    }
+}
+
 pub(crate) fn apply_row_prop(e: &BytesStart<'_>, row: &mut TableRow) {
     match local_name(e.name().as_ref()).as_str() {
+        tag @ ("ins" | "del") => {
+            let revision = crate::reader::read_revision(e, tag);
+            row.revision = Some(revision.over(row.revision.as_ref()));
+        }
+        "gridBefore" => {
+            let columns = attr_val(e, "val").and_then(|v| v.parse::<u16>().ok());
+            if let Some(columns) = columns.filter(|n| (1..=1000).contains(n)) {
+                let mut free = TableCell {
+                    grid_span: columns,
+                    spacer: true,
+                    ..TableCell::default()
+                };
+                free.borders = CellBorders::all(kata_model::table_grid::no_border());
+                row.cells.insert(0, free);
+            }
+        }
+        "wBefore" => {
+            let width = attr_val(e, "w").and_then(|w| w.parse().ok()).map(Twip);
+            if let Some(free) = row.cells.first_mut().filter(|c| c.spacer) {
+                free.width = width;
+            }
+        }
+
         "tblHeader" => row.is_header = parse_bool_attr(e),
         "cantSplit" => row.cant_split = parse_bool_attr(e),
         "trHeight" => {
@@ -852,6 +996,7 @@ pub(crate) fn apply_row_prop(e: &BytesStart<'_>, row: &mut TableRow) {
                 .and_then(|s| s.parse::<i32>().ok())
                 .filter(|h| *h > 0 && attr_val(e, "hRule").as_deref() != Some("auto"))
                 .map(Twip);
+            row.exact = attr_val(e, "hRule").as_deref() == Some("exact");
         }
         _ => {}
     }

@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use kata_layout::{DrawCommand, FontDatabase, FontId, LayoutSnapshot};
+use kata_layout::soft::soft_mask;
+use kata_layout::{
+    DrawCommand, FontDatabase, FontId, LayoutSnapshot, Paint, PathOp, PathStroke, PictureTint,
+};
 use kata_model::{Document, ImageCrop, ObjectTransform};
-use kata_primitives::RectTwip;
+use kata_primitives::{Color, RectTwip};
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::color::rgb;
@@ -13,12 +16,21 @@ use krilla::image::Image;
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
-use krilla::paint::{Fill, FillRule, Stroke, StrokeDash};
+use krilla::paint::{
+    Fill, FillRule, LineCap, LinearGradient, RadialGradient, SpreadMethod, Stop, Stroke, StrokeDash,
+};
+use krilla::surface::Surface;
 use krilla::text::{Font, GlyphId, KrillaGlyph, TextDirection};
 
 use crate::IoError;
 
-fn load_image(raw: &[u8]) -> Option<Image> {
+fn load_image(raw: &[u8], tint: PictureTint) -> Option<Image> {
+    if !tint.is_none() {
+        let mut rgba = image::load_from_memory(raw).ok()?.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        tint.apply(&mut rgba, w, h);
+        return Some(Image::from_rgba8(rgba.into_raw(), w, h));
+    }
     let data = || raw.to_vec().into();
     // PNG and JPEG embed directly; anything else the screen renderer can show is re-encoded.
     Image::from_png(data(), true)
@@ -29,6 +41,131 @@ fn load_image(raw: &[u8]) -> Option<Image> {
             let (w, h) = rgba.dimensions();
             Some(Image::from_rgba8(rgba.into_raw(), w, h))
         })
+}
+
+const EMU_PER_PT: f32 = 12_700.0;
+
+fn points([x, y]: [i32; 2]) -> (f32, f32) {
+    (x as f32 / EMU_PER_PT, y as f32 / EMU_PER_PT)
+}
+
+fn pdf_path(ops: &[PathOp]) -> Option<krilla::geom::Path> {
+    let mut path = PathBuilder::new();
+    for op in ops {
+        match *op {
+            PathOp::Move(p) => {
+                let (x, y) = points(p);
+                path.move_to(x, y);
+            }
+            PathOp::Line(p) => {
+                let (x, y) = points(p);
+                path.line_to(x, y);
+            }
+            PathOp::Cubic([a, b, c, d, x, y]) => {
+                let ((a, b), (c, d), (x, y)) = (points([a, b]), points([c, d]), points([x, y]));
+                path.cubic_to(a, b, c, d, x, y);
+            }
+            PathOp::Close => path.close(),
+        }
+    }
+    path.finish()
+}
+
+fn alpha(color: Color) -> NormalizedF32 {
+    NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE)
+}
+
+/// The paint and its opacity; `None` for pictures.
+fn pdf_paint(paint: &Paint) -> Option<(krilla::paint::Paint, NormalizedF32)> {
+    let list = |stops: &[(u16, Color)]| -> Vec<Stop> {
+        let stop = |(at, color): &(u16, Color)| Stop {
+            offset: NormalizedF32::new(f32::from(*at) / 1000.0).unwrap_or(NormalizedF32::ONE),
+            color: rgb::Color::new(color.r, color.g, color.b).into(),
+            opacity: alpha(*color),
+        };
+        stops.iter().map(stop).collect()
+    };
+    let transform = krilla::geom::Transform::identity();
+    let paint = match paint {
+        Paint::Solid(color) => {
+            let paint = rgb::Color::new(color.r, color.g, color.b).into();
+            return Some((paint, alpha(*color)));
+        }
+        Paint::Linear { from, to, stops } => {
+            let ((x1, y1), (x2, y2)) = (points(*from), points(*to));
+            LinearGradient {
+                x1,
+                y1,
+                x2,
+                y2,
+                transform,
+                spread_method: SpreadMethod::Pad,
+                stops: list(stops),
+                anti_alias: false,
+            }
+            .into()
+        }
+        Paint::Radial {
+            center,
+            radius,
+            stops,
+        } => {
+            let (x, y) = points(*center);
+            RadialGradient {
+                fx: x,
+                fy: y,
+                fr: 0.0,
+                cx: x,
+                cy: y,
+                cr: *radius as f32 / EMU_PER_PT,
+                transform,
+                spread_method: SpreadMethod::Pad,
+                stops: list(stops),
+                anti_alias: false,
+            }
+            .into()
+        }
+        Paint::Picture { .. } => return None,
+    };
+    Some((paint, NormalizedF32::ONE))
+}
+
+fn pdf_stroke(stroke: &PathStroke, paint: krilla::paint::Paint, opacity: NormalizedF32) -> Stroke {
+    let width = (stroke.width as f32 / EMU_PER_PT).max(0.25);
+    // Round ends reach into the gaps.
+    let ends = if stroke.round { width } else { 0.0 };
+    let dash = stroke.dash.iter().enumerate().map(|(n, part)| {
+        let length = *part as f32 / EMU_PER_PT;
+        if n % 2 == 0 {
+            (length - ends).max(0.01)
+        } else {
+            length + ends
+        }
+    });
+    Stroke {
+        paint,
+        width,
+        opacity,
+        line_cap: if stroke.round {
+            LineCap::Round
+        } else {
+            LineCap::Butt
+        },
+        miter_limit: 8.0,
+        dash: (!stroke.dash.is_empty()).then(|| StrokeDash {
+            array: dash.collect(),
+            offset: 0.0,
+        }),
+        ..Stroke::default()
+    }
+}
+
+fn draw_picture_at(surface: &mut Surface<'_>, image: Image, [x, y, w, h]: [f32; 4]) {
+    if let Some(size) = krilla::geom::Size::from_wh(w.max(0.01), h.max(0.01)) {
+        surface.push_transform(&krilla::geom::Transform::from_translate(x, y));
+        surface.draw_image(image, size);
+        surface.pop();
+    }
 }
 
 /// Maps a frame's own space (origin at its top-left corner) to page points.
@@ -51,7 +188,7 @@ pub fn export_pdf_bytes(
 ) -> Result<Vec<u8>, IoError> {
     let mut pdf_doc = krilla::Document::new();
     let mut font_cache: BTreeMap<FontId, Font> = BTreeMap::new();
-    let mut image_cache: BTreeMap<String, Option<Image>> = BTreeMap::new();
+    let mut image_cache: HashMap<(String, PictureTint), Option<Image>> = HashMap::new();
 
     // Collect heading outline entries across laid-out pages
     let mut outline = Outline::new();
@@ -110,6 +247,61 @@ pub fn export_pdf_bytes(
 
         for cmd in &page.display_list.commands {
             match cmd {
+                DrawCommand::DrawPath {
+                    path,
+                    paint,
+                    stroke,
+                } => {
+                    let Some(path) = pdf_path(path) else {
+                        continue;
+                    };
+                    if let Paint::Picture {
+                        media_id,
+                        frame,
+                        tint,
+                    } = paint
+                    {
+                        let image = image_cache
+                            .entry((media_id.clone(), *tint))
+                            .or_insert_with(|| load_image(doc.media.get(media_id)?, *tint));
+                        if let Some(image) = image.clone() {
+                            surface.push_clip_path(&path, &FillRule::NonZero);
+                            let frame = [frame.x, frame.y, frame.width, frame.height];
+                            draw_picture_at(
+                                &mut surface,
+                                image,
+                                frame.map(kata_primitives::Twip::to_pt_f32),
+                            );
+                            surface.pop();
+                        }
+                    } else if let Some((paint, opacity)) = pdf_paint(paint) {
+                        if let Some(stroke) = stroke {
+                            surface.set_fill(None);
+                            surface.set_stroke(Some(pdf_stroke(stroke, paint, opacity)));
+                        } else {
+                            surface.set_stroke(None);
+                            surface.set_fill(Some(Fill {
+                                paint,
+                                opacity,
+                                rule: FillRule::NonZero,
+                            }));
+                        }
+                        surface.draw_path(&path);
+                    }
+                }
+                DrawCommand::DrawSoft(shape) => {
+                    if let Some(mask) = soft_mask(shape) {
+                        let image = Image::from_rgba8(mask.pixels(shape), mask.width, mask.height);
+                        let frame = mask.frame.map(|v| v as f32 / EMU_PER_PT);
+                        draw_picture_at(&mut surface, image, frame);
+                    }
+                }
+                DrawCommand::PushClipPath(path) => {
+                    if let Some(path) = pdf_path(path) {
+                        surface.push_clip_path(&path, &FillRule::NonZero);
+                        clip_depth += 1;
+                    }
+                }
                 DrawCommand::FillRect { rect, color } => {
                     if color.a == 0 {
                         continue;
@@ -187,7 +379,8 @@ pub fn export_pdf_bytes(
                     text,
                     glyphs,
                 } => {
-                    if text.is_empty() || color.a == 0 {
+                    // Text that cannot be seen is there to be found and copied.
+                    if text.is_empty() {
                         continue;
                     }
                     let krilla_font = if let Some(f) = font_cache.get(font_id) {
@@ -222,6 +415,7 @@ pub fn export_pdf_bytes(
                     dest,
                     crop,
                     transform,
+                    tint,
                 } => {
                     let w = dest.width.to_pt_f32().max(1.0);
                     let h = dest.height.to_pt_f32().max(1.0);
@@ -232,8 +426,8 @@ pub fn export_pdf_bytes(
                     let full_w = w / (1.0 - left - side(crop.right_permille)).max(0.001);
                     let full_h = h / (1.0 - top - side(crop.bottom_permille)).max(0.001);
                     let image = image_cache
-                        .entry(media_id.clone())
-                        .or_insert_with(|| doc.media.get(media_id).and_then(|raw| load_image(raw)));
+                        .entry((media_id.clone(), *tint))
+                        .or_insert_with(|| load_image(doc.media.get(media_id)?, *tint));
                     if let (Some(image), Some(size), Some(frame)) = (
                         image.clone(),
                         krilla::geom::Size::from_wh(full_w, full_h),

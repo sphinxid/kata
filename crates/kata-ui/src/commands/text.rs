@@ -85,11 +85,15 @@ fn unit_around(text: &str, at: usize, unit: Unit) -> (usize, usize) {
 impl AppController {
     /// The paragraphs the selection touches, in reading order.
     pub(crate) fn selected_paragraphs(&self) -> Vec<NodeId> {
+        if !self.marked_ranges().is_empty() {
+            let mut ids: Vec<NodeId> = self.marked_ranges().iter().map(|r| r.0).collect();
+            ids.dedup();
+            return ids;
+        }
         let sel = self.doc.selection;
-        let ids = self.doc.all_editable_paragraph_ids();
+        let ids = self.doc.story_paragraph_ids(sel.head.paragraph);
         let place = |id| ids.iter().position(|&other| other == id);
         let (Some(a), Some(b)) = (place(sel.anchor.paragraph), place(sel.head.paragraph)) else {
-            // Notes, headers and text boxes
             return vec![sel.head.paragraph];
         };
         let last = if a > b { sel.anchor } else { sel.head };
@@ -174,7 +178,9 @@ impl AppController {
         style.rpr.size = Some(cur.size);
         self.commit_tx(Transaction::new(
             "Default Font",
-            vec![DocOp::UpsertStyle { style }],
+            vec![DocOp::UpsertStyle {
+                style: Box::new(style),
+            }],
         ));
         let size = f32::from(cur.size.0) / 2.0;
         self.say(format!(
@@ -188,9 +194,7 @@ impl AppController {
         if sel.is_collapsed() {
             self.select_around(Unit::Word);
         }
-        let text = kata_io::ClipboardBundle::from_selection(&self.doc, self.doc.selection)
-            .map(|b| b.plain_text)
-            .unwrap_or_default();
+        let text = kata_io::selected_text(&self.doc, self.doc.selection);
         let next = if text == text.to_uppercase() {
             CaseTransform::Lower
         } else if text == text.to_lowercase() {
@@ -214,7 +218,7 @@ impl AppController {
             self.move_by_page(motion == Motion::PageDown, extend);
             return;
         }
-        let ids = self.doc.all_editable_paragraph_ids();
+        let ids = self.doc.story_paragraph_ids(head.paragraph);
         let place = ids.iter().position(|id| *id == head.paragraph);
         let len = |id: NodeId| self.doc.paragraph(id).map_or(0, Paragraph::logical_len);
         let text = self
@@ -256,6 +260,9 @@ impl AppController {
             Motion::PageUp | Motion::PageDown => head,
         };
         self.update_selection_head(pos, extend);
+        if matches!(motion, Motion::LineStart | Motion::LineEnd) {
+            self.step_out_at(motion == Motion::LineEnd);
+        }
     }
 
     /// First and last position on the line that shows `pos`.
@@ -286,21 +293,25 @@ impl AppController {
             return;
         };
         let dpi = self.effective_dpi();
-        let step =
-            (self.viewport_height as f32 - Self::RIBBON_H - Self::STATUS_H - 40.0).max(120.0);
-        // Position in the row of pages, from top to bottom.
-        let top = |i: usize| -> f32 {
-            let above = self.layout.pages[..i].iter();
-            above
-                .map(|p| p.height.to_px_f32(dpi) + Self::PAGE_GAP_PX)
-                .sum()
-        };
-        let from = top(index) + caret.y.to_px_f32(dpi);
+        let step = (self.active_part().canvas.h - 40.0).max(120.0);
+        let spots = self.spots().pages;
+        let from = spots[index][1] + caret.y.to_px_f32(dpi);
         let to = if down { from + step } else { from - step };
-        let last = self.layout.pages.len().saturating_sub(1);
-        let page = (0..=last).rev().find(|&i| top(i) <= to).unwrap_or(0);
+        // In rows of pages it goes on in the same column.
+        let x = spots[index][0] + caret.x.to_px_f32(dpi);
+        let off = |[left, _, w, _]: &[f32; 4]| (left - x).max(x - left - w).max(0.0);
+        let mut page = index;
+        for (n, spot) in spots.iter().enumerate() {
+            let starts = spot[1] <= to || n == 0;
+            if starts && (spot[1] > spots[page][1] || !down || n >= index) {
+                let nearer = off(spot) <= off(&spots[page]);
+                if spots[page][1] > to || spot[1] > spots[page][1] || nearer {
+                    page = n;
+                }
+            }
+        }
         let height = self.layout.pages[page].height;
-        let y = Twip::from_px_f32(to - top(page), dpi);
+        let y = Twip::from_px_f32(to - spots[page][1], dpi);
         let point = PointTwip {
             x: caret.x,
             y: Twip(y.0.clamp(0, height.0)),
@@ -412,7 +423,7 @@ impl AppController {
     fn list_from_here(&self) -> Option<(kata_model::ListRef, Vec<NodeId>, Vec<NodeId>)> {
         let start = *self.selected_paragraphs().first()?;
         let list = self.doc.resolve_paragraph_props(start)?.list_ref?;
-        let ids = self.doc.all_editable_paragraph_ids();
+        let ids = self.doc.story_paragraph_ids(start);
         let at = ids.iter().position(|id| *id == start)?;
         let same = |id: &&NodeId| {
             let props = self.doc.resolve_paragraph_props(**id);
@@ -442,12 +453,16 @@ impl AppController {
     }
 
     pub(super) fn restart_numbering(&mut self) {
+        self.restart_numbering_at(1);
+    }
+
+    pub(crate) fn restart_numbering_at(&mut self, value: u32) {
         let Some((list, _, rest)) = self.list_from_here() else {
             self.say("Put the cursor in a numbered list first");
             return;
         };
         let mut numbering = self.doc.numbering.clone();
-        let num_id = numbering.create_restarted_num(list.num_id, list.ilvl, 1);
+        let num_id = numbering.create_restarted_num(list.num_id, list.ilvl, value);
         let ops = vec![DocOp::SetNumberingRegistry { numbering }];
         self.use_number_list("Restart Numbering", ops, &rest, num_id);
     }
@@ -568,12 +583,16 @@ impl AppController {
             ops.insert(i, DocOp::RemoveBookmark { id: mark.id });
         }
         let sel = self.doc.selection;
-        self.commit_tx(Transaction::new("Move Paragraph", ops).with_selections(sel, sel));
+        self.commit_tx(
+            Transaction::new("Move Paragraph", ops)
+                .untracked()
+                .with_selections(sel, sel),
+        );
     }
 
     // --- Styles ---
 
-    fn formatting_here(&self) -> Option<(ParagraphProps, RunProps)> {
+    pub(crate) fn formatting_here(&self) -> Option<(ParagraphProps, RunProps)> {
         let head = self.doc.selection.head;
         let p = self.doc.paragraph(head.paragraph)?;
         let mut run = p.run_props_at(head.byte_offset);
@@ -592,7 +611,9 @@ impl AppController {
             ..ParagraphProps::default()
         };
         let mut ops = vec![
-            DocOp::UpsertStyle { style },
+            DocOp::UpsertStyle {
+                style: Box::new(style),
+            },
             DocOp::SetParagraphProps { para, props },
         ];
         if end > 0 {
@@ -602,7 +623,7 @@ impl AppController {
         ops
     }
 
-    pub(super) fn create_style(&mut self, name: &str) {
+    pub(crate) fn create_style(&mut self, name: &str) {
         let taken = |s: &StyleDef| s.name.eq_ignore_ascii_case(name);
         if self.doc.styles.styles.values().any(taken) {
             self.say(format!("There already is a style called {name}"));
@@ -630,6 +651,7 @@ impl AppController {
             is_default: false,
             ppr,
             rpr,
+            ..StyleDef::default()
         };
         let ops = self.style_ops(style);
         self.commit_tx(Transaction::new("Create Style", ops));
@@ -659,17 +681,40 @@ impl AppController {
             .doc
             .paragraph(para)
             .and_then(|p| p.props.style_id.clone());
+        match self.remove_style(&id.unwrap_or_else(|| "Normal".into())) {
+            Ok(name) => self.say(format!("Deleted the style {name}")),
+            Err(why) => self.say(why),
+        }
+    }
+
+    /// Text in the style falls back to Normal. Returns the name of the style.
+    pub(crate) fn remove_style(&mut self, id: &str) -> Result<String, String> {
         let builtin = kata_model::StyleRegistry::with_word_defaults();
-        let Some(id) = id.filter(|id| !builtin.styles.contains_key(id)) else {
-            self.say("Built-in styles cannot be deleted");
-            return;
+        if builtin.styles.contains_key(id) {
+            return Err("Built-in styles cannot be deleted".into());
+        }
+        let Some(style) = self.doc.styles.styles.get(id) else {
+            return Err("This style is not in the document".into());
         };
+        let (id, name) = (id.to_string(), style.name.clone());
         let mut ops = Vec::new();
         for (&para, p) in &self.doc.paragraphs {
             if p.props.style_id.as_ref() == Some(&id) {
                 let mut props = p.props.clone();
                 props.style_id = Some("Normal".into());
                 ops.push(DocOp::SetParagraphProps { para, props });
+            }
+            if p.runs
+                .iter()
+                .any(|r| r.props.char_style.as_ref() == Some(&id))
+            {
+                let mut runs = p.runs.clone();
+                for run in &mut runs {
+                    if run.props.char_style.as_ref() == Some(&id) {
+                        run.props.char_style = None;
+                    }
+                }
+                ops.push(DocOp::ReplaceRuns { para, runs });
             }
         }
         for style in self.doc.styles.styles.values() {
@@ -680,13 +725,15 @@ impl AppController {
                 }
                 style.based_on = style.based_on.filter(|s| *s != id);
                 style.next = style.next.filter(|s| *s != id);
-                ops.push(DocOp::UpsertStyle { style });
+                ops.push(DocOp::UpsertStyle {
+                    style: Box::new(style),
+                });
             }
         }
         ops.push(DocOp::RemoveStyle {
             style_id: id.clone(),
         });
         self.commit_tx(Transaction::new("Delete Style", ops));
-        self.say(format!("Deleted the style {id}"));
+        Ok(name)
     }
 }
