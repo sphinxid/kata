@@ -12,6 +12,7 @@ const APP_ID: &str = "kata";
 
 /// The token that the desktop handed over, for each of the two window systems of Linux.
 #[derive(Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct StartSignal {
     wayland: Option<String>,
     x11: Option<String>,
