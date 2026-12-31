@@ -1,12 +1,10 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use kata_model::{
-    Alignment, ChangeLook, ChangeShown, CompatFlags, Document, FontRef, ImageCrop, InlineKind,
-    LineSpacing, MathAlign, NumAlign, NumFmt, NumFollow, ObjectTransform, Paragraph, PictureFormat,
-    ResolvedParagraphProps, ResolvedRunProps, TabAlignment, TabLeader, TabStop, UnderlineStyle,
-    VerticalAlign, format_number,
+    Alignment, AsianRules, ChangeLook, ChangeShown, CompatFlags, Document, ImageCrop, InlineKind,
+    LetterPlace, LineSpacing, MathAlign, NumAlign, NumFmt, NumFollow, ObjectTransform, Paragraph,
+    PictureFormat, ResolvedParagraphProps, ResolvedRunProps, TabAlignment, TabLeader, TabStop,
+    UnderlineStyle, VerticalAlign, format_number,
 };
 use kata_primitives::{Color, HalfPt, NodeId, RectTwip, Twip};
 use serde::{Deserialize, Serialize};
@@ -18,6 +16,7 @@ use crate::fonts::{FontDatabase, FontId, LoadedFont};
 use crate::math::{LaidOutMathBox, MathLayouter, MathPlace};
 use crate::objects::{EMU_PER_TWIP, to_op};
 use crate::shaping::{self, Cluster, Piece, ShapedGlyph, Way, is_attached, is_complex, way};
+use crate::symbols;
 
 /// Horizontal exclusion rectangle on a page (relative to body content origin) produced by floating objects.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,9 +52,11 @@ impl ListMarker {
 
     fn new(text: &str, x: Twip, props: ResolvedRunProps, fonts: &FontDatabase) -> Self {
         // Word writes bullets as codes of its symbol fonts.
+        let missing = fonts.lacks_signs(&props.font_family);
         let text: String = text
             .chars()
             .map(|c| match c {
+                c if missing => symbols::in_unicode(&props.font_family, c).unwrap_or(c),
                 '\u{F0B7}' => '•',
                 '\u{F0A7}' => '▪',
                 '\u{F0D8}' => '➢',
@@ -217,10 +218,9 @@ impl LineBox {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaidOutParagraph {
     pub para_id: NodeId,
-    pub content_hash: u64,
     pub available_width: Twip,
     pub resolved_ppr: ResolvedParagraphProps,
-    pub lines: Vec<LineBox>,
+    pub lines: Vec<Arc<LineBox>>,
 }
 
 /// Marks the end of a column in [`Atom::ch`].
@@ -256,48 +256,6 @@ struct Atom {
 pub struct ParagraphLayouter;
 
 impl ParagraphLayouter {
-    pub fn compute_hash(
-        doc: &Document,
-        para: &Paragraph,
-        available_width: Twip,
-        default_tab_stop: Twip,
-    ) -> u64 {
-        let mut h = DefaultHasher::new();
-        para.id.hash(&mut h);
-        para.props.hash(&mut h);
-        doc.markup_mode.hash(&mut h);
-        doc.change_view.hash(&mut h);
-        para.revision.hash(&mut h);
-        (doc.show_field_codes, doc.numerals, doc.highlight_merge).hash(&mut h);
-        let own = (para.id, 0)..=(para.id, usize::MAX);
-        for shown in doc.merge_preview.range(own) {
-            shown.hash(&mut h);
-        }
-        for run in &para.runs {
-            run.props.hash(&mut h);
-            run.content.hash(&mut h);
-            run.revision.hash(&mut h);
-            match run.content {
-                InlineKind::FootnoteRef(id) => doc.note_label(id, false).hash(&mut h),
-                InlineKind::EndnoteRef(id) => doc.note_label(id, true).hash(&mut h),
-                _ => {}
-            }
-        }
-        available_width.hash(&mut h);
-        default_tab_stop.hash(&mut h);
-        doc.settings.compat.hash(&mut h);
-        doc.settings.hyphenation.hash(&mut h);
-        if let Some(rp) = doc.resolve_paragraph_props(para.id) {
-            rp.hash(&mut h);
-        }
-        for run in &para.runs {
-            if let Some(rr) = doc.resolve_run_props(para.id, &run.props) {
-                rr.hash(&mut h);
-            }
-        }
-        h.finish()
-    }
-
     pub fn layout_paragraph(
         doc: &Document,
         para: &Paragraph,
@@ -342,7 +300,11 @@ impl ParagraphLayouter {
             Twip::ZERO,
             FieldEvalContext::default(),
         );
-        if let Some(marker) = laid.lines.first_mut().and_then(|l| l.list_marker.as_mut()) {
+        if let Some(marker) = laid
+            .lines
+            .first_mut()
+            .and_then(|l| Arc::make_mut(l).list_marker.as_mut())
+        {
             let mut props = marker.props.clone();
             props.vertical_align = VerticalAlign::Superscript;
             let shift = script_shift(&props);
@@ -380,7 +342,7 @@ impl ParagraphLayouter {
         );
         let behind = laid.resolved_ppr.shading;
         for line in &mut laid.lines {
-            line.stand_out(behind);
+            Arc::make_mut(line).stand_out(behind);
         }
         laid
     }
@@ -397,7 +359,6 @@ impl ParagraphLayouter {
         start_y_rel: Twip,
         field_ctx: FieldEvalContext,
     ) -> LaidOutParagraph {
-        let content_hash = Self::compute_hash(doc, para, available_width, default_tab_stop);
         let mut resolved_ppr = doc.resolve_paragraph_props(para.id).unwrap_or_default();
         let compat = doc.settings.compat;
 
@@ -425,14 +386,7 @@ impl ParagraphLayouter {
                 .list_ref
                 .and_then(|l| doc.numbering.get_level(l));
             if let Some(level) = level {
-                let mut props = level.props.clone();
-                // These only say how a bullet is written in the file.
-                if let Some(FontRef::Direct(name)) = &props.font
-                    && ["Symbol", "Wingdings"].iter().any(|n| name.starts_with(n))
-                {
-                    props.font = None;
-                }
-                own.apply_delta(&props);
+                own.apply_delta(&level.props);
             }
             let props = doc.resolve_run_props(para.id, &own).unwrap_or_else(|| {
                 doc.styles
@@ -483,6 +437,8 @@ impl ParagraphLayouter {
         let room = available_width - resolved_ppr.indent_left - resolved_ppr.indent_right;
         let room = room.max(Twip(720));
         let mut atoms = build_atoms(doc, para, fonts, room, field_ctx);
+        let asian = resolved_ppr.asian;
+        let has_asian = arrange_asian(&mut atoms, asian);
         let hyphens = doc.settings.hyphenation;
         let divides = hyphens.automatic && !resolved_ppr.no_hyphenation;
         // Lines in a row that end with a hyphen.
@@ -540,10 +496,9 @@ impl ParagraphLayouter {
             add_border_space(&mut lines, &resolved_ppr);
             return LaidOutParagraph {
                 para_id: para.id,
-                content_hash,
                 available_width,
                 resolved_ppr,
-                lines,
+                lines: lines.into_iter().map(Arc::new).collect(),
             };
         }
 
@@ -576,6 +531,11 @@ impl ParagraphLayouter {
             );
 
             let line_start_idx = idx;
+            let narrow = has_asian && asian.is_narrow_at_start(atoms[idx].ch);
+            if narrow {
+                atoms[idx].advance = Twip(atoms[idx].advance.0 / 2);
+            }
+            let mut hanging = Twip::ZERO;
             let mut cur_x = Twip::ZERO;
             let mut last_break_end: Option<usize> = None;
             let mut aligned: Option<AlignedText> = None;
@@ -601,7 +561,12 @@ impl ParagraphLayouter {
                     let abs_x = line_x + cur_x;
                     let (stop, tab) =
                         resolve_next_tab_stop(abs_x, &resolved_ppr.tabs, default_tab_stop);
-                    let stop = stop - line_x;
+                    let mut stop = stop - line_x;
+                    // A stop beyond the margin takes the text to the margin.
+                    if tab.is_some_and(|t| t.alignment == TabAlignment::Left) && cur_x < max_line_w
+                    {
+                        stop = stop.min(max_line_w);
+                    }
                     let kind = tab.map_or(TabAlignment::Left, |t| t.alignment);
                     let shares_room = matches!(
                         kind,
@@ -614,7 +579,12 @@ impl ParagraphLayouter {
                         before: Twip::ZERO,
                         after: Twip::ZERO,
                     });
-                    (stop.max(cur_x + Twip(20)), max_line_w)
+                    let limit = if shares_room {
+                        max_line_w.max(stop)
+                    } else {
+                        max_line_w
+                    };
+                    (stop.max(cur_x + Twip(20)), limit)
                 } else if let Some(text) = &mut aligned {
                     text.add(atom);
                     // A tab stop may lie beyond the margin.
@@ -623,7 +593,22 @@ impl ParagraphLayouter {
                     (cur_x + atom.advance, max_line_w)
                 };
 
-                if !atom.is_space && next_x > limit && idx > line_start_idx {
+                // The room to the next character does not count at the end of a line.
+                let room = asian_room(&atoms, idx, asian).filter(|_| has_asian);
+                let fits = next_x - room.unwrap_or_default() <= limit;
+                if !fits
+                    && has_asian
+                    && asian.may_hang(atom.ch)
+                    && aligned.is_none()
+                    && next_x - atom.advance <= limit
+                {
+                    hanging = atom.advance;
+                    idx += 1;
+                    ended_soft_break = atoms.get(idx).is_some_and(|a| a.is_soft_break);
+                    idx += usize::from(ended_soft_break);
+                    break;
+                }
+                if !atom.is_space && !fits && idx > line_start_idx {
                     let from = last_break_end.unwrap_or(line_start_idx);
                     let free = limit - width_at_break;
                     let may = hyphens.limit == 0 || hyphenated < hyphens.limit;
@@ -634,6 +619,8 @@ impl ParagraphLayouter {
                         atoms.insert(point, hyphen_atom(&atoms[point - 1], fonts));
                         idx = point + 1;
                         divided = true;
+                    } else if atoms[idx].is_tab {
+                        // The tab itself starts the next line.
                     } else if let Some(brk) = last_break_end {
                         idx = brk;
                     } else {
@@ -663,13 +650,24 @@ impl ParagraphLayouter {
             }
 
             let is_last_line = idx >= atoms.len() && !ended_soft_break && !ended_page_break;
-            let slice = &atoms[line_start_idx..idx];
+            let mut own = Vec::new();
+            let slice = if has_asian {
+                own.extend_from_slice(&atoms[line_start_idx..idx]);
+                if let (Some(last), Some(room)) =
+                    (own.last_mut(), asian_room(&atoms, idx - 1, asian))
+                {
+                    last.advance -= room;
+                }
+                own.as_slice()
+            } else {
+                &atoms[line_start_idx..idx]
+            };
             let mut line_box = finalize_line(
                 para.id,
                 line_index,
                 slice,
                 line_x,
-                max_line_w,
+                max_line_w + hanging,
                 &resolved_ppr,
                 default_tab_stop,
                 compat,
@@ -678,6 +676,14 @@ impl ParagraphLayouter {
                 ended_page_break,
                 is_last_line,
             );
+            line_box.width -= hanging;
+            line_box.right_edge -= hanging;
+            if narrow && let Some(span) = line_box.spans.first_mut() {
+                // The bracket is in the right half of its glyph.
+                if let Some(glyph) = span.glyphs.first_mut() {
+                    glyph.x_offset -= glyph.advance;
+                }
+            }
             if line_index == 0 {
                 line_box.list_marker.clone_from(&marker_info);
             }
@@ -736,15 +742,57 @@ impl ParagraphLayouter {
         }
         LaidOutParagraph {
             para_id: para.id,
-            content_hash,
             available_width,
             resolved_ppr,
-            lines,
+            lines: lines.into_iter().map(Arc::new).collect(),
         }
     }
 }
 
 /// Makes room between the text and the lines above and below the paragraph.
+/// Room between ideographs and other letters, in parts of the size of the text.
+const ROOM_SHARE: i32 = 4;
+
+fn asian_room(atoms: &[Atom], n: usize, rules: AsianRules) -> Option<Twip> {
+    let (atom, next) = (&atoms[n], atoms.get(n + 1)?);
+    let is_text = |a: &Atom| a.image.is_none() && a.math.is_none() && a.footnote_ref.is_none();
+    let has = is_text(atom) && is_text(next) && rules.has_room(atom.ch, next.ch);
+    has.then(|| Twip(atom.props.size.to_twip().0 / ROOM_SHARE))
+}
+
+/// Says where lines with Chinese, Japanese and Korean text may break. Returns whether there is
+/// anything that follows these rules.
+fn arrange_asian(atoms: &mut [Atom], rules: AsianRules) -> bool {
+    if rules.whole_words && !atoms.iter().any(|a| !a.ch.is_ascii() && a.ch >= '\u{1100}') {
+        return false;
+    }
+    for n in 0..atoms.len().saturating_sub(1) {
+        let next = &atoms[n + 1];
+        let plain = |a: &Atom| {
+            a.image.is_none() && a.math.is_none() && !a.is_soft_break && !a.is_page_break
+        };
+        if plain(&atoms[n]) && plain(next) && !next.is_tab && !atoms[n].is_tab {
+            let may = rules.may_break(atoms[n].ch, next.ch);
+            if let Some(may) = may {
+                atoms[n].can_break_after = may && !next.joined;
+            }
+        }
+        if let Some(room) = asian_room(atoms, n, rules) {
+            atoms[n].advance += room;
+        }
+    }
+    true
+}
+
+/// Whether a line gets longer after a character that is not a space.
+fn spreads(slice: &[Atom], n: usize) -> bool {
+    let wide = kata_model::is_wide(slice[n].ch);
+    let next = slice
+        .get(n + 1)
+        .filter(|next| !next.joined && !next.is_space);
+    wide && next.is_some() || next.is_some_and(|next| kata_model::is_wide(next.ch))
+}
+
 fn add_border_space(lines: &mut [LineBox], props: &ResolvedParagraphProps) {
     let Some(borders) = &props.borders else {
         return;
@@ -950,13 +998,17 @@ fn build_atoms(
         match &run.content {
             InlineKind::Text(s) => {
                 let chars_vec: Vec<(usize, char)> = s.char_indices().collect();
+                let signs = fonts.lacks_signs(&resolved.font_family);
                 for (pos_i, &(local_idx, ch)) in chars_vec.iter().enumerate() {
                     let b_start = byte_cursor + local_idx;
                     let b_end = b_start + ch.len_utf8();
                     let is_shy = ch == '\u{00AD}';
                     let small = small_capital.as_ref().filter(|_| ch.is_lowercase());
                     let size = small.map_or(effective_size, script_size);
-                    let display_ch = if is_shy {
+                    let sign = signs.then(|| symbols::in_unicode(&resolved.font_family, ch));
+                    let display_ch = if let Some(sign) = sign.flatten() {
+                        sign
+                    } else if is_shy {
                         '-'
                     } else if resolved.all_caps || small.is_some() {
                         ch.to_uppercase().next().unwrap_or(ch)
@@ -990,7 +1042,7 @@ fn build_atoms(
                     let advance = if resolved.vanish || is_shy {
                         advance
                     } else {
-                        let wide = Twip(advance.0 * i32::from(resolved.scale) / 100);
+                        let wide = Twip((advance.0 * i32::from(resolved.scale) + 50) / 100);
                         (wide + resolved.spacing).max(Twip(1))
                     };
                     atoms.push(Atom {
@@ -1312,6 +1364,34 @@ fn build_atoms(
 
     shape_letters(&mut atoms, fonts);
     atoms
+}
+
+/// How far each character is above the baseline if they are lined up in another way.
+fn letter_places(
+    slice: &[Atom],
+    place: LetterPlace,
+    above: Twip,
+    height: Twip,
+    fonts: &FontDatabase,
+) -> Vec<Twip> {
+    if place == LetterPlace::Baseline {
+        return Vec::new();
+    }
+    let raise = |atom: &Atom| {
+        if atom.image.is_some() || atom.math.is_some() {
+            return Twip::ZERO;
+        }
+        let (own_above, _, own) = fonts.line_metrics_twips(atom.font_id, atom.props.size);
+        let to_top = above - own_above;
+        let free = height - own;
+        match place {
+            LetterPlace::Top => to_top,
+            LetterPlace::Center => to_top - Twip(free.0 / 2),
+            LetterPlace::Bottom => to_top - free,
+            LetterPlace::Baseline => Twip::ZERO,
+        }
+    };
+    slice.iter().map(raise).collect()
 }
 
 /// Replaces the glyphs of letters that depend on their neighbours.
@@ -1652,7 +1732,9 @@ fn finalize_line(
     let (height, baseline, clip_vertically) =
         compute_line_height(resolved_ppr.line_spacing, max_nat, max_asc);
 
-    let has_tabs = slice[..visible_end].iter().any(|a| a.is_tab);
+    let raises = letter_places(slice, resolved_ppr.asian.place, max_asc, max_nat, fonts);
+    let last_tab = slice[..visible_end].iter().rposition(|a| a.is_tab);
+    let has_tabs = last_tab.is_some();
     let mut ordered_indices: Vec<(usize, bool)> = (0..visible_end).map(|i| (i, false)).collect();
     if !has_tabs && visible_end > 0 {
         let line_str: String = slice[..visible_end].iter().map(|a| a.ch).collect();
@@ -1704,7 +1786,11 @@ fn finalize_line(
             let abs_x = line_x + cursor_x;
             let (stop_abs, maybe_tab) =
                 resolve_next_tab_stop(abs_x, &resolved_ppr.tabs, default_tab_stop);
-            let stop_rel = (stop_abs - line_x).max(cursor_x);
+            let mut stop_rel = (stop_abs - line_x).max(cursor_x);
+            if maybe_tab.is_some_and(|t| t.alignment == TabAlignment::Left) && cursor_x < max_line_w
+            {
+                stop_rel = stop_rel.min(max_line_w);
+            }
 
             let seg_start = pos_idx + 1;
             let mut seg_end = seg_start;
@@ -1768,7 +1854,7 @@ fn finalize_line(
     let residual = (max_line_w - content_width).max_zero();
     let should_justify = match resolved_ppr.alignment {
         Alignment::Justify => {
-            if is_last_line || ended_with_page_break || has_tabs {
+            if is_last_line || ended_with_page_break {
                 false
             } else if ended_with_soft_break {
                 !compat.do_not_expand_shift_return
@@ -1785,7 +1871,12 @@ fn finalize_line(
         let space_positions: Vec<usize> = positions
             .iter()
             .enumerate()
-            .filter(|(_, (ai, _, _, _, _))| *ai < trimmed_end && slice[*ai].is_space)
+            .filter(|(_, (ai, _, _, _, _))| {
+                *ai < trimmed_end
+                    && (slice[*ai].is_space || (*ai + 1 < trimmed_end && spreads(slice, *ai)))
+            })
+            // What stands before a tab keeps its place.
+            .filter(|(_, (ai, _, _, _, _))| last_tab.is_none_or(|tab| *ai > tab))
             .map(|(pi, _)| pi)
             .collect();
         if !space_positions.is_empty() {
@@ -1831,7 +1922,15 @@ fn finalize_line(
     let mut depends = false;
     let total_positions = positions.len();
     for (p_idx, (atom_idx, rel_x, adv, is_rtl, leader)) in positions.into_iter().enumerate() {
-        let atom = &slice[atom_idx];
+        let moved = raises
+            .get(atom_idx)
+            .filter(|raise| raise.0 != 0)
+            .map(|raise| {
+                let mut atom = slice[atom_idx].clone();
+                atom.props.raise += *raise;
+                atom
+            });
+        let atom = moved.as_ref().unwrap_or(&slice[atom_idx]);
         let x = line_x + line_offset_x + rel_x;
 
         if let Some(image) = &atom.image {

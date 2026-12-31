@@ -445,7 +445,7 @@ impl AppController {
         if self.is_margin_text(self.doc.selection.head.paragraph) {
             let line = page
                 .and_then(|i| self.layout.pages.get(i))
-                .and_then(|p| p.body_lines().next())
+                .and_then(|p| p.own_lines().next())
                 .map(|l| DocPos::body(l.line.para_id, l.line.byte_start));
             let pos = line.unwrap_or(DocPos::body(self.doc.first_paragraph_id(), 0));
             self.doc.selection = Selection::caret(pos);

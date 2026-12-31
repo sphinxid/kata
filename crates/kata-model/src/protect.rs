@@ -54,7 +54,7 @@ impl Document {
 
     /// What may be changed outside of the parts that anybody may change.
     pub fn editing(&self) -> Editing {
-        if self.settings.is_final {
+        if self.settings.is_final || !self.signatures().is_empty() {
             Editing::Nothing
         } else {
             self.protection().map_or(Editing::Anything, |p| p.editing)
@@ -287,6 +287,9 @@ impl Document {
         if matches!(op, DocOp::SetMarkupMode { .. }) {
             return Ok(());
         }
+        if !self.signatures().is_empty() {
+            return refuse("the document is signed");
+        }
         let editing = self.editing();
         if self.protection().is_some_and(|p| p.styles_only) && self.formats_by_hand(op) {
             return refuse("only styles may be used in this document");
@@ -322,4 +325,32 @@ impl Document {
             _ => "the document is protected against changes",
         })
     }
+}
+
+/// A signature of the file that a document was read from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocSignature {
+    /// Whom the certificate belongs to, and who vouches for that
+    pub signer: String,
+    pub issuer: String,
+    pub self_made: bool,
+    /// Whether the certificate was meant for the time of the signature
+    pub in_time: bool,
+    /// The line that was signed on, and what was typed there
+    pub line: Option<String>,
+    pub text: String,
+    pub comments: String,
+    /// As `2026-12-31T10:00:00Z`
+    pub time: String,
+    pub state: SignatureState,
+    /// Something in the file is not signed.
+    pub is_partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignatureState {
+    Valid,
+    /// The document was changed afterwards.
+    Changed,
+    Broken(String),
 }

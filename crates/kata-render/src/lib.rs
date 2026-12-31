@@ -1,11 +1,11 @@
 #![deny(unsafe_code)]
 
+pub mod background;
 mod canvas;
 mod gpu;
 pub mod picture;
 pub mod picture_effects;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use canvas::{Brush, Canvas, Glyph, Painter, to_alpha_color};
@@ -219,7 +219,7 @@ impl CpuPageRenderer {
         fonts: &FontDatabase,
         dpi: f32,
     ) -> RgbaImage {
-        self.render_page_with_media_to_rgba(page, fonts, &BTreeMap::new(), dpi)
+        self.render_page_with_media_to_rgba(page, fonts, &kata_primitives::Files::new(), dpi)
     }
 
     /// Renders a `PageDisplayList` including embedded PNG/JPEG/WebP media assets (`TC-OBJ-001`..`003`).
@@ -227,7 +227,7 @@ impl CpuPageRenderer {
         &mut self,
         page: &PageDisplayList,
         fonts: &FontDatabase,
-        media: &BTreeMap<String, Vec<u8>>,
+        media: &kata_primitives::Files,
         dpi: f32,
     ) -> RgbaImage {
         let px_w = (page.width.to_px_f32(dpi).ceil() as u32).clamp(1, u32::from(u16::MAX)) as u16;
@@ -262,7 +262,7 @@ impl CpuPageRenderer {
         ui_front: &[UiDrawCmd],
         fonts: &FontDatabase,
     ) -> RgbaImage {
-        let empty_media = BTreeMap::new();
+        let empty_media = kata_primitives::Files::new();
         self.render_viewport_with_media_to_rgba(
             width,
             height,
@@ -289,7 +289,7 @@ impl CpuPageRenderer {
         page_overlays: &[UiDrawCmd],
         ui_front: &[UiDrawCmd],
         fonts: &FontDatabase,
-        media: &BTreeMap<String, Vec<u8>>,
+        media: &kata_primitives::Files,
     ) -> RgbaImage {
         let frame = Frame {
             width,

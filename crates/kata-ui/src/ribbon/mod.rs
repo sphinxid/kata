@@ -639,8 +639,24 @@ pub(crate) fn draw_cells(
     pen.rows(rows, place);
 }
 
-/// Everything on a tab. The slanted font is for samples of styles.
+/// Everything on a tab, with the groups of the user. The slanted font is for samples of styles.
 pub(crate) fn groups(ctrl: &AppController, tab: RibbonTab, slanted: FontId) -> Vec<Group<'_>> {
+    let kept = &ctrl.settings.ribbon;
+    if let RibbonTab::Own(n) = tab {
+        let tab = crate::forms::all_tabs(kept).into_iter().nth(n.into());
+        return tab.map_or(Vec::new(), |tab| own(ctrl, &tab, slanted));
+    }
+    let mut groups = built_in(ctrl, tab, slanted);
+    let setting = kept
+        .iter()
+        .find(|t| !t.own && crate::widgets::usual_tab(&t.name).0 == tab);
+    if let Some(setting) = setting.filter(|t| !t.groups.is_empty()) {
+        groups.extend(own(ctrl, setting, slanted));
+    }
+    groups
+}
+
+fn built_in(ctrl: &AppController, tab: RibbonTab, slanted: FontId) -> Vec<Group<'_>> {
     match tab {
         RibbonTab::Insert => tabs::insert(),
         RibbonTab::Draw => tools::draw(ctrl),
@@ -656,11 +672,11 @@ pub(crate) fn groups(ctrl: &AppController, tab: RibbonTab, slanted: FontId) -> V
         RibbonTab::ChartDesign => objects::chart(),
         RibbonTab::SmartArtDesign => objects::smart_art(),
         RibbonTab::PictureFormat => objects::picture(ctrl),
+        RibbonTab::BackgroundRemoval => objects::background(ctrl),
         RibbonTab::ShapeFormat => objects::shape(ctrl),
         RibbonTab::HeaderFooter => tools::header_footer(ctrl),
         RibbonTab::Equation => tools::equation(ctrl),
         RibbonTab::Outlining => tools::outlining(ctrl),
-        RibbonTab::Own(n) => own(ctrl, n, slanted),
         _ => tabs::home(ctrl, slanted),
     }
 }
@@ -682,12 +698,12 @@ fn icon_of(all: &[Group<'_>], action: &WidgetAction) -> &'static str {
     buttons.find(same).map_or("docPrefs", |b| b.icon)
 }
 
-/// A tab of the user.
-fn own(ctrl: &AppController, number: u8, slanted: FontId) -> Vec<Group<'_>> {
-    let tabs = crate::forms::all_tabs(&ctrl.settings.ribbon);
-    let Some(tab) = tabs.get(usize::from(number)) else {
-        return Vec::new();
-    };
+/// The groups that the user made on a tab.
+fn own<'a>(
+    ctrl: &'a AppController,
+    tab: &crate::forms::TabSetting,
+    slanted: FontId,
+) -> Vec<Group<'a>> {
     let all: Vec<Group<'_>> = [
         RibbonTab::Home,
         RibbonTab::Insert,
@@ -704,7 +720,7 @@ fn own(ctrl: &AppController, number: u8, slanted: FontId) -> Vec<Group<'_>> {
         RibbonTab::Equation,
     ]
     .into_iter()
-    .flat_map(|tab| groups(ctrl, tab, slanted))
+    .flat_map(|tab| built_in(ctrl, tab, slanted))
     .collect();
     let groups = tab.groups.iter().map(|g| {
         let known = g.commands.iter();
@@ -818,6 +834,7 @@ mod tests {
             RibbonTab::ChartDesign,
             RibbonTab::SmartArtDesign,
             RibbonTab::PictureFormat,
+            RibbonTab::BackgroundRemoval,
             RibbonTab::ShapeFormat,
             RibbonTab::HeaderFooter,
             RibbonTab::Equation,

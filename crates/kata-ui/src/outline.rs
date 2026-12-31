@@ -311,7 +311,7 @@ impl AppController {
                 view = shorter;
             }
         }
-        for page in &mut view.pages {
+        for page in view.pages.iter_mut().map(std::sync::Arc::make_mut) {
             let lines = page.lines.iter().chain(&page.table_lines);
             let bottom = lines.map(|l| l.y.0 + l.line.height.0);
             let tables = page.tables.iter().map(|t| t.y.0 + t.height.0);

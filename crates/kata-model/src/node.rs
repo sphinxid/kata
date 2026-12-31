@@ -33,7 +33,7 @@ impl UnknownXmlBag {
 pub struct OoxmlPassthroughStore {
     /// Untouched ZIP entries (`path -> exact raw bytes`), e.g. `word/diagrams/*`, `word/charts/*`,
     /// `customXml/*`, `word/vbaProject.bin`.
-    pub untouched_parts: BTreeMap<String, Vec<u8>>,
+    pub untouched_parts: kata_primitives::Files,
     /// Extra `[Content_Types].xml` `<Override>` / `<Default>` raw XML elements.
     pub extra_content_types: Vec<String>,
     /// Extra package-level `_rels/.rels` relationship raw elements.
@@ -208,6 +208,10 @@ pub enum PageTextDirection {
     Vertical,
     /// Lines go up and follow each other from left to right.
     Upwards,
+    /// As `Vertical`, but Asian characters lie down with the line.
+    Turned,
+    /// As `Horizontal`, but Asian characters are turned to the left.
+    AsianTurned,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -504,22 +508,19 @@ impl FloatingObject {
 
     /// The pictures it shows.
     pub fn media_ids(&self) -> impl Iterator<Item = &str> {
-        let (own, source, fill) = match &self.content {
+        let (own, format) = match &self.content {
             FloatContent::Image {
                 media_id, format, ..
-            } => {
-                let source = format.look.source.as_ref();
-                (Some(media_id), source.map(|s| &s.media_id), None)
-            }
+            } => (Some(media_id), Some(format)),
             FloatContent::Shape(shape) => match &shape.fill {
-                Fill::Picture { media_id, .. } => (None, None, Some(media_id)),
-                _ => (None, None, None),
+                Fill::Picture { media_id, .. } => (Some(media_id), None),
+                _ => (None, None),
             },
         };
-        [own, source, fill]
-            .into_iter()
-            .flatten()
+        let others = format.into_iter().flat_map(|f| f.other_media());
+        own.into_iter()
             .map(String::as_str)
+            .chain(others)
             // A chart has no picture.
             .filter(|id| !id.is_empty())
     }
@@ -544,9 +545,7 @@ impl FloatingObject {
                 media_id, format, ..
             } => {
                 rename(media_id);
-                if let Some(source) = &mut format.look.source {
-                    rename(&mut source.media_id);
-                }
+                format.rename_media(old, new);
             }
             FloatContent::Shape(shape) => {
                 if let Fill::Picture { media_id, .. } = &mut shape.fill {

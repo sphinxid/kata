@@ -86,6 +86,10 @@ jobs:
       - name: Build kata
         run: cargo build --release --locked --bin kata --target "$TARGET"
 
+      # The library for signatures has parts in C.
+      - name: Get the C compiler for static programs
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+
       - name: Build kata-mcp (static)
         run: cargo build --release --locked --bin kata-mcp --target "$MCP_TARGET"
 
@@ -105,8 +109,8 @@ jobs:
             STAGE="kata-$KATA_RELEASE_TAG-linux-$NAME"
             mkdir -p "$STAGE"
             cp "$KATA" "$MCP" packaging/linux/{kata.desktop,*.svg,*.xml} "$STAGE/"
-            cp LICENSE-MIT LICENSE-APACHE README.md assets/fonts/LICENSES/LIBERATION-OFL.txt "$STAGE/"
-            cp crates/kata-ui/assets/icons/LICENSE-MIT "$STAGE/LICENSE-ICONS"
+            cp LICENSE-MIT LICENSE-APACHE README.md assets/fonts/LICENSES/LIBERATION-OFL.txt \
+              crates/kata-review/assets/LICENSE-WORDNET "$STAGE/"
             tar -czf "dist/$STAGE.tar.gz" "$STAGE"
           fi
 
@@ -225,8 +229,8 @@ jobs:
           cp "target/$TARGET/release/kata.exe" "$STAGE/kata-cli.exe"
           python packaging/windows/windowed.py "$STAGE/kata-cli.exe" "$STAGE/kata.exe"
           cp "target/$TARGET/release/kata-mcp.exe" "$STAGE/"
-          cp LICENSE-MIT LICENSE-APACHE README.md assets/fonts/LICENSES/LIBERATION-OFL.txt "$STAGE/"
-          cp crates/kata-ui/assets/icons/LICENSE-MIT "$STAGE/LICENSE-ICONS"
+          cp LICENSE-MIT LICENSE-APACHE README.md assets/fonts/LICENSES/LIBERATION-OFL.txt \
+            crates/kata-review/assets/LICENSE-WORDNET "$STAGE/"
           7z a "dist/$STAGE.zip" "$STAGE"
 
       - name: Make the installer (.msi)
@@ -307,8 +311,8 @@ jobs:
             STAGE="kata-$KATA_RELEASE_TAG-macos-$1"
             mkdir -p "$STAGE"
             cp "$2/kata" "$2/kata-mcp" "$STAGE/"
-            cp LICENSE-MIT LICENSE-APACHE README.md assets/fonts/LICENSES/LIBERATION-OFL.txt "$STAGE/"
-            cp crates/kata-ui/assets/icons/LICENSE-MIT "$STAGE/LICENSE-ICONS"
+            cp LICENSE-MIT LICENSE-APACHE README.md assets/fonts/LICENSES/LIBERATION-OFL.txt \
+              crates/kata-review/assets/LICENSE-WORDNET "$STAGE/"
             tar -czf "dist/$STAGE.tar.gz" "$STAGE"
           }
           pack universal "$BOTH"

@@ -9,3 +9,4 @@ Terminal=false
 Categories=Office;WordProcessor;
 MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.wordprocessingml.template;application/vnd.oasis.opendocument.text;application/rtf;text/markdown;
 StartupNotify=true
+StartupWMClass=kata

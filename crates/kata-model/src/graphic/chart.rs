@@ -17,6 +17,37 @@ pub enum ChartKind {
     Scatter,
     Bubble,
     Radar,
+    /// The highest, lowest and last price, perhaps with the first one and the volume.
+    Stock,
+    Surface,
+    /// Small slices are shown once more beside the pie.
+    OfPie,
+    Treemap,
+    Sunburst,
+    Histogram,
+    BoxWhisker,
+    Waterfall,
+    Funnel,
+}
+
+impl ChartKind {
+    /// Whether it came with Office 2016 and is saved in the format of that time.
+    pub fn is_new(self) -> bool {
+        matches!(
+            self,
+            Self::Treemap
+                | Self::Sunburst
+                | Self::Histogram
+                | Self::BoxWhisker
+                | Self::Waterfall
+                | Self::Funnel
+        )
+    }
+
+    /// Whether its labels have several levels.
+    pub fn is_tree(self) -> bool {
+        matches!(self, Self::Treemap | Self::Sunburst)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -36,6 +67,13 @@ pub struct ChartType {
     /// Lines between the points.
     pub lines: bool,
     pub smooth: bool,
+    /// Which of the forms of a kind. Columns, bars, lines, areas and bubbles: 1 is solid, 2 has
+    /// the series one behind the other, [`Self::COMBINED`] and [`Self::COMBINED_2`] are columns
+    /// with a line. Stocks: 1 with the first price, 2 with the volume, 3 with both. Surfaces: 1
+    /// only lines, 2 from above, 3 both. Pies: 1 solid; beside a pie: 1 a bar. Histograms: 1 for
+    /// Pareto.
+    #[serde(default)]
+    pub form: u8,
 }
 
 impl Default for ChartType {
@@ -52,7 +90,16 @@ impl ChartType {
             markers: false,
             lines: true,
             smooth: false,
+            form: 0,
         }
+    }
+
+    pub const COMBINED: u8 = 10;
+    pub const COMBINED_2: u8 = 11;
+
+    const fn formed(mut self, form: u8) -> Self {
+        self.form = form;
+        self
     }
 
     const fn points(kind: ChartKind, markers: bool, lines: bool, smooth: bool) -> Self {
@@ -62,6 +109,7 @@ impl ChartType {
             markers,
             lines,
             smooth,
+            form: 0,
         }
     }
 
@@ -71,7 +119,7 @@ impl ChartType {
     }
 
     /// The types to choose from, by group.
-    pub const ALL: [(&'static str, &'static [(&'static str, Self)]); 9] = {
+    pub const ALL: [(&'static str, &'static [(&'static str, Self)]); 18] = {
         use ChartKind as K;
         use Stacking as S;
         const fn new(kind: ChartKind, stacking: Stacking) -> ChartType {
@@ -84,6 +132,13 @@ impl ChartType {
                     ("Clustered Column", new(K::Column, S::None)),
                     ("Stacked Column", new(K::Column, S::Stacked)),
                     ("100% Stacked Column", new(K::Column, S::Percent)),
+                    ("3-D Clustered Column", new(K::Column, S::None).formed(1)),
+                    ("3-D Stacked Column", new(K::Column, S::Stacked).formed(1)),
+                    (
+                        "3-D 100% Stacked Column",
+                        new(K::Column, S::Percent).formed(1),
+                    ),
+                    ("3-D Column", new(K::Column, S::None).formed(2)),
                 ],
             ),
             (
@@ -101,9 +156,18 @@ impl ChartType {
                         "100% Stacked Line with Markers",
                         new(K::Line, S::Percent).marked(),
                     ),
+                    ("3-D Line", new(K::Line, S::None).formed(2)),
                 ],
             ),
-            ("Pie", &[("Pie", new(K::Pie, S::None))]),
+            (
+                "Pie",
+                &[
+                    ("Pie", new(K::Pie, S::None)),
+                    ("3-D Pie", new(K::Pie, S::None).formed(1)),
+                    ("Pie of Pie", new(K::OfPie, S::None)),
+                    ("Bar of Pie", new(K::OfPie, S::None).formed(1)),
+                ],
+            ),
             ("Doughnut", &[("Doughnut", new(K::Doughnut, S::None))]),
             (
                 "Bar",
@@ -111,6 +175,9 @@ impl ChartType {
                     ("Clustered Bar", new(K::Bar, S::None)),
                     ("Stacked Bar", new(K::Bar, S::Stacked)),
                     ("100% Stacked Bar", new(K::Bar, S::Percent)),
+                    ("3-D Clustered Bar", new(K::Bar, S::None).formed(1)),
+                    ("3-D Stacked Bar", new(K::Bar, S::Stacked).formed(1)),
+                    ("3-D 100% Stacked Bar", new(K::Bar, S::Percent).formed(1)),
                 ],
             ),
             (
@@ -119,6 +186,9 @@ impl ChartType {
                     ("Area", new(K::Area, S::None)),
                     ("Stacked Area", new(K::Area, S::Stacked)),
                     ("100% Stacked Area", new(K::Area, S::Percent)),
+                    ("3-D Area", new(K::Area, S::None).formed(2)),
+                    ("3-D Stacked Area", new(K::Area, S::Stacked).formed(1)),
+                    ("3-D 100% Stacked Area", new(K::Area, S::Percent).formed(1)),
                 ],
             ),
             (
@@ -143,7 +213,13 @@ impl ChartType {
                     ),
                 ],
             ),
-            ("Bubble", &[("Bubble", new(K::Bubble, S::None))]),
+            (
+                "Bubble",
+                &[
+                    ("Bubble", new(K::Bubble, S::None)),
+                    ("3-D Bubble", new(K::Bubble, S::None).formed(1)),
+                ],
+            ),
             (
                 "Radar",
                 &[
@@ -155,6 +231,55 @@ impl ChartType {
                     (
                         "Filled Radar",
                         ChartType::points(K::Radar, false, false, false),
+                    ),
+                ],
+            ),
+            (
+                "Stock",
+                &[
+                    ("High-Low-Close", new(K::Stock, S::None)),
+                    ("Open-High-Low-Close", new(K::Stock, S::None).formed(1)),
+                    ("Volume-High-Low-Close", new(K::Stock, S::None).formed(2)),
+                    (
+                        "Volume-Open-High-Low-Close",
+                        new(K::Stock, S::None).formed(3),
+                    ),
+                ],
+            ),
+            (
+                "Surface",
+                &[
+                    ("3-D Surface", new(K::Surface, S::None)),
+                    ("Wireframe 3-D Surface", new(K::Surface, S::None).formed(1)),
+                    ("Contour", new(K::Surface, S::None).formed(2)),
+                    ("Wireframe Contour", new(K::Surface, S::None).formed(3)),
+                ],
+            ),
+            ("Treemap", &[("Treemap", new(K::Treemap, S::None))]),
+            ("Sunburst", &[("Sunburst", new(K::Sunburst, S::None))]),
+            (
+                "Histogram",
+                &[
+                    ("Histogram", new(K::Histogram, S::None)),
+                    ("Pareto", new(K::Histogram, S::None).formed(1)),
+                ],
+            ),
+            (
+                "Box & Whisker",
+                &[("Box and Whisker", new(K::BoxWhisker, S::None))],
+            ),
+            ("Waterfall", &[("Waterfall", new(K::Waterfall, S::None))]),
+            ("Funnel", &[("Funnel", new(K::Funnel, S::None))]),
+            (
+                "Combo",
+                &[
+                    (
+                        "Clustered Column - Line",
+                        new(K::Column, S::None).formed(Self::COMBINED),
+                    ),
+                    (
+                        "Clustered Column - Line on Secondary Axis",
+                        new(K::Column, S::None).formed(Self::COMBINED_2),
                     ),
                 ],
             ),
@@ -179,7 +304,24 @@ impl ChartType {
 
     /// Whether every slice has a colour of its own.
     pub fn is_round(&self) -> bool {
-        matches!(self.kind, ChartKind::Pie | ChartKind::Doughnut)
+        matches!(
+            self.kind,
+            ChartKind::Pie | ChartKind::Doughnut | ChartKind::OfPie
+        )
+    }
+
+    /// Whether it has two axes.
+    pub fn has_axes(&self) -> bool {
+        !self.is_round() && !self.kind.is_tree()
+    }
+
+    /// Whether it is drawn as if it were solid.
+    pub fn is_solid(&self) -> bool {
+        let solid = matches!(
+            self.kind,
+            ChartKind::Column | ChartKind::Bar | ChartKind::Line | ChartKind::Area
+        );
+        solid && matches!(self.form, 1 | 2)
     }
 
     /// Whether both directions count, so that the first column holds numbers.
@@ -229,7 +371,8 @@ pub fn number(text: &str) -> Option<f64> {
     let plain: String = text.chars().filter(|c| *c != ',' && *c != ' ').collect();
     let plain = plain.trim_start_matches(['$', '€', '£', '¥']);
     let value: f64 = plain.parse().ok()?;
-    value.is_finite().then_some(value * share)
+    // Beyond that, sums and squares are no numbers any more.
+    (value.abs() < 1e100).then_some(value * share)
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -289,6 +432,8 @@ pub struct ChartAxis {
 /// What a column of the table behind a chart holds, by the number of the series.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChartColumn {
+    /// Labels of a level around the usual ones, from the outermost.
+    Outer(usize),
     Labels,
     Places(usize),
     Values(usize),
@@ -373,6 +518,54 @@ impl ChartColors {
     }
 }
 
+/// How the values of a histogram are put together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChartBins {
+    #[default]
+    Automatic,
+    Width(String),
+    Count(u32),
+}
+
+/// What only some kinds of charts have.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChartMore {
+    /// Levels of labels around the usual ones, from the outermost.
+    pub outer: Vec<Vec<String>>,
+    /// The columns of a waterfall that start at the bottom.
+    pub totals: Vec<u32>,
+    pub bins: ChartBins,
+    /// Values above or below go together; empty for none.
+    pub overflow: String,
+    pub underflow: String,
+    /// The median counts for the quartiles.
+    pub inclusive: bool,
+    pub mean_marks: bool,
+    pub mean_line: bool,
+    pub outliers: bool,
+    pub inner_points: bool,
+    /// How many slices are beside the pie, 0 for a third of them.
+    pub split: u32,
+}
+
+impl Default for ChartMore {
+    fn default() -> Self {
+        Self {
+            outer: Vec::new(),
+            totals: Vec::new(),
+            bins: ChartBins::Automatic,
+            overflow: String::new(),
+            underflow: String::new(),
+            inclusive: false,
+            mean_marks: true,
+            mean_line: false,
+            outliers: true,
+            inner_points: false,
+            split: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Chart {
     pub kind: ChartType,
@@ -400,6 +593,8 @@ pub struct Chart {
     pub overlap: i8,
     /// Size of the hole of a doughnut in percent.
     pub hole: u8,
+    #[serde(default)]
+    pub more: ChartMore,
     /// The relationship of the part it was read from. That is kept as it is until the chart
     /// says something else.
     pub origin: Option<String>,
@@ -428,6 +623,7 @@ impl Default for Chart {
             gap: 219,
             overlap: -27,
             hole: 75,
+            more: ChartMore::default(),
             origin: None,
         }
     }
@@ -441,7 +637,13 @@ impl Chart {
             title: Some("Chart Title".into()),
             ..Self::default()
         };
-        if kind.is_round() {
+        if kind.kind == ChartKind::OfPie {
+            chart.title = Some("Sales".into());
+            chart.categories = text(&["1st Qtr", "2nd Qtr", "3rd Qtr", "4th Qtr"]);
+            chart.series = vec![ChartSeries::new("Sales", &["58", "23", "10", "9"])];
+        } else if chart.newer_sample(kind) {
+            // Its numbers are in place.
+        } else if kind.is_round() {
             chart.title = Some("Sales".into());
             chart.categories = text(&["1st Qtr", "2nd Qtr", "3rd Qtr", "4th Qtr"]);
             chart.series = vec![ChartSeries::new("Sales", &["8.2", "3.2", "1.4", "1.2"])];
@@ -472,8 +674,116 @@ impl Chart {
         chart
     }
 
+    /// Fills in numbers for the kinds that need special ones.
+    fn newer_sample(&mut self, kind: ChartType) -> bool {
+        let text = |items: &str| items.split('|').map(str::to_string).collect::<Vec<_>>();
+        let series = |name: &str, items: &str| ChartSeries {
+            name: name.into(),
+            values: text(items),
+            ..ChartSeries::default()
+        };
+        match kind.kind {
+            ChartKind::Stock => {
+                self.categories = text("1/5|1/6|1/7|1/8|1/9");
+                if kind.form >= 2 {
+                    self.series.push(series("Volume", "70|120|150|135|148"));
+                }
+                if kind.form % 2 == 1 {
+                    self.series.push(series("Open", "44|25|38|50|34"));
+                }
+                self.series.push(series("High", "55|57|57|58|58"));
+                self.series.push(series("Low", "11|12|13|11|25"));
+                self.series.push(series("Close", "32|35|34|35|43"));
+            }
+            ChartKind::Surface => {
+                self.categories = text("Category 1|Category 2|Category 3|Category 4");
+                self.series = vec![
+                    series("Series 1", "4.3|2.5|3.5|4.5"),
+                    series("Series 2", "2.4|4.4|1.8|2.8"),
+                    series("Series 3", "2|2|3|5"),
+                ];
+            }
+            ChartKind::Treemap | ChartKind::Sunburst => {
+                self.more.outer = vec![
+                    text(
+                        "Branch 1|Branch 1|Branch 1|Branch 1|Branch 1|Branch 2|Branch 2|Branch 2|Branch 2|Branch 3|Branch 3|Branch 3|Branch 3",
+                    ),
+                    text(
+                        "Stem 1|Stem 1|Stem 1|Stem 2|Stem 2|Stem 3|Stem 3|Stem 4|Stem 4|Stem 5|Stem 5|Stem 6|Stem 6",
+                    ),
+                ];
+                self.categories = text(
+                    "Leaf 1|Leaf 2|Leaf 3|Leaf 4|Leaf 5|Leaf 6|Leaf 7|Leaf 8|Leaf 9|Leaf 10|Leaf 11|Leaf 12|Leaf 13",
+                );
+                self.series = vec![series("Series1", "22|12|18|87|88|17|14|25|16|24|89|16|19")];
+            }
+            ChartKind::Histogram if kind.form == 1 => {
+                self.categories = text("Reason 1|Reason 2|Reason 3|Reason 4|Reason 5|Reason 6");
+                self.series = vec![series("Series1", "44|31|12|20|8|5")];
+            }
+            ChartKind::Histogram => {
+                self.categories = vec![String::new(); 30];
+                self.series = vec![series(
+                    "Series1",
+                    "1|3|3|3|7|7|8|9|10|12|15|16|16|17|18|19|20|23|25|26|28|30|33|36|40|41|46|50|53|59",
+                )];
+            }
+            ChartKind::BoxWhisker => {
+                self.categories = text(
+                    "Category 1|Category 1|Category 1|Category 1|Category 1|Category 2|Category 2|Category 2|Category 2|Category 2",
+                );
+                self.series = vec![
+                    series("Series1", "-7|-3|5|8|21|-10|3|11|14|40"),
+                    series("Series2", "-3|1|7|13|22|4|9|12|18|31"),
+                    series("Series3", "-24|2|11|14|28|1|6|10|19|24"),
+                ];
+            }
+            ChartKind::Waterfall => {
+                self.categories = text(
+                    "Category 1|Category 2|Category 3|Category 4|Category 5|Category 6|Category 7|Category 8",
+                );
+                self.series = vec![series("Series1", "100|20|50|-40|130|-60|70|140")];
+                self.more.totals = vec![4, 7];
+            }
+            ChartKind::Funnel => {
+                self.categories = text("Stage 1|Stage 2|Stage 3|Stage 4|Stage 5");
+                self.series = vec![series("Series1", "500|425|200|150|100")];
+                self.legend = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Changes the type and what goes with it, and keeps the numbers.
     pub fn set_type(&mut self, kind: ChartType) {
+        let only_names = ChartLabels {
+            value: false,
+            category: true,
+            ..ChartLabels::default()
+        };
+        if kind.kind.is_tree() {
+            self.labels = self.labels.or(Some(only_names));
+        } else if matches!(kind.kind, ChartKind::Waterfall | ChartKind::Funnel) {
+            self.labels = Some(self.labels.filter(|l| l.value).unwrap_or_default());
+        } else if self.kind.kind.is_new() && !kind.kind.is_new() {
+            self.labels = None;
+        }
+        if !kind.kind.is_tree() {
+            self.more.outer.clear();
+        }
+        if kind.kind != ChartKind::Waterfall {
+            self.more.totals.clear();
+        }
+        if kind.kind.is_new() {
+            // Only boxes stand in groups, and their colours are those of the series.
+            for series in &mut self.series {
+                series.sizes.clear();
+                series.xs.clear();
+            }
+            self.across.reversed = false;
+            self.up.reversed = false;
+        }
         let xy = kind.is_xy();
         if xy && !self.kind.is_xy() && self.categories.iter().any(|c| number(c).is_none()) {
             // Words cannot be places; they are counted.
@@ -488,25 +798,271 @@ impl Chart {
                 }
             }
         }
-        self.kind = kind;
+        let was = std::mem::replace(&mut self.kind, kind);
         let bars = matches!(kind.kind, ChartKind::Column | ChartKind::Bar);
         let stacked = kind.stacking != Stacking::None;
         (self.gap, self.overlap) = match (bars, stacked) {
             (true, true) => (150, 100),
             (true, false) if kind.kind == ChartKind::Bar => (182, 0),
             (true, false) => (219, -27),
+            _ if kind.kind == ChartKind::Histogram => (0, 0),
+            _ if kind.kind == ChartKind::Waterfall => (50, 0),
+            _ if kind.kind == ChartKind::BoxWhisker => (100, 0),
+            _ if kind.kind == ChartKind::Funnel => (6, 0),
             _ => (219, 0),
         };
-        self.across.gridlines = xy;
-        if !kind.is_round() {
-            self.up.gridlines = true;
+        if kind.is_solid() {
+            (self.gap, self.overlap) = (150, 0);
         }
-        if kind.kind != ChartKind::Column {
+        if kind.kind == ChartKind::OfPie {
+            self.gap = 100;
+        }
+        self.across.gridlines = xy;
+        if (kind.kind == ChartKind::Funnel) != (was.kind == ChartKind::Funnel) {
+            // Its bars are read by their labels.
+            self.up.hidden = kind.kind == ChartKind::Funnel;
+        }
+        if kind.has_axes() {
+            self.up.gridlines = kind.kind != ChartKind::Funnel;
+        }
+        let combined = matches!(kind.form, ChartType::COMBINED | ChartType::COMBINED_2);
+        if kind.kind != ChartKind::Column || kind.is_solid() || combined {
             for series in &mut self.series {
                 series.as_line = false;
                 series.second_axis = false;
             }
         }
+        if combined
+            && self.series.len() > 1
+            && let Some(last) = self.series.last_mut()
+        {
+            last.as_line = true;
+            last.second_axis = kind.form == ChartType::COMBINED_2;
+        }
+        self.settle_combination();
+    }
+
+    /// Notes whether there is a line among the columns.
+    pub fn settle_combination(&mut self) {
+        if self.kind.kind != ChartKind::Column || self.kind.is_solid() {
+            return;
+        }
+        let lines = self.series.iter().filter(|s| s.as_line).count();
+        let second = self.series.iter().any(|s| s.as_line && s.second_axis);
+        let plain = self.kind.stacking == Stacking::None;
+        self.kind.form = match (lines, second) {
+            (1.., false) if plain => ChartType::COMBINED,
+            (1.., true) if plain => ChartType::COMBINED_2,
+            _ => 0,
+        };
+    }
+
+    /// The levels of the labels of one entry, up to where it ends.
+    fn path(&self, n: usize, before: &[String]) -> Vec<String> {
+        let levels = self
+            .more
+            .outer
+            .iter()
+            .chain(std::iter::once(&self.categories));
+        let own: Vec<&str> = levels.map(|l| l.get(n).map_or("", |t| t.trim())).collect();
+        let last = own.iter().rposition(|t| !t.is_empty());
+        let mut out: Vec<String> = Vec::new();
+        for (level, text) in own.iter().enumerate().take(last.map_or(0, |l| l + 1)) {
+            // An empty cell says the same as the one above it.
+            out.push(if text.is_empty() {
+                before.get(level).cloned().unwrap_or_default()
+            } else {
+                (*text).to_string()
+            });
+        }
+        if out.is_empty() {
+            out.push((n + 1).to_string());
+        }
+        out
+    }
+
+    /// The entries of a treemap or sunburst with those below them.
+    pub fn tree(&self) -> Vec<ChartBranch> {
+        let mut out = Vec::new();
+        let Some(series) = self.series.first() else {
+            return out;
+        };
+        let mut before = Vec::new();
+        for n in 0..series.values.len() {
+            let path = self.path(n, &before);
+            if let Some(value) = series.value(n).filter(|v| *v > 0.0) {
+                ChartBranch::add(&mut out, &path, value, n);
+            }
+            before = path;
+        }
+        out
+    }
+
+    /// The numbers of a series, by the labels they belong to.
+    pub fn by_label(&self, series: usize) -> Vec<(String, Vec<(usize, f64)>)> {
+        let mut out: Vec<(String, Vec<(usize, f64)>)> = Vec::new();
+        for label in &self.categories {
+            if !out.iter().any(|(have, _)| have == label.trim()) && !label.trim().is_empty() {
+                out.push((label.trim().to_string(), Vec::new()));
+            }
+        }
+        if out.is_empty() {
+            out.push((String::new(), Vec::new()));
+        }
+        let Some(series) = self.series.get(series) else {
+            return out;
+        };
+        let mut at = 0;
+        for n in 0..series.values.len() {
+            let label = self.categories.get(n).map_or("", |t| t.trim());
+            if let Some(found) = out.iter().position(|(have, _)| have == label) {
+                at = found;
+            }
+            if let Some(value) = series.value(n) {
+                out[at].1.push((n, value));
+            }
+        }
+        out
+    }
+
+    /// The columns of a histogram: what they are called, and how high they are.
+    pub fn histogram(&self) -> Vec<(String, f64)> {
+        let sorted = |mut out: Vec<(String, f64)>| {
+            if self.kind.form == 1 {
+                out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            }
+            out
+        };
+        if self.categories.iter().any(|c| !c.trim().is_empty()) {
+            let all = self.by_label(0).into_iter();
+            let sums = all.map(|(name, v)| (name, v.iter().map(|v| v.1).sum()));
+            return sorted(sums.collect());
+        }
+        let Some(series) = self.series.first() else {
+            return Vec::new();
+        };
+        let values = (0..series.values.len()).filter_map(|n| series.value(n));
+        let mut values: Vec<f64> = values.collect();
+        values.sort_by(f64::total_cmp);
+        let (Some(&low), Some(&high)) = (values.first(), values.last()) else {
+            return Vec::new();
+        };
+        let under = number(&self.more.underflow);
+        let over = number(&self.more.overflow).filter(|o| under.is_none_or(|u| *o > u));
+        let start = under.unwrap_or(low);
+        let end = over.unwrap_or(high).max(start);
+        let count = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / count;
+        let spread = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>();
+        let spread = (spread / (count - 1.0).max(1.0)).sqrt();
+        let width = match &self.more.bins {
+            ChartBins::Width(text) => number(text).filter(|w| *w > 0.0),
+            ChartBins::Count(n) => Some((end - start) / f64::from((*n).max(1))),
+            ChartBins::Automatic => None,
+        };
+        let width = width.unwrap_or_else(|| {
+            // Scott's rule, to two digits
+            let raw = 3.49 * spread / count.cbrt();
+            let digit = 10_f64.powf(raw.max(1e-300).log10().floor() - 1.0);
+            (raw / digit).ceil() * digit
+        });
+        let width = if width.is_finite() && width > 0.0 {
+            width.max((end - start) / 1000.0)
+        } else {
+            1.0
+        };
+        let bins = (((end - start) / width - 1e-9).ceil().max(1.0) as usize).min(1000);
+        let digits = (2.0 - width.log10().floor()).clamp(0.0, 6.0) as usize;
+        let show = |v: f64| {
+            let text = format!("{v:.digits$}");
+            if text.contains('.') {
+                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            } else {
+                text
+            }
+        };
+        let mut out = Vec::new();
+        if let Some(under) = under {
+            let n = values.iter().filter(|v| **v <= under).count();
+            out.push((format!("\u{2264} {}", show(under)), n as f64));
+        }
+        for n in 0..bins {
+            let (from, to) = (start + width * n as f64, start + width * (n + 1) as f64);
+            let first = n == 0 && under.is_none();
+            let slack = width * 1e-9;
+            let inside = |v: &&f64| {
+                let above = **v > from + slack || (first && **v >= from - slack);
+                above && **v <= to + slack && over.is_none_or(|o| **v <= o)
+            };
+            let lead = if first { '[' } else { '(' };
+            let name = format!("{lead}{}, {}]", show(from), show(to));
+            out.push((name, values.iter().filter(inside).count() as f64));
+        }
+        if let Some(over) = over {
+            let n = values.iter().filter(|v| **v > over).count();
+            out.push((format!("> {}", show(over)), n as f64));
+        }
+        sorted(out)
+    }
+
+    /// What a box shows of these numbers.
+    pub fn box_of(&self, values: &[f64]) -> Option<ChartBox> {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let count = sorted.len();
+        if count == 0 {
+            return None;
+        }
+        let at = |share: f64| {
+            let place = if self.more.inclusive {
+                share * (count - 1) as f64
+            } else {
+                share * (count + 1) as f64 - 1.0
+            };
+            let place = place.clamp(0.0, (count - 1) as f64);
+            let (low, part) = (place.floor() as usize, place.fract());
+            let high = (low + 1).min(count - 1);
+            sorted[low] + (sorted[high] - sorted[low]) * part
+        };
+        let (low, median, high) = (at(0.25), at(0.5), at(0.75));
+        let reach = (high - low) * 1.5;
+        let near = |v: &&f64| **v >= low - reach && **v <= high + reach;
+        let inside = sorted.iter().filter(near);
+        let ends = inside.fold((low, high), |(a, b), v| (a.min(*v), b.max(*v)));
+        Some(ChartBox {
+            quartiles: [low, median, high],
+            ends,
+            mean: sorted.iter().sum::<f64>() / count as f64,
+        })
+    }
+
+    /// Where the columns of a waterfall start and end.
+    pub fn waterfall(&self) -> Vec<Option<(f64, f64)>> {
+        let Some(series) = self.series.first() else {
+            return Vec::new();
+        };
+        let mut now = 0.0;
+        let part = |n: usize| {
+            let v = series.value(n)?;
+            let from = if self.more.totals.contains(&(n as u32)) {
+                0.0
+            } else {
+                now
+            };
+            now = from + v;
+            Some((from, now))
+        };
+        (0..series.values.len()).map(part).collect()
+    }
+
+    /// How many slices are shown beside the pie.
+    pub fn beside_pie(&self) -> usize {
+        let count = self.series.first().map_or(0, |s| s.values.len());
+        let own = match self.more.split {
+            0 => count.div_ceil(3),
+            n => n as usize,
+        };
+        own.min(count.saturating_sub(1))
     }
 
     /// Labels and values change places.
@@ -534,7 +1090,11 @@ impl Chart {
 
     /// How many different colours there are.
     pub fn color_count(&self) -> usize {
-        if self.kind.is_round() {
+        if self.kind.kind.is_tree() {
+            self.tree().len()
+        } else if self.kind.kind == ChartKind::Waterfall {
+            3
+        } else if self.kind.is_round() {
             let values = self.series.iter().map(|s| s.values.len()).max();
             self.categories.len().max(values.unwrap_or(0))
         } else {
@@ -544,6 +1104,10 @@ impl Chart {
 
     /// The colour of a series, or of a slice of it.
     pub fn tone(&self, series: usize, point: usize) -> Tone {
+        if self.kind.kind.is_tree() || self.kind.kind == ChartKind::Waterfall {
+            // Here `point` is the branch, or whether it goes up, goes down or is a sum.
+            return self.colors.tone(point.min(1_000), self.color_count());
+        }
         let own = self.points.iter().find(|(n, _)| *n as usize == point);
         let alone = self.kind.is_round() || self.series.len() == 1;
         if let Some((_, tone)) = own.filter(|_| alone) {
@@ -560,6 +1124,9 @@ impl Chart {
         let bubbles = self.kind.kind == ChartKind::Bubble;
         let own = self.kind.is_xy() && self.series.iter().any(|s| !s.xs.is_empty());
         let mut out = Vec::new();
+        if self.kind.kind.is_tree() {
+            out.extend((0..self.more.outer.len()).map(ChartColumn::Outer));
+        }
         if !own {
             out.push(ChartColumn::Labels);
         }
@@ -579,12 +1146,14 @@ impl Chart {
     pub fn table(&self) -> (Vec<String>, Vec<Vec<String>>) {
         let columns = self.columns();
         let head = columns.iter().map(|column| match column {
+            ChartColumn::Outer(_) => String::new(),
             ChartColumn::Labels if !self.kind.is_xy() => String::new(),
             ChartColumn::Labels | ChartColumn::Places(_) => "X-Values".into(),
             ChartColumn::Values(n) => self.series[*n].name.clone(),
             ChartColumn::Sizes(_) => "Size".into(),
         });
         let cells = |column: &ChartColumn| match column {
+            ChartColumn::Outer(n) => &self.more.outer[*n],
             ChartColumn::Labels => &self.categories,
             ChartColumn::Places(n) => &self.series[*n].xs,
             ChartColumn::Values(n) => &self.series[*n].values,
@@ -606,11 +1175,13 @@ impl Chart {
             let cell = |row: &Vec<String>| row.get(n).map_or("", |c| c.trim()).to_string();
             rows[..lines].iter().map(cell).collect()
         };
-        let own = self.columns().first() != Some(&ChartColumn::Labels);
+        let is_label = |c: &&ChartColumn| matches!(c, ChartColumn::Outer(_) | ChartColumn::Labels);
+        let labels = self.columns().iter().filter(is_label).count();
+        let own = labels == 0;
         let bubbles = self.kind.kind == ChartKind::Bubble;
         let step = 1 + usize::from(own) + usize::from(bubbles);
         let mut series = Vec::new();
-        for (n, at) in (usize::from(!own)..head.len()).step_by(step).enumerate() {
+        for (n, at) in (labels..head.len()).step_by(step).enumerate() {
             let at = at + usize::from(own);
             let name = head.get(at).map_or("", |h| h.trim()).to_string();
             let values = cells(at);
@@ -626,10 +1197,55 @@ impl Chart {
                 ..old
             });
         }
-        self.categories = if own { Vec::new() } else { cells(0) };
+        self.categories = if own { Vec::new() } else { cells(labels - 1) };
+        self.more.outer = (0..labels.saturating_sub(1)).map(cells).collect();
+        self.more.totals.retain(|n| (*n as usize) < lines);
         self.series = series;
         self.points.retain(|(n, _)| (*n as usize) < lines);
     }
+}
+
+/// An entry of a treemap or sunburst.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChartBranch {
+    pub name: String,
+    /// Of all that is in it.
+    pub value: f64,
+    /// The line of the table it was found in first.
+    pub row: usize,
+    pub parts: Vec<Self>,
+}
+
+impl ChartBranch {
+    fn add(all: &mut Vec<Self>, path: &[String], value: f64, row: usize) {
+        let Some((first, rest)) = path.split_first() else {
+            return;
+        };
+        let at = all.iter().position(|b| b.name == *first);
+        let at = at.unwrap_or_else(|| {
+            all.push(Self {
+                name: first.clone(),
+                row,
+                ..Self::default()
+            });
+            all.len() - 1
+        });
+        all[at].value += value;
+        Self::add(&mut all[at].parts, rest, value, row);
+    }
+
+    pub fn depth(&self) -> usize {
+        1 + self.parts.iter().map(Self::depth).max().unwrap_or(0)
+    }
+}
+
+/// A box with its whiskers.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ChartBox {
+    pub quartiles: [f64; 3],
+    /// The last values that are no outliers.
+    pub ends: (f64, f64),
+    pub mean: f64,
 }
 
 /// The letters of a column.
@@ -709,7 +1325,8 @@ pub fn shown_number(value: f64, format: &str) -> String {
 /// Ends of a scale and the step between its marks, all of them even numbers.
 pub fn nice_scale(low: f64, high: f64, marks: f64) -> (f64, f64, f64) {
     let (mut low, mut high) = (low.min(high), low.max(high));
-    if !(low.is_finite() && high.is_finite()) {
+    // Without any values the ends are the wrong way around, as far apart as can be.
+    if !(high - low).is_finite() {
         return (0.0, 1.0, 0.2);
     }
     if high - low < f64::EPSILON * high.abs().max(1.0) {
@@ -784,6 +1401,74 @@ mod tests {
         let (low, ..) = nice_scale(980.0, 1000.0, 5.0);
         assert!(low > 0.0, "values far from zero do not start there");
         assert!(nice_scale(f64::NAN, 1.0, 5.0).1 > 0.0);
+    }
+
+    #[test]
+    fn the_newer_kinds_count_as_office_does() {
+        let of = |group: usize, n: usize| Chart::sample(ChartType::ALL[group].1[n].1);
+        let named = |name: &str| {
+            let at = ChartType::ALL.iter().position(|g| g.0 == name);
+            at.expect("there is one")
+        };
+        let tree = of(named("Treemap"), 0);
+        let branches = tree.tree();
+        let sizes: Vec<f64> = branches.iter().map(|b| b.value).collect();
+        assert_eq!(sizes, [227.0, 72.0, 148.0]);
+        assert_eq!((branches[0].depth(), branches[0].parts.len()), (3, 2));
+        // Empty cells go on with what is above them.
+        let mut short = tree.clone();
+        for level in &mut short.more.outer {
+            let mut before = String::new();
+            for cell in level {
+                if *cell == before {
+                    cell.clear();
+                } else {
+                    before.clone_from(cell);
+                }
+            }
+        }
+        assert_eq!(short.tree(), branches);
+
+        let water = of(named("Waterfall"), 0).waterfall();
+        assert_eq!(water[3], Some((170.0, 130.0)));
+        assert_eq!(water[4], Some((0.0, 130.0)));
+        assert_eq!(water[7], Some((0.0, 140.0)));
+
+        let mut many = of(named("Histogram"), 0);
+        let all: f64 = many.histogram().iter().map(|b| b.1).sum();
+        assert_eq!(all, 30.0);
+        many.more.bins = ChartBins::Width("10".into());
+        many.more.underflow = "10".into();
+        many.more.overflow = "40".into();
+        let bins = many.histogram();
+        let names: Vec<&str> = bins.iter().map(|b| b.0.as_str()).collect();
+        assert_eq!(
+            names,
+            ["\u{2264} 10", "(10, 20]", "(20, 30]", "(30, 40]", "> 40"]
+        );
+        let counts: Vec<f64> = bins.iter().map(|b| b.1).collect();
+        assert_eq!(counts, [9.0, 8.0, 5.0, 3.0, 5.0]);
+        let pareto = of(named("Histogram"), 1).histogram();
+        assert!(pareto.windows(2).all(|p| p[0].1 >= p[1].1));
+
+        let mut boxes = of(named("Box & Whisker"), 0);
+        let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 30.0];
+        let found = boxes.box_of(&values).expect("there are values");
+        assert_eq!(found.quartiles, [2.5, 5.0, 7.5]);
+        assert_eq!(found.ends, (1.0, 8.0));
+        boxes.more.inclusive = true;
+        let found = boxes.box_of(&values).expect("there are values");
+        assert_eq!(found.quartiles, [3.0, 5.0, 7.0]);
+        assert!(boxes.box_of(&[]).is_none());
+
+        let sums: Vec<usize> = (1..8)
+            .map(|count| {
+                let mut pie = of(2, 2);
+                pie.series[0].values = vec!["1".into(); count];
+                pie.beside_pie()
+            })
+            .collect();
+        assert_eq!(sums, [0, 1, 1, 2, 2, 2, 3]);
     }
 
     #[test]

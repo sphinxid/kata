@@ -39,7 +39,7 @@
       <Component Id="Licenses" Guid="A5A6C7DE-D3B1-4E13-8972-26CCE2772820" Win64="yes">
         <File Id="LICENSE_MIT" Source="$(var.Files)\LICENSE-MIT" KeyPath="yes" />
         <File Id="LICENSE_APACHE" Source="$(var.Files)\LICENSE-APACHE" />
-        <File Id="LICENSE_ICONS" Source="$(var.Files)\LICENSE-ICONS" />
+        <File Id="LICENSE_WORDNET" Source="$(var.Files)\LICENSE-WORDNET" />
         <File Id="LIBERATION_OFL.txt" Source="$(var.Files)\LIBERATION-OFL.txt" />
       </Component>
       <!-- Kata is offered under "Open with" and in the Windows settings for default programs. It does

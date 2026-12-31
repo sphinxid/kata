@@ -5,6 +5,7 @@ use kata_primitives::Twip;
 
 use super::tabs::{form, word};
 use super::{Amount, Group, Part, button, group, menu};
+use crate::background_tool::BackgroundCommand;
 use crate::chart_edit::ChartCommand;
 use crate::commands::{Prompt, WordCommand as C};
 use crate::controller::AppController;
@@ -186,7 +187,7 @@ pub(super) fn picture(ctrl: &AppController) -> Vec<Group<'_>> {
                     "pictureTransparency",
                     "Remove Background",
                     word(C::RemoveBackground),
-                    "again to bring it back",
+                    "with lines you draw to say what stays",
                 )),
                 Part::Large(menu(
                     "pictureCorrections",
@@ -256,6 +257,12 @@ pub(super) fn picture(ctrl: &AppController) -> Vec<Group<'_>> {
                     Gallery::Effects,
                     "shadow, glow and more",
                 )),
+                Part::Small(menu(
+                    "smartArtLayouts",
+                    "Picture Layout",
+                    Gallery::PictureLayouts,
+                    "turn the pictures into a SmartArt graphic",
+                )),
             ],
         ),
         alt_text(),
@@ -303,14 +310,20 @@ fn embedded(ctrl: &AppController) -> Option<Group<'_>> {
         Some(kata_model::Graphic::Signature(_))
     );
     signature.then(|| {
-        let tip = "who is to sign (or double-click the line)";
-        let setup = button(
+        let sign = button(
             "signature",
+            "Sign",
+            form(FormKind::Sign),
+            "with a certificate (or double-click the line)",
+        );
+        let tip = "who is to sign";
+        let setup = button(
+            "properties",
             "Signature Setup",
             form(FormKind::Signature),
             tip,
         );
-        group("Signature", vec![Part::Large(setup)])
+        group("Signature", vec![Part::Large(sign), Part::Large(setup)])
     })
 }
 
@@ -511,6 +524,60 @@ pub(super) fn chart<'a>() -> Vec<Group<'a>> {
     ]
 }
 
+/// Shown while the background of a picture is chosen.
+pub(super) fn background<'a>(ctrl: &AppController) -> Vec<Group<'a>> {
+    let run = |command| word(C::Background(command));
+    let keep = ctrl.background.as_ref().is_none_or(|t| t.keep);
+    vec![
+        group(
+            "Refine",
+            vec![
+                Part::Large(
+                    button(
+                        "markKeep",
+                        "Mark Areas to Keep",
+                        run(BackgroundCommand::MarkKeep),
+                        "draw lines over what should stay",
+                    )
+                    .on(keep),
+                ),
+                Part::Large(
+                    button(
+                        "markRemove",
+                        "Mark Areas to Remove",
+                        run(BackgroundCommand::MarkRemove),
+                        "draw lines over what should go",
+                    )
+                    .on(!keep),
+                ),
+                Part::Large(button(
+                    "clear",
+                    "Delete Marks",
+                    run(BackgroundCommand::DeleteMarks),
+                    "Ctrl+Z takes back the last one only",
+                )),
+            ],
+        ),
+        group(
+            "Close",
+            vec![
+                Part::Large(button(
+                    "close",
+                    "Discard All Changes",
+                    run(BackgroundCommand::Discard),
+                    "the whole picture is shown again",
+                )),
+                Part::Large(button(
+                    "accept",
+                    "Keep Changes",
+                    run(BackgroundCommand::Keep),
+                    "or press Enter",
+                )),
+            ],
+        ),
+    ]
+}
+
 pub(super) fn smart_art<'a>() -> Vec<Group<'a>> {
     let run = |command| word(C::Diagram(command));
     vec![
@@ -561,6 +628,12 @@ pub(super) fn smart_art<'a>() -> Vec<Group<'a>> {
                     "Right to Left",
                     run(DiagramCommand::TurnAround),
                     "turn the order of the shapes around",
+                )),
+                Part::Small(button(
+                    "picture",
+                    "Shape Picture",
+                    run(DiagramCommand::Picture),
+                    "for the chosen shape, in layouts with pictures",
                 )),
             ],
         ),

@@ -14,14 +14,17 @@ pub enum MergeKind {
     Labels,
     /// All entries one after the other, as in a list of members.
     Directory,
+    /// E-mail messages
+    Email,
 }
 
 impl MergeKind {
-    pub const ALL: [(Self, &'static str); 4] = [
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::Letters, "Letters"),
         (Self::Envelopes, "Envelopes"),
         (Self::Labels, "Labels"),
         (Self::Directory, "Directory"),
+        (Self::Email, "E-mail Messages"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -207,6 +210,7 @@ impl AddressPart {
                 "companyname",
                 "organization",
                 "organisation",
+                "organizationname",
                 "business",
                 "firm",
             ],
@@ -224,6 +228,9 @@ impl AddressPart {
                 "businessstreet",
                 "homestreet",
                 "street1",
+                "address1street",
+                "homeaddress",
+                "workaddress",
             ],
         ),
         (
@@ -242,7 +249,15 @@ impl AddressPart {
             Self::City,
             "City",
             "CITY",
-            &["city", "town", "businesscity", "homecity", "locality"],
+            &[
+                "city",
+                "town",
+                "businesscity",
+                "homecity",
+                "locality",
+                "address1city",
+                "workcity",
+            ],
         ),
         (
             Self::State,
@@ -256,6 +271,8 @@ impl AddressPart {
                 "stateorprovince",
                 "businessstate",
                 "homestate",
+                "address1region",
+                "workstate",
             ],
         ),
         (
@@ -269,6 +286,9 @@ impl AddressPart {
                 "postcode",
                 "businesspostalcode",
                 "homepostalcode",
+                "address1postalcode",
+                "homezipcode",
+                "workzipcode",
                 "plz",
             ],
         ),
@@ -281,7 +301,10 @@ impl AddressPart {
                 "countryorregion",
                 "countryregion",
                 "businesscountry",
+                "businesscountryregion",
                 "homecountry",
+                "homecountryregion",
+                "address1country",
                 "nation",
             ],
         ),
@@ -289,7 +312,13 @@ impl AddressPart {
             Self::Email,
             "E-mail Address",
             "",
-            &["email", "emailaddress", "mail"],
+            &[
+                "email",
+                "emailaddress",
+                "mail",
+                "email1value",
+                "primaryemail",
+            ],
         ),
     ];
 
@@ -334,6 +363,11 @@ pub struct MergeSettings {
     pub matches: BTreeMap<AddressPart, String>,
     /// Entries that were left out by hand, by their place in the list.
     pub left_out: Vec<usize>,
+    /// For e-mail messages: the column with the addresses, the subject, and whether the document is
+    /// attached to the message.
+    pub mail_column: String,
+    pub mail_subject: String,
+    pub mail_attached: bool,
     /// Elements that are kept for Word.
     pub extras: Vec<String>,
 }

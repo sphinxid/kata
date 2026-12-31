@@ -676,30 +676,34 @@ pub fn build_word_ui_frame(ctrl: &AppController) -> UiFrame {
             // Live Spellcheck red wavy underlines
             if ctrl.spellcheck_enabled && !ctrl.is_reading() {
                 for issue in &ctrl.spell_issues {
-                    for (p_idx, rect) in
-                        ctrl.layout
-                            .range_rects(issue.paragraph, issue.start, issue.end)
-                    {
-                        if p_idx == page.page_index {
-                            let sx0 = px + rect.x.to_px_f32(dpi);
-                            let sx1 = sx0 + rect.width.to_px_f32(dpi);
-                            let sy = page_y + (rect.y + rect.height).to_px_f32(dpi) - 2.0;
-                            let mut wx = sx0;
-                            let mut up = true;
-                            while wx + 3.0 <= sx1 {
-                                let y0 = if up { sy } else { sy + 2.0 };
-                                let y1 = if up { sy + 2.0 } else { sy };
-                                page_overlays.push(UiDrawCmd::StrokeLine {
-                                    x0: wx,
-                                    y0,
-                                    x1: wx + 3.0,
-                                    y1,
-                                    width: 1.1,
-                                    color: pal.spell_red,
-                                });
-                                wx += 3.0;
-                                up = !up;
-                            }
+                    let (from, to) = (issue.start, issue.end);
+                    for (p_idx, ends) in ctrl.layout.underlines(issue.paragraph, from, to) {
+                        if p_idx != page.page_index {
+                            continue;
+                        }
+                        let [a, b] = ends.map(|p| {
+                            let (x, y) = (p.x.to_px_f32(dpi), p.y.to_px_f32(dpi));
+                            (px + x, page_y + y)
+                        });
+                        let length = (b.0 - a.0).hypot(b.1 - a.1);
+                        // Along the text, and away from it
+                        let (ux, uy) = ((b.0 - a.0) / length, (b.1 - a.1) / length);
+                        let at = |along: f32, off: f32| {
+                            (a.0 + ux * along - uy * off, a.1 + uy * along + ux * off)
+                        };
+                        let steps = (length / 3.0) as usize;
+                        for n in 0..steps {
+                            let (off, next) = if n % 2 == 0 { (-2.0, 0.0) } else { (0.0, -2.0) };
+                            let (x0, y0) = at(n as f32 * 3.0, off);
+                            let (x1, y1) = at((n + 1) as f32 * 3.0, next);
+                            page_overlays.push(UiDrawCmd::StrokeLine {
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                width: 1.1,
+                                color: pal.spell_red,
+                            });
                         }
                     }
                 }
@@ -707,12 +711,16 @@ pub fn build_word_ui_frame(ctrl: &AppController) -> UiFrame {
 
             // Formatting marks (`¶`) when toggled on
             if ctrl.show_formatting_marks {
-                for pl in page.editable_lines() {
+                let vertical = page.vertical_text();
+                for pl in page.own_lines() {
                     if pl.line.is_last_line {
-                        let mx = px
-                            + (pl.x + pl.line.x_start + pl.line.content_width).to_px_f32(dpi)
-                            + 3.0;
-                        let my = page_y + (pl.y + pl.line.baseline).to_px_f32(dpi);
+                        let x = pl.x + pl.line.x_start + pl.line.content_width;
+                        let end = RectTwip::new(x, pl.y + pl.line.baseline, Twip::ZERO, Twip::ZERO);
+                        let end = vertical.map_or(end, |t| t.to_page(end));
+                        // Below or above the end of vertical text
+                        let below = if vertical.is_some() { 12.0 } else { 0.0 };
+                        let mx = px + end.x.to_px_f32(dpi) + 3.0;
+                        let my = page_y + end.y.to_px_f32(dpi) + below;
                         page_overlays.push(UiDrawCmd::Text {
                             font_id: f_reg,
                             font_size_px: 11.0 * ctrl.page_scale(),
@@ -1024,7 +1032,11 @@ pub fn build_word_ui_frame(ctrl: &AppController) -> UiFrame {
                     hits.push(HitTarget {
                         rect: UiRect::new(bx - 4.0, by - 4.0, bw + 8.0, bh + 8.0),
                         action: WidgetAction::ObjectSelect(frame),
-                        tooltip: "Click to select, drag to move",
+                        tooltip: if ctrl.background.is_some() {
+                            "Drag to draw a line; click next to the picture to finish"
+                        } else {
+                            "Click to select, drag to move"
+                        },
                     });
                 }
                 if selected_object == Some(object) {
@@ -1069,6 +1081,10 @@ pub fn build_word_ui_frame(ctrl: &AppController) -> UiFrame {
 
     // Handles come last so they win over neighbouring pictures
     for frame in &selected_frames {
+        if ctrl.background.is_some() {
+            page_overlays.extend(ctrl.draw_background_tool(frame));
+            continue;
+        }
         if ctrl.cropping {
             draw_crop_handles(&mut page_overlays, &mut hits, frame, pal);
             continue;
@@ -2735,6 +2751,10 @@ pub(crate) fn ribbon_tabs(ctrl: &AppController) -> Vec<TabOnStrip> {
             "Picture Format"
         };
         tabs.push((RibbonTab::PictureFormat, name.to_string(), "JP", true));
+    }
+    if ctrl.background.is_some() {
+        let name = "Background Removal".to_string();
+        tabs.push((RibbonTab::BackgroundRemoval, name, "JB", true));
     }
     if context.contains(&RibbonTab::ShapeFormat) {
         tabs.push((

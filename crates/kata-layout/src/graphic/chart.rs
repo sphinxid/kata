@@ -9,20 +9,21 @@ use kata_model::graphic::{
 use kata_primitives::Color;
 
 use super::sketch::{Hold, Ink, Sketch, rect_steps};
+use super::{chart_kinds, chart_solid};
 use crate::geometry::Step;
 
-const LINE: f64 = 1.33;
+pub(super) const LINE: f64 = 1.33;
 const EDGE: f64 = 7.0;
 
 /// Colours of text and of thin lines.
-struct Look {
-    text: Color,
-    faint: Color,
-    size: f64,
+pub(super) struct Look {
+    pub text: Color,
+    pub faint: Color,
+    pub size: f64,
 }
 
 impl Look {
-    fn ink(&self) -> Ink {
+    pub fn ink(&self) -> Ink {
         Ink {
             size: self.size,
             bold: false,
@@ -31,18 +32,18 @@ impl Look {
     }
 }
 
-type Frame = [f64; 4];
+pub(super) type Frame = [f64; 4];
 
 /// The scale of an axis.
 #[derive(Copy, Clone)]
-struct Scale {
-    low: f64,
-    high: f64,
-    step: f64,
+pub(super) struct Scale {
+    pub low: f64,
+    pub high: f64,
+    pub step: f64,
 }
 
 impl Scale {
-    fn new((low, high): (f64, f64), axis: &ChartAxis, percent: bool, marks: f64) -> Self {
+    pub fn new((low, high): (f64, f64), axis: &ChartAxis, percent: bool, marks: f64) -> Self {
         let (mut low, mut high, mut step) = if percent {
             let low = if low < 0.0 { -1.0 } else { 0.0 };
             let step = [0.1, 0.2, 0.25, 0.5]
@@ -69,11 +70,11 @@ impl Scale {
         Self { low, high, step }
     }
 
-    fn share(&self, v: f64) -> f64 {
+    pub fn share(&self, v: f64) -> f64 {
         ((v - self.low) / (self.high - self.low)).clamp(-0.5, 1.5)
     }
 
-    fn marks(&self) -> impl Iterator<Item = f64> + '_ {
+    pub fn marks(&self) -> impl Iterator<Item = f64> + '_ {
         let count = ((self.high - self.low) / self.step + 1e-6).floor() as usize;
         (0..=count).map(|n| {
             let v = self.low + n as f64 * self.step;
@@ -83,12 +84,12 @@ impl Scale {
     }
 
     /// Where columns stand on.
-    fn ground(&self) -> f64 {
+    pub fn ground(&self) -> f64 {
         0.0_f64.clamp(self.low, self.high)
     }
 }
 
-fn axis_text(value: f64, axis: &ChartAxis, percent: bool) -> String {
+pub(super) fn axis_text(value: f64, axis: &ChartAxis, percent: bool) -> String {
     let format = match axis.format.as_str() {
         "" | "General" if percent => "0%",
         format => format,
@@ -139,14 +140,24 @@ pub(super) fn draw(s: &mut Sketch<'_>, chart: &Chart, frame: Frame) {
         return;
     }
     match chart.kind.kind {
+        ChartKind::Pie if chart.kind.form == 1 => chart_solid::pie(s, chart, &look, room),
         ChartKind::Pie | ChartKind::Doughnut => round(s, chart, &look, room),
         ChartKind::Radar => radar(s, chart, &look, room),
         ChartKind::Scatter | ChartKind::Bubble => scatter(s, chart, &look, room),
+        ChartKind::OfPie => chart_kinds::beside_pie(s, chart, &look, room),
+        ChartKind::Stock => chart_kinds::stock(s, chart, &look, room),
+        ChartKind::Surface => chart_solid::surface(s, chart, &look, room),
+        ChartKind::Treemap => chart_kinds::treemap(s, chart, &look, room),
+        ChartKind::Sunburst => chart_kinds::sunburst(s, chart, &look, room),
+        ChartKind::Histogram => chart_kinds::histogram(s, chart, &look, room),
+        ChartKind::BoxWhisker => chart_kinds::boxes(s, chart, &look, room),
+        ChartKind::Waterfall => chart_kinds::waterfall(s, chart, &look, room),
+        ChartKind::Funnel => chart_kinds::funnel(s, chart, &look, room),
         _ => categories(s, chart, &look, room),
     }
 }
 
-fn cut_top(room: &mut Frame, by: f64) {
+pub(super) fn cut_top(room: &mut Frame, by: f64) {
     room[1] += by;
     room[3] = (room[3] - by).max(0.0);
 }
@@ -155,8 +166,23 @@ fn cut_top(room: &mut Frame, by: f64) {
 
 /// Colour, name, and whether it stands for a line.
 fn legend_entries(s: &Sketch<'_>, chart: &Chart) -> Vec<(Color, String, bool)> {
+    let named = |(n, name): (usize, String)| (s.color(&chart.tone(0, n)), name, false);
+    match chart.kind.kind {
+        ChartKind::Treemap | ChartKind::Sunburst => {
+            let names = chart.tree().into_iter().map(|b| b.name);
+            return names.enumerate().map(named).collect();
+        }
+        ChartKind::Waterfall => {
+            let names = ["Increase", "Decrease", "Total"].map(str::to_string);
+            return names.into_iter().enumerate().map(named).collect();
+        }
+        ChartKind::Surface => return chart_solid::bands(s, chart),
+        _ => {}
+    }
     if chart.kind.is_round() {
         let count = chart.color_count();
+        let other = chart.kind.kind == ChartKind::OfPie && chart.beside_pie() > 0;
+        let other = other.then(|| (s.color(&chart.tone(0, count)), "Other".to_string(), false));
         return (0..count)
             .map(|n| {
                 let name = chart.categories.get(n).cloned().unwrap_or_default();
@@ -167,21 +193,34 @@ fn legend_entries(s: &Sketch<'_>, chart: &Chart) -> Vec<(Color, String, bool)> {
                 };
                 (s.color(&chart.tone(0, n)), name, false)
             })
+            .chain(other)
             .collect();
     }
-    let lines = matches!(
-        chart.kind.kind,
-        ChartKind::Line | ChartKind::Scatter | ChartKind::Radar
-    ) && (chart.kind.lines || chart.kind.kind == ChartKind::Line);
+    let solid = chart.kind.is_solid();
+    let lines = !solid
+        && matches!(
+            chart.kind.kind,
+            ChartKind::Line | ChartKind::Scatter | ChartKind::Radar
+        )
+        && (chart.kind.lines || chart.kind.kind == ChartKind::Line);
     let all = chart.series.iter().enumerate();
     all.map(|(n, series)| {
         let name = series_name(chart, n);
+        let stock = chart.kind.kind == ChartKind::Stock;
+        if stock && (n > 0 || chart.kind.form < 2) {
+            // Prices are lines of one colour.
+            let clear = Color {
+                a: 0,
+                ..Color::WHITE
+            };
+            return (clear, name, false);
+        }
         (s.color(&chart.tone(n, 0)), name, lines || series.as_line)
     })
     .collect()
 }
 
-fn series_name(chart: &Chart, n: usize) -> String {
+pub(super) fn series_name(chart: &Chart, n: usize) -> String {
     let name = &chart.series[n].name;
     if name.trim().is_empty() {
         format!("Series{}", n + 1)
@@ -276,13 +315,13 @@ fn legend(s: &mut Sketch<'_>, chart: &Chart, look: &Look, place: ChartPlace, roo
 // -------------------------------------------------------------------------- charts with categories
 
 /// Where the values of the series start and end, with others below them.
-struct Stack {
+pub(super) struct Stack {
     /// By series and category: from and to, `None` for gaps.
-    parts: Vec<Vec<Option<(f64, f64)>>>,
+    pub parts: Vec<Vec<Option<(f64, f64)>>>,
 }
 
 impl Stack {
-    fn new(chart: &Chart, count: usize) -> Self {
+    pub fn new(chart: &Chart, count: usize) -> Self {
         let stacking = chart.kind.stacking;
         let mut sums = vec![0.0; count];
         if stacking == Stacking::Percent {
@@ -320,7 +359,7 @@ impl Stack {
         Self { parts }
     }
 
-    fn range(&self, wanted: impl Fn(usize) -> bool) -> (f64, f64) {
+    pub fn range(&self, wanted: impl Fn(usize) -> bool) -> (f64, f64) {
         let parts = self.parts.iter().enumerate().filter(|(n, _)| wanted(*n));
         let ends = parts.flat_map(|(_, p)| p.iter().flatten().map(|p| p.1));
         ends.fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)))
@@ -353,23 +392,105 @@ fn axis_titles(
     }
 }
 
-fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
-    let sideways = chart.kind.kind == ChartKind::Bar;
+/// What the plot of a chart with labels along one axis needs to know.
+pub(super) struct Wanted<'a> {
+    pub labels: &'a [String],
+    pub range: (f64, f64),
+    /// Of the values that count on the axis at the right, and the settings of that.
+    pub second: Option<((f64, f64), ChartAxis)>,
+    pub percent: bool,
+    /// The first and the last label are at the ends of the axis.
+    pub to_edges: bool,
+    /// How many layers there are behind each other, 0 for a flat chart.
+    pub layers: usize,
+}
+
+/// The area between the axes.
+pub(super) struct Plot {
+    pub area: Frame,
+    pub scale: Scale,
+    pub other: Option<Scale>,
+    /// How much of the axis each label has.
+    pub step: f64,
+    pub to_edges: bool,
+    pub sideways: bool,
+    reversed: [bool; 2],
+    /// How far the back wall is moved to the right and up.
+    pub depth: (f64, f64),
+}
+
+impl Plot {
+    /// From the way along the axis and the share of the scale to the page.
+    pub fn place(&self, t: f64, v: f64) -> (f64, f64) {
+        let [x, y, w, h] = self.area;
+        let [back, down] = self.reversed;
+        let v = if down { 1.0 - v } else { v };
+        if self.sideways {
+            // The first category of a bar chart is at the bottom.
+            let t = if back { t } else { 1.0 - t };
+            (x + w * v, y + h * t)
+        } else {
+            let t = if back { 1.0 - t } else { t };
+            (x + w * t, y + h * (1.0 - v))
+        }
+    }
+
+    /// The same, some way to the back wall.
+    pub fn deep(&self, t: f64, v: f64, z: f64) -> (f64, f64) {
+        let (x, y) = self.place(t, v);
+        (x + self.depth.0 * z, y - self.depth.1 * z)
+    }
+
+    pub fn middle(&self, n: usize) -> f64 {
+        if self.to_edges {
+            n as f64 * self.step
+        } else {
+            (n as f64 + 0.5) * self.step
+        }
+    }
+
+    /// Where a value is on the scale.
+    pub fn share(&self, v: f64) -> f64 {
+        self.scale.share(v).clamp(0.0, 1.0)
+    }
+
+    pub fn ground(&self) -> f64 {
+        self.share(self.scale.ground())
+    }
+
+    /// The line the columns stand on.
+    pub fn floor(&self, s: &mut Sketch<'_>, chart: &Chart, look: &Look) {
+        if !chart.across.hidden {
+            let ground = self.ground();
+            s.line(
+                self.place(0.0, ground),
+                self.place(1.0, ground),
+                0.75,
+                look.faint,
+            );
+        }
+    }
+}
+
+/// Finds the room for the plot, and draws its axes and lines.
+#[allow(clippy::too_many_lines)]
+pub(super) fn plot(
+    s: &mut Sketch<'_>,
+    chart: &Chart,
+    look: &Look,
+    mut room: Frame,
+    wanted: &Wanted<'_>,
+) -> Option<Plot> {
+    let sideways = matches!(chart.kind.kind, ChartKind::Bar | ChartKind::Funnel);
     if sideways {
         axis_titles(s, look, (&chart.up, &chart.across), &mut room);
     } else {
         axis_titles(s, look, (&chart.across, &chart.up), &mut room);
     }
-    let longest = chart.series.iter().map(|s| s.values.len()).max();
-    let count = longest.unwrap_or(0).max(chart.categories.len()).max(1);
-    let stack = Stack::new(chart, count);
-    let percent = chart.kind.stacking == Stacking::Percent;
+    let labels = wanted.labels;
+    let count = labels.len();
+    let percent = wanted.percent;
     let line_high = look.size * LINE;
-    let label = |n: usize| {
-        let own = chart.categories.get(n).filter(|c| !c.trim().is_empty());
-        own.cloned().unwrap_or_else(|| (n + 1).to_string())
-    };
-    let labels: Vec<String> = (0..count).map(label).collect();
 
     // The longer the axis, the more marks it has.
     let along = if sideways { room[2] } else { room[3] };
@@ -379,11 +500,9 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
         look.size * 3.0
     };
     let marks = ((along - line_high * 1.5) / per_mark).clamp(2.0, 12.0);
-    let second = |n: usize| chart.series[n].second_axis;
-    let scale = Scale::new(stack.range(|n| !second(n)), &chart.up, percent, marks);
-    let other = chart.series.iter().any(|s| s.second_axis);
-    let free = ChartAxis::default();
-    let other = other.then(|| Scale::new(stack.range(second), &free, false, marks));
+    let scale = Scale::new(wanted.range, &chart.up, percent, marks);
+    let other = wanted.second.as_ref();
+    let other = other.map(|(range, axis)| (Scale::new(*range, axis, false, marks), axis));
 
     let wide = |s: &Sketch<'_>, scale: &Scale, axis: &ChartAxis, percent| {
         let texts = scale.marks().map(|v| axis_text(v, axis, percent));
@@ -416,11 +535,10 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
             y += line_high / 2.0;
             h -= line_high / 2.0;
         }
-        if let Some(other) = &other {
-            w -= wide(s, other, &free, false) + 6.0;
+        if let Some((other, axis)) = &other {
+            w -= wide(s, other, axis, false) + 6.0;
         }
-        let to_edges = chart.kind.kind == ChartKind::Area && count > 1;
-        if !chart.across.hidden && to_edges {
+        if !chart.across.hidden && wanted.to_edges {
             // The first and the last label are below the ends of the axis.
             let half = |s: &Sketch<'_>, n: usize| {
                 let word = labels[n]
@@ -432,90 +550,102 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
             let tail = (half(s, count - 1) - (room[0] + room[2] - x - w)).max(0.0);
             (x, w) = (x + lead, w - lead - tail);
         }
-        if !chart.across.hidden {
-            let each = w / count as f64;
-            let words = |t: &String| {
-                let words = t.split_whitespace().map(|w| s.width(w, look.size, false));
-                words.fold(0.0, f64::max)
-            };
-            let longest_word = labels.iter().map(words).fold(0.0, f64::max);
-            if longest_word <= each - 2.0 {
-                let lines = labels
-                    .iter()
-                    .map(|t| s.wrap(t, each - 2.0, look.size, false));
-                let lines = lines.map(|l| l.len()).max().unwrap_or(1).min(3);
-                h -= line_high * lines as f64 + 4.0;
-            } else {
-                // Turned labels need less room next to each other, though not below.
-                every = (line_high / each).ceil().max(1.0) as usize;
-                let widest = labels.iter().map(|t| s.width(t, look.size, false));
-                turned = widest.fold(0.0, f64::max).min(h * 0.4);
-                h -= turned + 6.0;
-            }
+    }
+    let mut depth = (0.0, 0.0);
+    if wanted.layers > 0 {
+        let each = if sideways { h } else { w } / count.max(1) as f64;
+        let layer = each / (1.0 + f64::from(chart.gap) / 100.0);
+        let most = w.min(h) * 0.35;
+        let deep = (layer * 0.8 * wanted.layers as f64).clamp(w.min(h) * 0.06, most.max(1.0));
+        depth = (deep * 0.8, deep * 0.6);
+        y += depth.1;
+        h -= depth.1;
+        w -= depth.0;
+    }
+    if !sideways && !chart.across.hidden {
+        let each = w / count as f64;
+        let words = |t: &String| {
+            let words = t.split_whitespace().map(|w| s.width(w, look.size, false));
+            words.fold(0.0, f64::max)
+        };
+        let longest_word = labels.iter().map(words).fold(0.0, f64::max);
+        if longest_word <= each - 2.0 {
+            let lines = labels
+                .iter()
+                .map(|t| s.wrap(t, each - 2.0, look.size, false));
+            let lines = lines.map(|l| l.len()).max().unwrap_or(1).min(3);
+            h -= line_high * lines as f64 + 4.0;
+        } else {
+            // Turned labels need less room next to each other, though not below.
+            every = (line_high / each).ceil().max(1.0) as usize;
+            let widest = labels.iter().map(|t| s.width(t, look.size, false));
+            turned = widest.fold(0.0, f64::max).min(h * 0.4);
+            h -= turned + 6.0;
         }
     }
     if w < 4.0 || h < 4.0 {
-        return;
+        return None;
     }
-
-    // From the way along the axis and the share of the scale to the page
-    let back = chart.across.reversed;
-    let down = chart.up.reversed;
-    let place = |t: f64, v: f64| {
-        let v = if down { 1.0 - v } else { v };
-        if sideways {
-            // The first category of a bar chart is at the bottom.
-            let t = if back { t } else { 1.0 - t };
-            (x + w * v, y + h * t)
-        } else {
-            let t = if back { 1.0 - t } else { t };
-            (x + w * t, y + h * (1.0 - v))
-        }
-    };
-    let ink = look.ink();
-    for v in scale.marks() {
-        let share = scale.share(v);
-        if chart.up.gridlines {
-            s.line(place(0.0, share), place(1.0, share), 0.75, look.faint);
-        }
-        if !chart.up.hidden {
-            let text = axis_text(v, &chart.up, percent);
-            if sideways {
-                let at = (place(0.0, share).0, y + h + 4.0 + line_high / 2.0);
-                s.write(&text, at, Hold::Middle, ink);
-            } else {
-                s.write(&text, (x - 6.0, place(0.0, share).1), Hold::End, ink);
-            }
-        }
-    }
-    if let Some(other) = &other {
-        for v in other.marks() {
-            let at = (x + w + 6.0, y + h * (1.0 - other.share(v)));
-            s.write(&axis_text(v, &free, false), at, Hold::Start, ink);
-        }
-    }
-    let points = chart.kind.kind == ChartKind::Area && count > 1;
-    let step = if points {
+    let step = if wanted.to_edges {
         1.0 / (count - 1) as f64
     } else {
         1.0 / count as f64
     };
-    let middle = |n: usize| {
-        if points {
-            n as f64 * step
-        } else {
-            (n as f64 + 0.5) * step
-        }
+    let made = Plot {
+        area: [x, y, w, h],
+        scale,
+        other: other.as_ref().map(|o| o.0),
+        step,
+        to_edges: wanted.to_edges,
+        sideways,
+        // A funnel starts at the top.
+        reversed: [
+            chart.across.reversed || chart.kind.kind == ChartKind::Funnel,
+            chart.up.reversed,
+        ],
+        depth,
     };
+    let solid = wanted.layers > 0;
+    let ink = look.ink();
+    for v in scale.marks() {
+        let share = scale.share(v);
+        if chart.up.gridlines {
+            let line = [
+                made.place(0.0, share),
+                made.deep(0.0, share, 1.0),
+                made.deep(1.0, share, 1.0),
+            ];
+            if solid {
+                s.line(line[0], line[1], 0.75, look.faint);
+            }
+            s.line(line[1], line[2], 0.75, look.faint);
+        }
+        if !chart.up.hidden {
+            let text = axis_text(v, &chart.up, percent);
+            if sideways {
+                let at = (made.place(0.0, share).0, y + h + 4.0 + line_high / 2.0);
+                s.write(&text, at, Hold::Middle, ink);
+            } else {
+                s.write(&text, (x - 6.0, made.place(0.0, share).1), Hold::End, ink);
+            }
+        }
+    }
+    if let Some((other, axis)) = &other {
+        for v in other.marks() {
+            let at = (x + w + 6.0, y + h * (1.0 - other.share(v)));
+            s.write(&axis_text(v, axis, false), at, Hold::Start, ink);
+        }
+    }
     if chart.across.gridlines {
         for n in 0..=count {
             let t = (n as f64 * step).min(1.0);
-            s.line(place(t, 0.0), place(t, 1.0), 0.75, look.faint);
+            let ends = (made.deep(t, 0.0, 1.0), made.deep(t, 1.0, 1.0));
+            s.line(ends.0, ends.1, 0.75, look.faint);
         }
     }
     if !chart.across.hidden {
         for (n, text) in labels.iter().enumerate().step_by(every) {
-            let at = place(middle(n), 0.0);
+            let at = made.place(made.middle(n), 0.0);
             if sideways {
                 let text = s.fitted(text, x - room[0] - 5.0, look.size, false);
                 s.write(&text, (x - 6.0, at.1), Hold::End, ink);
@@ -532,15 +662,80 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
             }
         }
     }
+    Some(made)
+}
 
+/// The names below the axis; those without one are counted.
+pub(super) fn label_texts(chart: &Chart) -> Vec<String> {
+    let longest = chart.series.iter().map(|s| s.values.len()).max();
+    let count = longest.unwrap_or(0).max(chart.categories.len()).max(1);
+    let label = |n: usize| {
+        let own = chart.categories.get(n).filter(|c| !c.trim().is_empty());
+        own.cloned().unwrap_or_else(|| (n + 1).to_string())
+    };
+    (0..count).map(label).collect()
+}
+
+/// Note of a point: series, place in it, where it is, and how it is held there.
+pub(super) type Notes = Vec<(usize, usize, (f64, f64), Hold)>;
+
+fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, room: Frame) {
+    let labels = label_texts(chart);
+    let count = labels.len();
+    let stack = Stack::new(chart, count);
+    let kind = chart.kind.kind;
+    let second = |n: usize| chart.series[n].second_axis;
+    let other = chart.series.iter().any(|s| s.second_axis);
+    let layers = match (chart.kind.is_solid(), chart.kind.form) {
+        (true, 2) => chart.series.len(),
+        (true, _) => 1,
+        _ => 0,
+    };
+    let wanted = Wanted {
+        labels: &labels,
+        range: stack.range(|n| !second(n)),
+        second: other.then(|| (stack.range(second), ChartAxis::default())),
+        percent: chart.kind.stacking == Stacking::Percent,
+        to_edges: kind == ChartKind::Area && count > 1,
+        layers,
+    };
+    let Some(plot) = plot(s, chart, look, room, &wanted) else {
+        return;
+    };
+    let mut notes: Notes = Vec::new();
+    if layers > 0 {
+        chart_solid::draw(s, chart, look, &plot, &stack, &mut notes);
+    } else {
+        flat(s, chart, look, &plot, &stack, &mut notes);
+    }
+    for (n, c, at, hold) in notes {
+        let value = chart.series[n].value(c).unwrap_or(0.0);
+        note(s, chart, look, (n, c), value, None, at, hold);
+    }
+}
+
+pub(super) fn flat(
+    s: &mut Sketch<'_>,
+    chart: &Chart,
+    look: &Look,
+    plot: &Plot,
+    stack: &Stack,
+    notes: &mut Notes,
+) {
+    let count = stack.parts.first().map_or(0, Vec::len);
+    let place = |t: f64, v: f64| plot.place(t, v);
+    let (sideways, step) = (plot.sideways, plot.step);
     // The columns that stand next to each other
     let stacked = chart.kind.stacking != Stacking::None;
     let bars: Vec<usize> = (0..chart.series.len())
         .filter(|n| !chart.series[*n].as_line)
         .collect();
     let is_bar = matches!(chart.kind.kind, ChartKind::Column | ChartKind::Bar);
-    let scale_of = |n: usize| other.as_ref().filter(|_| second(n)).unwrap_or(&scale);
-    let mut notes: Vec<(usize, usize, (f64, f64), Hold)> = Vec::new();
+    let other = plot.other.as_ref();
+    let scale_of = |n: usize| {
+        let own = other.filter(|_| chart.series[n].second_axis);
+        own.unwrap_or(&plot.scale)
+    };
     if is_bar {
         let beside = if stacked { 1 } else { bars.len().max(1) };
         let cover = f64::from(chart.overlap.clamp(-100, 100)) / 100.0;
@@ -553,7 +748,7 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
                 let scale = scale_of(n);
                 let from = if stacked { from } else { scale.ground() };
                 let nth = if stacked { 0.0 } else { b as f64 };
-                let start = middle(c) - step / 2.0
+                let start = plot.middle(c) - step / 2.0
                     + thick * (f64::from(chart.gap) / 200.0 + nth * (1.0 - cover));
                 let a = place(start, scale.share(from).clamp(0.0, 1.0));
                 let z = place(start + thick, scale.share(to).clamp(0.0, 1.0));
@@ -594,7 +789,7 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
             let part = |c: usize| stack.parts[n][c].unwrap_or((0.0, 0.0));
             let mut steps = Vec::new();
             for c in 0..count {
-                let (px, py) = place(middle(c), scale.share(part(c).1).clamp(0.0, 1.0));
+                let (px, py) = place(plot.middle(c), scale.share(part(c).1).clamp(0.0, 1.0));
                 steps.push(if c == 0 {
                     Step::Move(px, py)
                 } else {
@@ -607,7 +802,7 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
                 } else {
                     ground
                 };
-                let (px, py) = place(middle(c), low);
+                let (px, py) = place(plot.middle(c), low);
                 steps.push(Step::Line(px, py));
             }
             steps.push(Step::Close);
@@ -615,16 +810,13 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
             s.fill(&steps, color);
             for c in 0..count {
                 let (from, to) = part(c);
-                let at = place(middle(c), scale.share(f64::midpoint(from, to)));
+                let at = place(plot.middle(c), scale.share(f64::midpoint(from, to)));
                 notes.push((n, c, at, Hold::Middle));
             }
         }
     }
     // The axis covers the feet of the columns.
-    let ground = scale.share(scale.ground()).clamp(0.0, 1.0);
-    if !chart.across.hidden {
-        s.line(place(0.0, ground), place(1.0, ground), 0.75, look.faint);
-    }
+    plot.floor(s, chart, look);
     for n in 0..chart.series.len() {
         if chart.kind.kind != ChartKind::Line && !chart.series[n].as_line {
             continue;
@@ -635,7 +827,7 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
             .enumerate()
             .map(|(c, part)| {
                 let v = scale.share((*part)?.1).clamp(0.0, 1.0);
-                Some(place(middle(c), v))
+                Some(place(plot.middle(c), v))
             })
             .collect();
         let color = s.color(&chart.tone(n, 0));
@@ -653,18 +845,14 @@ fn categories(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
             notes.push((n, c, (at.0, at.1 - above), Hold::Middle));
         }
     }
-    for (n, c, at, hold) in notes {
-        let value = chart.series[n].value(c).unwrap_or(0.0);
-        note(s, chart, look, (n, c), value, None, at, hold);
-    }
 }
 
-fn place_of(chart: &Chart) -> LabelPlace {
+pub(super) fn place_of(chart: &Chart) -> LabelPlace {
     chart.labels.map(|l| l.place).unwrap_or_default()
 }
 
 /// Where the label of a column is.
-fn bar_note(
+pub(super) fn bar_note(
     chart: &Chart,
     look: &Look,
     [x, y, w, h]: Frame,
@@ -706,7 +894,7 @@ fn bar_note(
 }
 
 /// What the label of a point says.
-fn note_text(
+pub(super) fn note_text(
     chart: &Chart,
     labels: ChartLabels,
     (n, c): (usize, usize),
@@ -737,7 +925,7 @@ fn note_text(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn note(
+pub(super) fn note(
     s: &mut Sketch<'_>,
     chart: &Chart,
     look: &Look,
@@ -754,7 +942,7 @@ fn note(
 }
 
 /// A line through points, broken where one is missing.
-fn curve(s: &mut Sketch<'_>, points: &[Option<(f64, f64)>], smooth: bool, color: Color) {
+pub(super) fn curve(s: &mut Sketch<'_>, points: &[Option<(f64, f64)>], smooth: bool, color: Color) {
     for part in points.split(Option::is_none) {
         let part: Vec<(f64, f64)> = part.iter().flatten().copied().collect();
         if part.len() < 2 {
@@ -919,6 +1107,19 @@ fn scatter(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
                 // The area counts; the biggest one takes a quarter of the shorter side.
                 let radius = w.min(h) / 8.0 * (size.abs() / biggest).sqrt();
                 s.dot(at, radius, color);
+                if chart.kind.form == 1 {
+                    // Light falls on it from the upper left.
+                    for n in 1..8 {
+                        let part = f64::from(n) / 8.0;
+                        let shift = radius * 0.35 * part;
+                        let light = Color {
+                            a: 26,
+                            ..Color::WHITE
+                        };
+                        let middle = (at.0 - shift, at.1 - shift);
+                        s.dot(middle, radius * (1.0 - part), light);
+                    }
+                }
                 high = 0.0;
             } else if chart.kind.markers {
                 s.dot(at, 2.75, color);
@@ -932,7 +1133,12 @@ fn scatter(s: &mut Sketch<'_>, chart: &Chart, look: &Look, mut room: Frame) {
 // ------------------------------------------------------------------------------------ round charts
 
 /// A piece of a ring between two angles, which count clockwise from the top.
-fn slice(center: (f64, f64), (inner, outer): (f64, f64), from: f64, to: f64) -> Vec<Step> {
+pub(super) fn slice(
+    center: (f64, f64),
+    (inner, outer): (f64, f64),
+    from: f64,
+    to: f64,
+) -> Vec<Step> {
     let point = |angle: f64, radius: f64| {
         let (sin, cos) = (angle - FRAC_PI_2).sin_cos();
         (center.0 + radius * cos, center.1 + radius * sin)

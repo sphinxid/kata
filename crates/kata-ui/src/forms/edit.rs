@@ -433,7 +433,7 @@ impl AppController {
         let run = self.doc.paragraph(body).map(|p| p.run_props_at(0));
         let run = run.and_then(|r| self.doc.resolve_run_props(body, &r));
         let run = run.unwrap_or_else(|| self.active_resolved_run_props());
-        let shown = self.layout.pages.iter().flat_map(|p| &p.lines);
+        let shown = self.layout.pages.iter().flat_map(|p| p.own_lines());
         let line = shown.map(|l| &l.line).find(|l| l.para_id == body);
         let text_font = fonts.resolve_font(&run.font_family, run.bold, run.italic);
         let (ascent, _, high) = fonts.line_metrics_twips(text_font, run.size);

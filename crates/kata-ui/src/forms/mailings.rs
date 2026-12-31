@@ -61,7 +61,7 @@ const RULES: [[Key; 4]; 5] = [
     ["o4", "c4", "w4", "v4"],
 ];
 const SORTS: [[Key; 2]; 3] = [["s0", "d0"], ["s1", "d1"], ["s2", "d2"]];
-const ANSWERS: [Key; 8] = ["q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7"];
+pub(super) const ANSWERS: [Key; 8] = ["q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7"];
 
 /// How names can be written, and the code for it.
 const NAMES: [(&str, &str); 7] = [
@@ -999,21 +999,7 @@ impl AppController {
             "Merge to New Document"
         };
         let mut f = Form::new(FormKind::FinishMerge { print }, title, 420.0);
-        let last = self.recipients().len().max(1) as f64;
-        let which = [
-            format!("All ({last})"),
-            "Current record".to_string(),
-            "From ... to ...".to_string(),
-        ];
-        f.pick("which", "Merge records:", 6, which, Some(0));
-        let range = (1.0, last);
-        for (key, label, v) in [("from", "From:", 1.0), ("to", "To:", last)] {
-            f.number(key, label, 3, Unit::Count, Some(v), 1.0, range);
-        }
-        let questions = kata_review::merge_questions(&self.doc);
-        for (question, key) in questions.iter().zip(ANSWERS) {
-            f.text(key, &question.prompt, 12, question.usual.clone());
-        }
+        self.add_records(&mut f);
         f
     }
 
@@ -1025,25 +1011,8 @@ impl AppController {
 
     pub(super) fn apply_finish(&mut self, f: &Form, print: bool) -> Result<(), String> {
         self.load_recipients()?;
-        let count = self.recipients().len();
-        let which = match f.chosen("which") {
-            Some(1) => self.mail.at..(self.mail.at + 1).min(count),
-            Some(2) => {
-                let whole = |key| f.number_of(key).map_or(1, |v| v.round().max(1.0) as usize);
-                let (from, to) = (whole("from"), whole("to"));
-                if from > to {
-                    return Err("The first record comes after the last one".into());
-                }
-                (from - 1).min(count)..to.min(count)
-            }
-            _ => 0..count,
-        };
-        let questions = kata_review::merge_questions(&self.doc);
-        self.mail.answers = questions
-            .into_iter()
-            .zip(ANSWERS)
-            .map(|(q, key)| (q.prompt, f.text_of(key).to_string()))
-            .collect();
+        let which = self.chosen_records(f)?;
+        self.mail.answers = self.answers_in(f);
         let kind = self.merge_settings().kind;
         let merged = self.merged(which)?;
         if print {
@@ -1054,6 +1023,7 @@ impl AppController {
         self.show_beside(merged.document, kind.name())?;
         self.say(match kind {
             MergeKind::Letters => format!("Made {count} letter(s) in a new document"),
+            MergeKind::Email => format!("Made {count} message(s) in a new document"),
             MergeKind::Envelopes => format!("Made {count} envelope(s) in a new document"),
             MergeKind::Labels => format!("Made {count} sheet(s) of labels in a new document"),
             MergeKind::Directory => format!("Made a directory with {count} entries"),

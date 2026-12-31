@@ -405,6 +405,12 @@ impl ObjectDrag {
 
 /// Parses a length such as `3.5`, `3,5 in`, `9cm`, `90 mm`, `72pt` or `200px` (inches by default).
 pub fn parse_length(text: &str) -> Option<Twip> {
+    let value = read_length(text).filter(|v| *v > 0.0)?;
+    Some(Twip(clamp_side(value).round() as i32))
+}
+
+/// Reads a length in twips such as `0 pt` or `2.5 cm`; a number alone means inches.
+pub(crate) fn read_length(text: &str) -> Option<f64> {
     let text = text.trim().to_lowercase().replace(',', ".");
     let split = text
         .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
@@ -419,7 +425,7 @@ pub fn parse_length(text: &str) -> Option<Twip> {
         _ => return None,
     };
     let value = number.trim().parse::<f64>().ok()? * per_unit;
-    (value.is_finite() && value > 0.0).then(|| Twip(clamp_side(value).round() as i32))
+    value.is_finite().then_some(value)
 }
 
 /// Parses an angle such as `45`, `-90` or `12,5°`.

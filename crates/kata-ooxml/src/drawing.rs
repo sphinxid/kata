@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use kata_model::graphic::ChartKind;
 use kata_model::graphic::Ink;
 use kata_model::shape::{Fill, PictureFormat, Shape, Tone};
 use kata_model::{
@@ -51,6 +52,7 @@ pub(crate) const DRAWING_NAMESPACES: &str = concat!(
 const DIAGRAM_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
 const INK_URI: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingInk";
 const CHART_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+const CHART_EX_URI: &str = "http://schemas.microsoft.com/office/drawing/2014/chartex";
 const PICTURE_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
 const SHAPE_URI: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
 const GROUP_URI: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup";
@@ -390,12 +392,37 @@ fn write_graphic_start(uri: &str, out: &mut String) {
 
 fn graphic_uri(graphic: &Graphic) -> &'static str {
     match graphic {
+        Graphic::Chart(chart) if chart.kind.kind.is_new() => CHART_EX_URI,
         Graphic::Chart(_) => CHART_URI,
         Graphic::Diagram(_) => DIAGRAM_URI,
         // Written in their own way
         Graphic::Object(_) | Graphic::Signature(_) => PICTURE_URI,
         Graphic::Ink(_) => INK_URI,
     }
+}
+
+/// Programs older than this kind of chart leave it out. Gives the end of what it starts.
+fn start_choice(graphic: &Graphic, out: &mut String) -> &'static str {
+    let Graphic::Chart(chart) = graphic else {
+        return "";
+    };
+    if !chart.kind.kind.is_new() {
+        return "";
+    }
+    let (name, date) = if chart.kind.kind == ChartKind::Funnel {
+        ("cx2", "2015/10/21")
+    } else {
+        ("cx1", "2015/9/8")
+    };
+    let _ = write!(
+        out,
+        concat!(
+            r#"<mc:AlternateContent><mc:Choice xmlns:{0}="http://schemas.microsoft.com/office/"#,
+            r#"drawing/{1}/chartex" Requires="{0}">"#
+        ),
+        name, date
+    );
+    "</mc:Choice><mc:Fallback/></mc:AlternateContent>"
 }
 
 fn size_of(float: &FloatingObject) -> [i64; 2] {
@@ -412,6 +439,12 @@ fn write_graphic(
 ) {
     let rids = xml_escape(&ctx.graphics.write(doc, graphic, size));
     match graphic {
+        Graphic::Chart(chart) if chart.kind.kind.is_new() => {
+            let _ = write!(
+                out,
+                r#"<cx:chart xmlns:cx="{CHART_EX_URI}" r:id="{rids}"/>"#
+            );
+        }
         Graphic::Chart(_) => {
             let _ = write!(out, r#"<c:chart r:id="{rids}"/>"#);
         }
@@ -502,12 +535,14 @@ pub(crate) fn write_inline_picture(
         let id = ctx.drawing_id();
         let name = format!("{} {id}", graphic.name());
         let (cx, cy) = (width.0.max(1), height.0.max(1));
+        let end = start_choice(graphic, out);
         out.push_str(r#"<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">"#);
         write_extent(cx, cy, ObjectTransform::default(), out);
         write_names("wp:docPr", id, &name, pic.alt, false, out);
         write_graphic_start(graphic_uri(graphic), out);
         write_graphic(ctx, doc, graphic, [cx, cy], out);
         out.push_str("</a:graphicData></a:graphic></wp:inline></w:drawing>");
+        out.push_str(end);
         return;
     }
     if !ctx.media.rids.contains_key(pic.media_id) {
@@ -674,6 +709,7 @@ fn write_float(
     if !is_picture {
         out.push_str(r#"<mc:AlternateContent><mc:Choice Requires="wps">"#);
     }
+    let end = graphic.map_or("", |g| start_choice(g, out));
     out.push_str("<w:drawing>");
     write_anchor_start(fl, (cx, cy), fl.transform(), out);
     write_names("wp:docPr", id, &name, fl.alt(), fl.hidden, out);
@@ -688,6 +724,7 @@ fn write_float(
     if !is_picture {
         out.push_str("</mc:Choice></mc:AlternateContent>");
     }
+    out.push_str(end);
     out.push_str("</w:r>");
 }
 

@@ -374,12 +374,25 @@ impl AppController {
         if !matches!(letter, 'c' | 'x' | 'v') {
             return false;
         }
+        if self.file_browser.is_none()
+            && let Some(form) = &mut self.form
+            && let Some(key) = form.focus
+            && let Some(grid) = form.grid_mut(key)
+            && letter != 'v'
+            && let Some(text) = grid.copy_cells(letter == 'x')
+        {
+            self.store_clipboard(ClipboardBundle::from_plain_text(&text));
+            self.sheet_cell_changed();
+            return true;
+        }
         if let Some((id, field)) = self.active_field() {
             if letter == 'v' {
                 let text = self.clipboard_text();
                 if let Some(form) = self.form.as_mut().filter(|_| self.file_browser.is_none())
                     && let Some(key) = form.focus
-                    && form.grid_mut(key).is_some_and(|g| g.paste(&text))
+                    && form
+                        .grid_mut(key)
+                        .is_some_and(|g| g.paste_cells(&text) || g.paste(&text))
                 {
                     self.form_changed(key);
                     return true;

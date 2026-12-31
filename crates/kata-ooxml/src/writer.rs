@@ -38,6 +38,10 @@ const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 /// Serializes `Document` into a valid ECMA-376 `.docx` ZIP archive, preserving all Tier-2
 /// unknown XML children and Tier-3 untouched OPC parts byte-for-byte.
 pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
+    // A signed document is the file that was signed, byte for byte.
+    if let Some(signed) = doc.signed_file() {
+        return Ok(signed.to_vec());
+    }
     let mut cursor = Cursor::new(Vec::new());
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
@@ -84,7 +88,7 @@ pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
     }
 
     let media = MediaParts::assign(doc, true, || alloc_rid(&mut used_rids));
-    let graphics = GraphicParts::new(doc, used_rids.clone());
+    let graphics = GraphicParts::new(doc, used_rids.clone(), media.part_names.clone());
     let mut ctx = WriteCtx::new(link_rids, media, graphics);
     ctx.hints = crate::control_xml::glossary(doc).0;
     let story_media = MediaParts::assign(doc, false, || alloc_rid(&mut used_rids));
@@ -99,7 +103,7 @@ pub fn write_docx_bytes(doc: &Document) -> Result<Vec<u8>, OoxmlError> {
     let around = crate::doc_parts::Extra::of(doc);
     let styles_xml = serialize_styles_xml(doc);
     let settings_xml = serialize_settings_xml(doc);
-    let theme_xml = serialize_theme_xml(doc);
+    let theme_xml = serialize_theme_xml(&doc.theme);
     let mut extra_rels: Vec<(String, &str, &str)> = Vec::new();
     if let Some(ref rid) = rid_numbering {
         extra_rels.push((
@@ -1216,6 +1220,7 @@ pub(crate) fn write_ppr_inner(ppr: &ParagraphProps, theme: &Theme, out: &mut Str
             cap.lines, cap.distance.0
         );
     }
+    kept(&["framePr"], out);
     if let Some(wc) = ppr.widow_control {
         write_bool_tag("w:widowControl", wc, out);
     }
@@ -1639,6 +1644,8 @@ fn write_sect_pr(sp: &SectionProps, refs: &str, doc: &Document, out: &mut String
         PageTextDirection::Horizontal => {}
         PageTextDirection::Vertical => out.push_str(r#"<w:textDirection w:val="tbRl"/>"#),
         PageTextDirection::Upwards => out.push_str(r#"<w:textDirection w:val="btLr"/>"#),
+        PageTextDirection::Turned => out.push_str(r#"<w:textDirection w:val="tbRlV"/>"#),
+        PageTextDirection::AsianTurned => out.push_str(r#"<w:textDirection w:val="lrTbV"/>"#),
     }
     if sp.right_to_left {
         out.push_str("<w:bidi/>");
@@ -1862,9 +1869,10 @@ fn serialize_settings_xml(doc: &Document) -> String {
     s
 }
 
-fn serialize_theme_xml(doc: &Document) -> String {
-    let c = &doc.theme.colors;
-    let f = &doc.theme.fonts;
+pub(crate) fn serialize_theme_xml(theme: &Theme) -> String {
+    let c = &theme.colors;
+    let f = &theme.fonts;
+    let flat = r#"<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>"#;
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <a:theme xmlns:a="{A_NS}" name="{}">
@@ -1884,14 +1892,20 @@ fn serialize_theme_xml(doc: &Document) -> String {
       <a:folHlink><a:srgbClr val="{}"/></a:folHlink>
     </a:clrScheme>
     <a:fontScheme name="Office">
-      <a:majorFont><a:latin typeface="{}"/></a:majorFont>
-      <a:minorFont><a:latin typeface="{}"/></a:minorFont>
+      <a:majorFont><a:latin typeface="{}"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="{}"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
     </a:fontScheme>
+    <a:fmtScheme name="Office">
+      <a:fillStyleLst>{flat}{flat}{flat}</a:fillStyleLst>
+      <a:lnStyleLst><a:ln w="6350">{flat}</a:ln><a:ln w="12700">{flat}</a:ln><a:ln w="19050">{flat}</a:ln></a:lnStyleLst>
+      <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+      <a:bgFillStyleLst>{flat}{flat}{flat}</a:bgFillStyleLst>
+    </a:fmtScheme>
   </a:themeElements>
 </a:theme>
 "#,
-        xml_escape(&doc.theme.name),
-        xml_escape(&doc.theme.name),
+        xml_escape(&theme.name),
+        xml_escape(&theme.name),
         c.dark1.to_hex_rgb(),
         c.light1.to_hex_rgb(),
         c.dark2.to_hex_rgb(),
@@ -1966,8 +1980,9 @@ pub(crate) const HIGHLIGHTS: [(&str, [u8; 3]); 16] = [
     ("white", [255, 255, 255]),
 ];
 
-/// Settings of a paragraph that Kata keeps but does not use itself.
-pub(crate) const KEPT_PARAGRAPH_SETTINGS: [&str; 13] = [
+/// Settings of a paragraph that are kept as they are in the file. Kata uses few of them.
+pub(crate) const KEPT_PARAGRAPH_SETTINGS: [&str; 14] = [
+    "framePr",
     "kinsoku",
     "wordWrap",
     "overflowPunct",

@@ -64,11 +64,11 @@ const SHIFT: Modifiers = Modifiers {
 
 /// Goes through Insert > `SmartArt` and leaves the text as it is.
 fn insert(ctrl: &mut AppController, layout: DiagramLayout) {
-    let place = DiagramLayout::ALL
+    let place = DiagramLayout::groups()
         .iter()
         .enumerate()
         .find_map(|(g, group)| {
-            let n = group.1.iter().position(|e| e.0 == layout)?;
+            let n = group.1.iter().position(|e| *e == layout)?;
             Some((g, n))
         });
     let (group, n) = place.expect("it is in the list");
@@ -131,9 +131,10 @@ fn draws(ctrl: &AppController, wanted: &str) -> bool {
 fn every_layout_is_inserted_and_survives_a_file() {
     let mut ctrl = blank();
     let mut wanted = Vec::new();
-    for (layout, name, ..) in DiagramLayout::all() {
-        insert(&mut ctrl, *layout);
-        assert_eq!(diagram(&ctrl).layout, *layout, "{name}");
+    for layout in DiagramLayout::all() {
+        let name = layout.name();
+        insert(&mut ctrl, layout);
+        assert_eq!(diagram(&ctrl).layout, layout, "{name}");
         wanted.push(diagram(&ctrl));
         press(&mut ctrl, UiKey::Escape, PLAIN);
         press(&mut ctrl, UiKey::Enter, PLAIN);
@@ -224,7 +225,7 @@ fn click_entry(ctrl: &mut AppController, n: usize, clicks: u8) {
 #[test]
 fn a_clicked_shape_is_moved_and_changed() {
     let mut ctrl = blank();
-    insert(&mut ctrl, DiagramLayout::Process);
+    insert(&mut ctrl, DiagramLayout::PROCESS);
     assert_eq!(ctrl.ribbon_state().active_tab, RibbonTab::SmartArtDesign);
     run(&mut ctrl, DiagramCommand::Promote);
     assert!(ctrl.status_message.is_some(), "no shape was chosen");
@@ -257,7 +258,7 @@ fn a_clicked_shape_is_moved_and_changed() {
 #[test]
 fn a_double_click_opens_the_text_of_that_shape() {
     let mut ctrl = blank();
-    insert(&mut ctrl, DiagramLayout::Process);
+    insert(&mut ctrl, DiagramLayout::PROCESS);
     click_entry(&mut ctrl, 2, 1);
     click_entry(&mut ctrl, 2, 2);
     assert_eq!(
@@ -272,7 +273,7 @@ fn a_double_click_opens_the_text_of_that_shape() {
 #[test]
 fn the_look_changes_and_is_reset() {
     let mut ctrl = blank();
-    insert(&mut ctrl, DiagramLayout::Cycle);
+    insert(&mut ctrl, DiagramLayout::CYCLE);
     let first = diagram(&ctrl);
     run(
         &mut ctrl,
@@ -280,7 +281,7 @@ fn the_look_changes_and_is_reset() {
     );
     run(&mut ctrl, DiagramCommand::Style(4));
     run(&mut ctrl, DiagramCommand::TurnAround);
-    run(&mut ctrl, DiagramCommand::Layout(DiagramLayout::Pyramid));
+    run(&mut ctrl, DiagramCommand::Layout(DiagramLayout::PYRAMID));
     let now = diagram(&ctrl);
     assert_eq!((now.colors, now.style), (DiagramColors::Colorful(0), 4));
     assert!(now.reversed);
@@ -292,7 +293,7 @@ fn the_look_changes_and_is_reset() {
         (now.colors, now.style, now.reversed),
         (first.colors, 0, false)
     );
-    assert_eq!(now.layout, DiagramLayout::Pyramid);
+    assert_eq!(now.layout, DiagramLayout::PYRAMID);
     for gallery in [
         Gallery::DiagramAdd,
         Gallery::DiagramLayouts,
@@ -312,15 +313,19 @@ fn the_look_changes_and_is_reset() {
 /// A file with a diagram of a layout that Kata does not have and a drawing of its own.
 fn foreign() -> BTreeMap<String, Vec<u8>> {
     let mut ctrl = blank();
-    insert(&mut ctrl, DiagramLayout::Process);
+    insert(&mut ctrl, DiagramLayout::PROCESS);
     let mut parts = unzip(&write_docx_bytes(&ctrl.doc).expect("written"));
     for (path, from, to) in [
         (
             "word/diagrams/layout1.xml",
             "layout/process1",
-            "layout/gear1",
+            "layout/unheardOf",
         ),
-        ("word/diagrams/data1.xml", "layout/process1", "layout/gear1"),
+        (
+            "word/diagrams/data1.xml",
+            "layout/process1",
+            "layout/unheardOf",
+        ),
         ("word/diagrams/drawing1.xml", "roundRect", "gear6"),
     ] {
         let text = String::from_utf8(parts[path].clone()).expect("text");
@@ -362,7 +367,7 @@ fn a_foreign_diagram_keeps_its_drawing_and_layout() {
 #[test]
 fn it_floats_shrinks_and_lives_in_a_header() {
     let mut ctrl = blank();
-    insert(&mut ctrl, DiagramLayout::OrgChart);
+    insert(&mut ctrl, DiagramLayout::ORG_CHART);
     act(&mut ctrl, WidgetAction::ObjectScale(50));
     act(
         &mut ctrl,
@@ -380,7 +385,7 @@ fn it_floats_shrinks_and_lives_in_a_header() {
         &mut ctrl,
         WidgetAction::InsertHeaderFooter { is_header: true },
     );
-    insert(&mut ctrl, DiagramLayout::Chevrons);
+    insert(&mut ctrl, DiagramLayout::CHEVRONS);
     let bytes = write_docx_bytes(&ctrl.doc).expect("written");
     let again = read_docx_bytes(&bytes).expect("read");
     assert_eq!(diagrams(&again).len(), 1);
@@ -396,9 +401,10 @@ fn it_floats_shrinks_and_lives_in_a_header() {
 fn long_text_and_many_shapes_stay_inside() {
     let theme = kata_model::Theme::default();
     let size = [2_000_000, 1_000_000];
-    for (layout, name, ..) in DiagramLayout::all() {
+    for layout in DiagramLayout::all() {
+        let name = layout.name();
         for count in [1, 2, 3, 7, 40] {
-            let mut diagram = Diagram::sample(*layout);
+            let mut diagram = Diagram::sample(layout);
             let lines: Vec<String> = (0..count)
                 .map(|n| format!("{}Incomprehensibilities {n}", " ".repeat(4 * (n % 4))))
                 .collect();
@@ -408,6 +414,14 @@ fn long_text_and_many_shapes_stay_inside() {
             for shape in shapes {
                 let [x, y, w, h] = shape.frame;
                 assert!(w >= 0 && h >= 0, "{name} {count}: {:?}", shape.frame);
+                // The upright rectangle around it, should it be turned.
+                let turn = (f64::from(shape.turn) / 60_000.0).to_radians();
+                let (sin, cos) = (turn.sin().abs(), turn.cos().abs());
+                let (across, down) = (w as f64, h as f64);
+                let wide = (across * cos + down * sin) as i64;
+                let high = (across * sin + down * cos) as i64;
+                let (x, y) = (x + (w - wide) / 2, y + (h - high) / 2);
+                let (w, h) = (wide, high);
                 let near = 20_000;
                 assert!(
                     x >= -near && y >= -near,
@@ -419,8 +433,137 @@ fn long_text_and_many_shapes_stay_inside() {
             }
         }
     }
-    let mut empty = Diagram::sample(DiagramLayout::Cycle);
+    let mut empty = Diagram::sample(DiagramLayout::CYCLE);
     empty.nodes.clear();
     assert_eq!(empty.shapes(&theme, size), []);
     assert_eq!(empty.add(None, AddPlace::After), 0);
+}
+
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, 90]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("written");
+    out.into_inner()
+}
+
+fn draws_pictures(ctrl: &AppController) -> usize {
+    let pages = ctrl.layout.pages.iter();
+    let commands = pages.flat_map(|page| &page.display_list.commands);
+    let picture = |c: &&kata_layout::DrawCommand| {
+        matches!(
+            c,
+            kata_layout::DrawCommand::DrawPath {
+                paint: kata_layout::Paint::Picture { .. },
+                ..
+            }
+        )
+    };
+    commands.filter(picture).count()
+}
+
+#[test]
+fn a_picture_becomes_a_graphic_and_back() {
+    let mut ctrl = blank();
+    assert!(ctrl.insert_picture_bytes(png(200, 100), "photo.png"));
+    let caret = ctrl.doc.selection.head;
+    ctrl.select_object(kata_ui::ObjectRef::Inline {
+        para: caret.paragraph,
+        offset: caret.byte_offset - 1,
+    });
+    ctrl.active_popover = Some(ActivePopover::Gallery(Gallery::PictureLayouts));
+    let hits = build_word_ui_frame(&ctrl).hits;
+    let first = hits.iter().find_map(|h| match h.action {
+        WidgetAction::Word(WordCommand::Diagram(DiagramCommand::FromPictures(l))) => Some(l),
+        _ => None,
+    });
+    let layout = first.expect("the gallery shows layouts");
+    assert!(layout.has_pictures());
+    run(&mut ctrl, DiagramCommand::FromPictures(layout));
+    let made = diagram(&ctrl);
+    assert_eq!((made.layout, made.nodes.len()), (layout, 1));
+    let picture = made.nodes[0].picture.clone().expect("it is in it");
+    assert_eq!(picture.size, [200, 100]);
+    assert_eq!(draws_pictures(&ctrl), 1);
+    ctrl.doc.check_invariants().expect("a sound document");
+
+    let bytes = write_docx_bytes(&ctrl.doc).expect("written");
+    let again = read_docx_bytes(&bytes).expect("read");
+    assert_eq!(diagrams(&again), [made]);
+    let parts = unzip(&bytes);
+    let rels = parts
+        .iter()
+        .filter(|(name, _)| name.contains("diagrams/_rels/"));
+    assert_eq!(rels.count(), 2, "for the entries and for the drawing");
+
+    act(&mut ctrl, WidgetAction::Ribbon(RibbonCommand::Undo));
+    assert!(diagrams(&ctrl.doc).is_empty(), "a picture again");
+}
+
+#[test]
+fn every_picture_layout_shows_all_its_pictures() {
+    let theme = kata_model::Theme::default();
+    for layout in DiagramLayout::for_pictures() {
+        for count in 1..=4_usize {
+            let node = |n: usize| kata_model::graphic::DiagramNode {
+                picture: Some(kata_model::graphic::DiagramPicture {
+                    media_id: format!("{n}.png"),
+                    size: [400, 300],
+                }),
+                ..Default::default()
+            };
+            let made = Diagram::of_pictures(*layout, (0..count).map(node).collect());
+            assert!(made.nodes.len() <= count + 1);
+            for n in (0..made.nodes.len()).filter(|n| made.nodes[*n].picture.is_some()) {
+                let name = layout.name();
+                assert!(made.shows_picture_of(n, &theme), "{name} {n} of {count}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shape_gets_a_picture_of_its_own() {
+    let mut ctrl = blank();
+    let layout = DiagramLayout::from_uri("urn:microsoft.com/office/officeart/2005/8/layout/pList1");
+    insert(&mut ctrl, layout.expect("known"));
+    click_entry(&mut ctrl, 1, 1);
+    let dir = tempfile::tempdir().expect("a folder");
+    std::fs::write(dir.path().join("own.png"), png(60, 90)).expect("written");
+    run(&mut ctrl, DiagramCommand::Picture);
+    assert!(ctrl.file_browser.is_some(), "asks for the file");
+    let folder = dir.path().to_path_buf();
+    act(&mut ctrl, WidgetAction::FileBrowserNavigate(folder));
+    act(&mut ctrl, WidgetAction::FileBrowserClickEntry(0));
+    act(&mut ctrl, WidgetAction::FileBrowserConfirm);
+    assert!(ctrl.file_browser.is_none());
+    let sizes = |ctrl: &AppController| {
+        let nodes = diagram(ctrl).nodes.into_iter();
+        nodes.map(|n| n.picture.map(|p| p.size)).collect::<Vec<_>>()
+    };
+    assert_eq!(sizes(&ctrl), [None, Some([60, 90]), None, None]);
+    assert_eq!(draws_pictures(&ctrl), 1);
+
+    // It stays with its words when lines come before it.
+    word(&mut ctrl, WordCommand::Form(FormKind::DiagramText));
+    if let Some(f) = &mut ctrl.form {
+        f.set_text("outline", "\nMine\n\n");
+    }
+    form(&mut ctrl, FormAction::Ok);
+    word(&mut ctrl, WordCommand::Form(FormKind::DiagramText));
+    if let Some(f) = &mut ctrl.form {
+        f.set_text("outline", "New\nOther\nMine\nLast");
+    }
+    form(&mut ctrl, FormAction::Ok);
+    assert_eq!(sizes(&ctrl), [None, None, Some([60, 90]), None]);
+
+    // A copy in another document has the picture as well.
+    let copied = kata_io::ClipboardBundle::from_selection(&ctrl.doc, ctrl.doc.selection);
+    let copied = copied.expect("something is selected");
+    assert!(copied.media.keys().count() > 0);
+
+    click_entry(&mut ctrl, 2, 1);
+    run(&mut ctrl, DiagramCommand::NoPicture);
+    assert_eq!(draws_pictures(&ctrl), 0);
 }

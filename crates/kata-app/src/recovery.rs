@@ -186,7 +186,7 @@ impl RecoverySession {
         doc.passthrough.untouched_parts = parts;
         doc.undo_stack = history;
 
-        let store = |prefix: &str, items: &BTreeMap<String, Vec<u8>>| {
+        let store = |prefix: &str, items: &kata_model::Files| {
             let mut names = BTreeMap::new();
             for (n, (id, bytes)) in items.iter().enumerate() {
                 let file = format!("{prefix}{n}.bin");

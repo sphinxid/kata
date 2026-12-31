@@ -89,7 +89,7 @@ pub(crate) const SPACINGS: [(&str, i32, i32, i32); 6] = [
     ("Double", 0, 8, 480),
 ];
 
-const LEVELS: [&str; 4] = ["Heading1", "Heading2", "Heading3", "Heading4"];
+pub(crate) const HEADINGS: [&str; 4] = ["Heading1", "Heading2", "Heading3", "Heading4"];
 
 /// What sets of styles differ in.
 #[derive(Copy, Clone, Debug)]
@@ -225,7 +225,12 @@ pub enum TextEffect {
 }
 
 pub(crate) fn scheme_colors(scheme: usize) -> [Color; 10] {
-    let mut names = COLOR_SCHEMES[scheme].1.split(' ');
+    colors_in(COLOR_SCHEMES[scheme].1)
+}
+
+/// Reads a row of colours as the lists of schemes and themes have them.
+pub(crate) fn colors_in(row: &str) -> [Color; 10] {
+    let mut names = row.split(' ');
     std::array::from_fn(|_| {
         names
             .next()
@@ -235,7 +240,11 @@ pub(crate) fn scheme_colors(scheme: usize) -> [Color; 10] {
 }
 
 pub(crate) fn colors_of(scheme: usize) -> ThemeColorScheme {
-    let [dark2, light2, a1, a2, a3, a4, a5, a6, link, visited] = scheme_colors(scheme);
+    colors_from(COLOR_SCHEMES[scheme].1)
+}
+
+pub(crate) fn colors_from(row: &str) -> ThemeColorScheme {
+    let [dark2, light2, a1, a2, a3, a4, a5, a6, link, visited] = colors_in(row);
     ThemeColorScheme {
         dark1: Color::BLACK,
         light1: Color::WHITE,
@@ -298,7 +307,7 @@ impl StyleSet {
             s.ppr.line_spacing = Some(LineSpacing::Auto(Line240(self.line)));
         });
         let align = self.centered.then_some(Alignment::Center);
-        for (n, id) in std::iter::once("Title").chain(LEVELS).enumerate() {
+        for (n, id) in std::iter::once("Title").chain(HEADINGS).enumerate() {
             change(id, &mut |s| {
                 let title = n == 0;
                 s.rpr.size = Some(HalfPt(self.sizes[n.min(3)]));
@@ -432,7 +441,7 @@ impl AppController {
         });
         // Text that has no font of its own follows the theme only if the styles say so.
         let mut styles = Vec::new();
-        for id in ["Normal", "Title"].into_iter().chain(LEVELS) {
+        for id in ["Normal", "Title"].into_iter().chain(HEADINGS) {
             if let Some(mut style) = self.doc.styles.styles.get(id).cloned() {
                 let slot = if id == "Normal" {
                     ThemeFontSlot::MinorAscii

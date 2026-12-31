@@ -9,14 +9,15 @@ use super::{FormData, FormKind};
 use crate::controller::{AppController, Modifiers, UiKey};
 use crate::form::{Form, Input, Key, Sample};
 
-fn layouts(group: usize) -> &'static [kata_model::graphic::LayoutEntry] {
-    DiagramLayout::ALL.get(group).map_or(&[], |g| g.1)
+fn layouts(group: usize) -> &'static [DiagramLayout] {
+    DiagramLayout::groups().get(group).map_or(&[], |g| &g.1)
 }
 
 fn chosen_layout(f: &Form) -> DiagramLayout {
     let list = layouts(f.chosen("group").unwrap_or(0));
     list.get(f.chosen("layout").unwrap_or(0))
-        .map_or_else(DiagramLayout::default, |e| e.0)
+        .copied()
+        .unwrap_or_default()
 }
 
 /// Number and start of the line the cursor is in.
@@ -29,9 +30,9 @@ fn line_at(text: &str, cursor: usize) -> (usize, usize) {
 impl AppController {
     pub(super) fn diagram_form() -> Form {
         let mut f = Form::new(FormKind::InsertDiagram, "Choose a SmartArt Graphic", 660.0);
-        let groups = DiagramLayout::ALL.map(|g| g.0);
+        let groups = DiagramLayout::groups().iter().map(|g| g.0);
         f.list("group", "Kind:", 3, 9, groups, Some(0));
-        let names: Vec<&str> = layouts(0).iter().map(|e| e.1).collect();
+        let names: Vec<&str> = layouts(0).iter().map(|l| l.name()).collect();
         f.list("layout", "Layout:", 4, 9, names, Some(0));
         f.add("sample", "Preview:", 5, Input::Preview(212.0));
         f.note("The text of the shapes comes next.");
@@ -41,7 +42,7 @@ impl AppController {
     pub(super) fn diagram_changed(f: &mut Form, key: Key) {
         if key == "group" {
             let names = layouts(f.chosen("group").unwrap_or(0)).iter();
-            let names = names.map(|e| e.1.to_string()).collect();
+            let names = names.map(|l| l.name().to_string()).collect();
             f.set_options("layout", names, Some(0));
         }
     }

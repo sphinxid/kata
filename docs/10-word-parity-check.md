@@ -2,8 +2,8 @@
 
 Which features of Word does Kata have? The list of 529 features follows the ribbon of Word. It was
 taken from the feature catalogue of [WordCraft](https://github.com/storytold/wordcraft) (MIT or
-Apache-2.0, commit 4967264), an open-source word processor written in Rust. The names of the features
-and the icons (`crates/kata-ui/assets/icons`) are from there, its code is not used.
+Apache-2.0, commit 4967264), an open-source word processor written in Rust. Only this list comes from
+there; the code and the icons of Kata are its own.
 
 The test `ribbon_buttons` has the names of the buttons Word shows on each tab and checks that Kata
 shows them too, each with an icon. Buttons for features with "no" below are left out.
@@ -18,13 +18,13 @@ numbers below are right.
 | File | 23 | 0 | 1 | 24 |
 | Quick Access | 5 | 0 | 0 | 5 |
 | Title Bar | 1 | 0 | 0 | 1 |
-| Home | 107 | 1 | 1 | 109 |
-| Insert | 43 | 5 | 5 | 53 |
+| Home | 108 | 0 | 1 | 109 |
+| Insert | 48 | 0 | 5 | 53 |
 | Draw | 10 | 0 | 1 | 11 |
-| Design | 8 | 1 | 1 | 10 |
-| Layout | 23 | 1 | 0 | 24 |
+| Design | 9 | 0 | 1 | 10 |
+| Layout | 24 | 0 | 0 | 24 |
 | References | 24 | 0 | 1 | 25 |
-| Mailings | 21 | 2 | 0 | 23 |
+| Mailings | 23 | 0 | 0 | 23 |
 | Review | 31 | 0 | 2 | 33 |
 | View | 26 | 1 | 2 | 29 |
 | Read Mode | 3 | 0 | 0 | 3 |
@@ -33,19 +33,21 @@ numbers below are right.
 | Table Layout | 33 | 0 | 0 | 33 |
 | Equation | 21 | 0 | 1 | 22 |
 | Outlining | 13 | 0 | 0 | 13 |
-| Picture Format | 12 | 2 | 0 | 14 |
-| Shape Format | 11 | 2 | 0 | 13 |
+| Picture Format | 14 | 0 | 0 | 14 |
+| Shape Format | 13 | 0 | 0 | 13 |
 | SmartArt Design | 7 | 0 | 0 | 7 |
 | Chart Design | 5 | 0 | 0 | 5 |
 | Header & Footer | 5 | 0 | 0 | 5 |
 | Editing | 41 | 0 | 0 | 41 |
-| Tools | 6 | 1 | 0 | 7 |
-| **All** | **498** | **16** | **15** | **529** |
+| Tools | 7 | 0 | 0 | 7 |
+| **All** | **513** | **1** | **15** | **529** |
 
 ## Not in the list
 
-- Kata opens PDF files as editable text. Drawings made of lines are left out, scanned pages come in as
+- Kata opens PDF files as editable text with their pictures and drawings. Scanned pages come in as
   pictures, and pages can break elsewhere.
+- `.doc` files of Word 6 to 2003 open with their formatting, tables, pictures and notes. Kata saves them
+  as `.docx`.
 - Known differences when showing or saving Word files are described in
   [03](03-document-model-and-ooxml.md) and [04](04-layout-and-rendering-engine.md).
 
@@ -179,7 +181,7 @@ numbers below are right.
 | Paragraph | Hanging Indent | yes | `Hanging Indent` |
 | Paragraph | Right-to-Left Text Direction | yes | `Right-to-Left Text Direction` |
 | Paragraph | Left-to-Right Text Direction | yes | `Left-to-Right Text Direction` |
-| Paragraph | Asian Typography | partly | `Paragraph Dialog...`, tab Asian Typography: kept in the file for Word; Kata breaks lines by the usual rules |
+| Paragraph | Asian Typography | yes | `Paragraph Dialog...`, tab Asian Typography |
 | Styles | Styles Gallery | yes | `Styles Gallery...` |
 | Styles | Normal | yes | `Apply Normal Style` |
 | Styles | Heading 1 | yes | `Apply Heading 1 Style` |
@@ -218,15 +220,15 @@ numbers below are right.
 | Tables | Insert Table | yes | `Insert table`, `Insert Table...` |
 | Tables | Draw Table | yes | `Draw Table` |
 | Tables | Convert Text to Table | yes | `Convert Text to Table` |
-| Tables | Excel Spreadsheet | partly | `Excel Spreadsheet...`: a sheet of plain cells typed in Kata; workbooks with formulas or formats open in the spreadsheet program |
+| Tables | Excel Spreadsheet | yes | `Excel Spreadsheet...`: a workbook with formulas, formats and several sheets; formulas with functions that Kata does not know keep their last result |
 | Tables | Quick Tables | yes | `Quick Tables...`: five of them |
 | Illustrations | Pictures | yes | `Insert Picture...` |
 | Illustrations | Online Pictures | no |  |
 | Illustrations | Shapes | yes | `Shapes...`, then drag on the page; `Draw Curve`, `Draw Freeform`, `Draw Scribble` |
-| Illustrations | Icons | partly | `Icons...`: 58 icons, without the online library |
+| Illustrations | Icons | yes | `Icons...`: 325 icons that come with Kata; the online library of Word is not used |
 | Illustrations | 3D Models | no |  |
-| Illustrations | SmartArt | partly | `SmartArt...`: the common layouts of each kind; other layouts of Word files are shown as saved |
-| Illustrations | Chart | partly | `Chart...`: column, bar, line, area, pie, doughnut, scatter, bubble and radar; other kinds stay in the file but are not shown |
+| Illustrations | SmartArt | yes | `SmartArt...`: 151 layouts; the pictures in a file from Word whose layout is unknown are shown as saved |
+| Illustrations | Chart | yes | `Chart...`: all kinds except maps, which need data from the internet |
 | Illustrations | Screenshot | yes | `Screenshot`: the whole screen or a part of it |
 | Illustrations | Drawing Canvas | yes | `New Drawing Canvas` |
 | Add-ins | Get Add-ins | no |  |
@@ -255,7 +257,7 @@ numbers below are right.
 | Text | Field | yes | `Field...`: 41 fields with their options; Alt+F9 shows the codes |
 | Text | WordArt | yes | `WordArt...` |
 | Text | Drop Cap | yes | `Drop Cap...` |
-| Text | Signature Line | partly | `Signature Line...`: the line and its details; signing with a certificate is missing |
+| Text | Signature Line | yes | `Signature Line...`, `Sign This Document...`, `View Signatures...`; signs with a certificate from a file or one made in Kata, and does not check who issued it |
 | Text | Date & Time | yes | `Date and Time Formats...`: 17 formats, also updating by itself |
 | Text | Object | yes | `Object...`: any file, opened in its own program; also `Text from File...` |
 | Text | Text from File | yes | `Text from File...` |
@@ -286,7 +288,7 @@ numbers below are right.
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Document Formatting | Themes | partly | `Office Blue`, `Classic Serif`, `Modern Slate`, `Warm Editorial` |
+| Document Formatting | Themes | yes | `Themes...`: 32 themes, and theme files (.thmx) can be opened and saved |
 | Document Formatting | Style Set | yes | `Style Sets...`: ten |
 | Document Formatting | Colors | yes | `Theme Colors...` |
 | Document Formatting | Fonts | yes | `Theme Fonts...` |
@@ -314,7 +316,7 @@ numbers below are right.
 | Page Setup | Vertical Alignment | yes | `Page Setup...`, tab Layout |
 | Page Setup | Document Grid | yes | `Page Setup...`, tab Document Grid |
 | Page Setup | Section Direction | yes | `Page Setup...`, tab Layout |
-| Page Setup | Text Direction | partly | `Text Direction: Vertical`: kept in the file for Word; Kata shows the lines horizontally |
+| Page Setup | Text Direction | yes | `Text Direction: Vertical`, `Text Direction: Rotate All Text 90°`, `Text Direction: Rotate All Text 270°`, `Text Direction: Rotate Asian Characters 270°` |
 | Paragraph | Indent | yes | In the paragraph dialog and on the ruler |
 | Paragraph | Spacing | yes | `Space before:`, `Space after:` |
 | Arrange | Position | yes | `Position on Page...` |
@@ -362,8 +364,8 @@ numbers below are right.
 |---|---|---|---|
 | Create | Envelopes | yes | `Envelopes...` |
 | Create | Labels | yes | `Labels...` |
-| Start Mail Merge | Start Mail Merge | partly | `Start Mail Merge: Letters`, envelopes, labels, directory; no e-mail messages and no wizard |
-| Start Mail Merge | Select Recipients | partly | `Select Recipients: Use an Existing List...` (Excel, CSV, Word, web page), `Select Recipients: Type a New List...`; no Outlook contacts |
+| Start Mail Merge | Start Mail Merge | yes | `Start Mail Merge: Letters`, `Start Mail Merge: E-mail Messages`, envelopes, labels, directory, `Step-by-Step Mail Merge Wizard...`; e-mail goes through a mail server (`Mail Account...`) or into message files |
+| Start Mail Merge | Select Recipients | yes | `Select Recipients: Use an Existing List...` (Excel, CSV, Word, web page), `Select Recipients: Type a New List...`, `Select Recipients: Choose from Outlook Contacts...` (the file that Outlook exports) |
 | Start Mail Merge | Edit Recipient List | yes | `Edit Recipient List...` |
 | Start Mail Merge | Filter Recipients | yes | `Edit Recipient List...`, Filter |
 | Start Mail Merge | Sort Recipients | yes | `Edit Recipient List...`, Sort or a click on a column |
@@ -389,7 +391,7 @@ numbers below are right.
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
 | Proofing | Spelling & Grammar | yes | `Spelling and Grammar...`: uses the Hunspell dictionaries of the computer, and rules for common mistakes |
-| Proofing | Thesaurus | yes | `Thesaurus...`: the thesaurus files of the computer, else a small English list |
+| Proofing | Thesaurus | yes | `Thesaurus...`: the thesaurus files of the computer, else the English WordNet that is part of Kata |
 | Proofing | Word Count | yes | `Word Count & Statistics` |
 | Speech | Read Aloud | yes | `Read Aloud (on/off)`, with the speech program of the system |
 | Accessibility | Check Accessibility | yes | `Check Accessibility` |
@@ -580,15 +582,15 @@ numbers below are right.
 
 | Group | Feature | Kata | Where, or what is missing |
 |---|---|---|---|
-| Adjust | Remove Background | partly | `Remove or Restore Background` finds the background itself; areas cannot be marked by hand |
+| Adjust | Remove Background | yes | `Remove Background`: finds the background; lines drawn by hand keep or remove areas |
 | Adjust | Corrections | yes | `Picture Corrections...` |
 | Adjust | Color | yes | `Picture Color...` |
-| Adjust | Artistic Effects | partly | `Artistic Effects...`: 13 of 22 |
+| Adjust | Artistic Effects | yes | `Artistic Effects...`: all 22 |
 | Adjust | Transparency | yes | `Picture Transparency...` |
 | Adjust | Compress Pictures | yes | `Compress Pictures...` |
 | Adjust | Change Picture | yes | `Change Picture...` |
 | Adjust | Reset Picture | yes | `Reset Picture Look`, `Reset Picture` |
-| Picture Styles | Picture Styles | yes | `Picture Styles...` |
+| Picture Styles | Picture Styles | yes | `Picture Styles...`, `Picture Layout...` |
 | Picture Styles | Picture Border | yes | `Picture Border...` |
 | Accessibility | Alt Text | yes | `Alt Text...` |
 | Size | Crop | yes | `Crop by Dragging`, `Crop to Shape...`, `Crop...` with numbers |
@@ -601,10 +603,10 @@ numbers below are right.
 |---|---|---|---|
 | Accessibility | Alt Text | yes | `Alt Text...` |
 | Shape Styles | Shape Fill | yes | `Shape Fill...`, `Fill with Picture...` |
-| Shape Styles | Shape Fill Gradient | partly | `Shape Fill...`: ready-made gradients; stops cannot be edited |
+| Shape Styles | Shape Fill Gradient | yes | `Gradient Fill...`: ready-made ones and own stops, direction and angle |
 | Shape Styles | Format Shape Pane | yes | `Format Shape...` |
 | Shape Styles | Shape Outline | yes | `Shape Outline...` |
-| Shape Styles | Shape Effects | partly | `Shape Effects...`: shadow, reflection, glow, soft edges; no bevel and 3-D rotation |
+| Shape Styles | Shape Effects | yes | `Shape Effects...`: shadow, reflection, glow, soft edges, bevel, 3-D rotation |
 | WordArt Styles | WordArt Quick Styles | yes | `Text Effects...` |
 | WordArt Styles | Text Fill | yes | `Text Fill...` |
 | WordArt Styles | Text Outline | yes | `Text Outline...` |
@@ -697,7 +699,7 @@ numbers below are right.
 |---|---|---|---|
 | Proofing | AutoCorrect Options | yes | `AutoCorrect Options...` |
 | Proofing | Set Proofing Language | yes | `Set Proofing Language...` |
-| Customize | Customize Ribbon | partly | `Customize Ribbon...`: hide, move and add tabs; new groups only in own tabs |
+| Customize | Customize Ribbon | yes | `Customize Ribbon...`: hide, move, rename and add tabs, groups and commands |
 | Customize | Customize Keyboard | yes | `Customize Keyboard...` |
 | Protection | Encrypt with Password | yes | `Encrypt with Password...` |
 | Templates | Templates and Add-ins | yes | `Document Template...` |

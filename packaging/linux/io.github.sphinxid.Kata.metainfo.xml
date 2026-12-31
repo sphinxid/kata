@@ -19,6 +19,7 @@
     <binary>kata-mcp</binary>
   </provides>
   <releases>
+    <release version="0.1.2" date="2026-12-31"/>
     <release version="0.1.1" date="2026-12-30"/>
   </releases>
 </component>

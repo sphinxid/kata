@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod doc_legacy;
 pub mod html;
+mod mail;
 pub mod markdown;
 pub mod odt;
 pub mod pdf;
@@ -22,11 +23,20 @@ pub use clipboard::{
     ClipboardBundle, PasteMode, close_system_clipboard, read_system_clipboard, selected_text,
     write_system_clipboard,
 };
-pub use doc_legacy::{build_minimal_legacy_doc_bytes, import_legacy_doc_bytes};
+pub use doc_legacy::{
+    build_minimal_legacy_doc_bytes, import_legacy_doc_bytes, import_legacy_doc_with_password,
+};
 pub use html::{export_html, import_html, import_html_near};
 pub use kata_ooxml::atomic_write_file as write_whole_file;
-pub use kata_ooxml::ole::{embed_file, embed_sheet};
-pub use kata_ooxml::{hash_editing_password, is_editing_password};
+pub use kata_ooxml::ole::{embed_book, embed_file, embed_sheet};
+pub use kata_ooxml::sign;
+pub use kata_ooxml::workbook::{read_book, write_book};
+pub use kata_ooxml::{
+    hash_editing_password, is_editing_password, read_theme_bytes, write_theme_bytes,
+};
+pub use mail::{
+    MailAccount, MailBody, MailSecurity, check_account, mail_addresses, mail_message, send_mail,
+};
 pub use markdown::{export_markdown, import_markdown, import_markdown_near};
 pub use odt::{export_odt_bytes, import_odt_bytes};
 pub use pdf::{export_pdf_bytes, export_pdf_file};
@@ -133,7 +143,7 @@ pub fn open_with_notices(
     };
     let doc = match extension.as_str() {
         "pdf" => return Err(IoError::Format("this is not a PDF file".into())),
-        "doc" => import_legacy_doc_bytes(&bytes)?,
+        "doc" => import_legacy_doc_with_password(&bytes, password)?,
         "dotx" => kata_ooxml::open_dotx_as_new_document(&bytes)?,
         "odt" => import_odt_bytes(&bytes)?,
         "rtf" => import_rtf(&decode_text(&bytes)),

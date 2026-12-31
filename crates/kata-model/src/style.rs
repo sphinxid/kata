@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::asian::AsianRules;
 use crate::typography::Typography;
 use kata_primitives::{Color, EighthPt, HalfPt, Line240, Twip};
 use serde::{Deserialize, Serialize};
@@ -660,12 +661,7 @@ impl ResolvedRunProps {
     /// Whether the letters are drawn as outlines and not simply as text.
     #[must_use]
     pub fn needs_outlines(&self) -> bool {
-        self.effects.is_some()
-            || self.scale != 100
-            || self.emboss
-            || self.engrave
-            || self.outline
-            || self.shadow
+        self.effects.is_some() || self.emboss || self.engrave || self.outline || self.shadow
     }
 }
 
@@ -923,6 +919,8 @@ pub struct ResolvedParagraphProps {
     pub no_hyphenation: bool,
     #[serde(default)]
     pub drop_cap: Option<DropCap>,
+    #[serde(default)]
+    pub asian: AsianRules,
 }
 
 impl Default for ResolvedParagraphProps {
@@ -949,6 +947,7 @@ impl Default for ResolvedParagraphProps {
             list_ref: None,
             no_line_numbers: false,
             no_hyphenation: false,
+            asian: AsianRules::default(),
             drop_cap: None,
         }
     }
@@ -1023,6 +1022,7 @@ impl ResolvedParagraphProps {
         if layer.drop_cap.is_some() {
             self.drop_cap = layer.drop_cap;
         }
+        self.asian.apply(&layer.extras);
         if let Some(lr) = layer.list_ref {
             // Zero takes away the list of a style.
             self.list_ref = Some(lr).filter(|l| l.num_id != 0);

@@ -10,13 +10,14 @@ use crate::commands::{Prompt, WordCommand as C};
 use crate::controller::{AppController, FormatPainterState, RibbonCommand, UiTheme, ViewMode};
 use crate::forms::{FormKind, Target};
 use crate::gallery::Gallery;
-use crate::gallery::menus::{Menu, THEMES};
+use crate::gallery::menus::Menu;
 use crate::mailing::{MailCommand as Mail, Step};
 use crate::object_change::Change;
 use crate::overlays::ModalDialogKind;
 use crate::page_view::{PageFlow, ViewCommand};
 use crate::paint::Paint;
 use crate::side_panes::SidePane;
+use crate::themes::THEMES;
 use crate::widgets::{ActivePopover, BorderPreset, InlineModalKind, UiRect, WidgetAction};
 use crate::workspace::WindowCommand;
 
@@ -635,7 +636,7 @@ pub(super) fn design(ctrl: &AppController) -> Vec<Group<'_>> {
         group(
             "Document Formatting",
             vec![
-                Part::Large(menu("themes", "Themes", Gallery::Menu(Menu::Themes), "")),
+                Part::Large(menu("themes", "Themes", Gallery::Themes, "")),
                 Part::Free([0.0, 4.0 * THEME_CARD, THEME_CARD], theme_cards()),
                 Part::Large(menu(
                     "styles",
@@ -704,7 +705,7 @@ const THEME_CARD: f32 = 102.0;
 fn theme_cards<'a>() -> Draw<'a> {
     Box::new(|p: &mut Paint<'_>, place: UiRect| {
         let room = (place.w / THEME_CARD) as usize;
-        for (n, (name, label, [r, g, b])) in THEMES.into_iter().take(room).enumerate() {
+        for (n, ready) in THEMES.iter().take(room).enumerate() {
             let x = place.x + THEME_CARD * n as f32;
             let card = UiRect::new(x, place.y + 1.0, THEME_CARD - 6.0, 64.0);
             let back = if p.over(card) {
@@ -714,12 +715,16 @@ fn theme_cards<'a>() -> Draw<'a> {
             };
             p.fill(card, 4.0, back);
             p.outline(card, 4.0, 1.0, p.pal.divider);
-            let bar = UiRect::new(card.x + 8.0, card.y + 8.0, card.w - 16.0, 12.0);
-            p.fill(bar, 0.0, Color::rgb(r, g, b));
+            let [_, _, colors @ .., _, _] = crate::design::colors_in(ready.colors);
+            let wide = (card.w - 16.0) / 6.0;
+            for (k, color) in colors.into_iter().enumerate() {
+                let bar = UiRect::new(card.x + 8.0 + wide * k as f32, card.y + 8.0, wide, 12.0);
+                p.fill(bar, 0.0, color);
+            }
             let (text, muted) = (p.pal.text, p.pal.text_muted);
-            p.write((card.x + 8.0, card.y + 38.0), 11.0, true, text, label);
+            p.write((card.x + 8.0, card.y + 38.0), 11.0, true, text, ready.name);
             p.write((card.x + 8.0, card.y + 52.0), 9.5, false, muted, "Aa Bb Cc");
-            p.hit(card, WidgetAction::ApplyDesignTheme(name), label);
+            p.hit(card, WidgetAction::ApplyDesignTheme(ready.name), ready.name);
         }
     })
 }
@@ -751,6 +756,12 @@ pub(super) fn layout(ctrl: &AppController) -> Vec<Group<'_>> {
         group(
             "Page Setup",
             vec![
+                Part::Large(menu(
+                    "textDirection",
+                    "Text Direction",
+                    Gallery::Menu(Menu::PageText),
+                    "of the pages: across, down or up",
+                )),
                 Part::Large(menu("margins", "Margins", Gallery::Menu(Menu::Margins), "")),
                 Part::Large(menu(
                     "orientation",

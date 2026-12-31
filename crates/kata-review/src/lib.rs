@@ -6,12 +6,14 @@ pub mod fields;
 mod formula;
 pub mod grammar;
 mod hunspell;
+mod known;
 pub mod merge;
 pub mod search;
 pub mod spellcheck;
 pub mod thesaurus;
 
-use kata_model::{Block, Document, RevisionKind};
+use kata_model::{Block, Document, Paragraph, RevisionKind};
+pub use known::KnownText;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -21,13 +23,14 @@ pub use fields::{
 };
 pub use grammar::{GrammarIssue, GrammarRule, check_grammar};
 pub use merge::{
-    ADDRESS_FORMAT, Merged, Question, check_merge, merge_document, merge_questions, preview_merge,
+    ADDRESS_FORMAT, Merged, Question, check_merge, merge_apart, merge_document, merge_questions,
+    preview_merge,
 };
 pub use search::{
     FindOptions, SearchMatch, find_all_with_options, replace_all, word_wildcard_to_regex,
 };
 pub use spellcheck::{SpellChecker, SpellIssue};
-pub use thesaurus::{Meaning, synonyms};
+pub use thesaurus::{Meaning, has_thesaurus, synonyms};
 
 #[derive(Debug, Error)]
 pub enum ReviewError {
@@ -52,57 +55,73 @@ pub fn compute_stats(doc: &Document) -> DocumentStats {
 }
 
 pub fn compute_stats_with_options(doc: &Document, include_footnotes: bool) -> DocumentStats {
+    compute_stats_known(doc, include_footnotes, &mut known::ByParagraph::default())
+}
+
+fn compute_stats_known(
+    doc: &Document,
+    include_footnotes: bool,
+    known: &mut known::ByParagraph<DocumentStats>,
+) -> DocumentStats {
     let mut stats = DocumentStats::default();
-    for sec in &doc.sections {
-        for blk in &sec.blocks {
-            accumulate_block_stats(doc, *blk, &mut stats);
-        }
+    for blk in doc.sections.iter().flat_map(|s| &s.blocks) {
+        accumulate_block_stats(doc, *blk, &mut stats, known);
     }
     if include_footnotes {
         for note in doc.footnotes.values().chain(doc.endnotes.values()) {
             for blk in &note.blocks {
-                accumulate_block_stats(doc, *blk, &mut stats);
+                accumulate_block_stats(doc, *blk, &mut stats, known);
             }
         }
     }
     stats
 }
 
-fn accumulate_block_stats(doc: &Document, blk: Block, stats: &mut DocumentStats) {
+fn accumulate_block_stats(
+    doc: &Document,
+    blk: Block,
+    stats: &mut DocumentStats,
+    known: &mut known::ByParagraph<DocumentStats>,
+) {
     match blk {
         Block::Paragraph(pid) => {
-            if let Some(p) = doc.paragraph(pid) {
-                stats.paragraphs += 1;
-                // Exclude tracked deletions (`RevisionKind::Delete`) from word count (`TC-REV-007`)
-                let mut visible = String::new();
-                for run in &p.runs {
-                    if run
-                        .revision
-                        .as_ref()
-                        .is_some_and(|r| r.kind == RevisionKind::Delete)
-                    {
-                        continue;
-                    }
-                    if let Some(t) = run.content.as_text() {
-                        visible.push_str(t);
-                    }
-                }
-                stats.chars_with_spaces += visible.chars().count();
-                stats.chars_no_spaces += visible.chars().filter(|c| !c.is_whitespace()).count();
-                stats.words += count_words_word_style(&visible);
+            if let Some(p) = doc.paragraphs.shared(&pid) {
+                let own = known.of(p, paragraph_stats);
+                stats.paragraphs += own.paragraphs;
+                stats.words += own.words;
+                stats.chars_with_spaces += own.chars_with_spaces;
+                stats.chars_no_spaces += own.chars_no_spaces;
             }
         }
         Block::Table(tid) => {
             if let Some(tbl) = doc.tables.get(&tid) {
-                for row in &tbl.rows {
-                    for cell in &row.cells {
-                        for cblk in &cell.blocks {
-                            accumulate_block_stats(doc, *cblk, stats);
-                        }
+                for cell in tbl.rows.iter().flat_map(|r| &r.cells) {
+                    for cblk in &cell.blocks {
+                        accumulate_block_stats(doc, *cblk, stats, known);
                     }
                 }
             }
         }
+    }
+}
+
+fn paragraph_stats(p: &Paragraph) -> DocumentStats {
+    let mut visible = String::new();
+    for run in &p.runs {
+        // Tracked deletions are not counted (`TC-REV-007`)
+        let revision = run.revision.as_ref();
+        if revision.is_some_and(|r| r.kind == RevisionKind::Delete) {
+            continue;
+        }
+        if let Some(t) = run.content.as_text() {
+            visible.push_str(t);
+        }
+    }
+    DocumentStats {
+        paragraphs: 1,
+        words: count_words_word_style(&visible),
+        chars_with_spaces: visible.chars().count(),
+        chars_no_spaces: visible.chars().filter(|c| !c.is_whitespace()).count(),
     }
 }
 

@@ -1,7 +1,6 @@
 //! Changes to pixels that cannot be left to drawing: artistic effects, sharpness, saturation,
 //! warmth, removing the background and making pictures smaller.
 
-use std::collections::VecDeque;
 use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -12,12 +11,12 @@ use kata_layout::{ArtisticEffect, PictureSource};
 use crate::picture::PictureError;
 
 /// Three colours and opacity, from `0.0` to `1.0`.
-type Pixel = [f32; 4];
+pub(crate) type Pixel = [f32; 4];
 
-struct Canvas {
-    w: usize,
-    h: usize,
-    pixels: Vec<Pixel>,
+pub(crate) struct Canvas {
+    pub w: usize,
+    pub h: usize,
+    pub pixels: Vec<Pixel>,
 }
 
 fn light(p: Pixel) -> f32 {
@@ -37,7 +36,7 @@ fn noise(x: usize, y: usize) -> f32 {
 }
 
 impl Canvas {
-    fn new(image: &RgbaImage) -> Self {
+    pub fn new(image: &RgbaImage) -> Self {
         let pixels = image.pixels();
         Self {
             w: image.width() as usize,
@@ -46,14 +45,14 @@ impl Canvas {
         }
     }
 
-    fn image(&self) -> RgbaImage {
+    pub fn image(&self) -> RgbaImage {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let bytes = self.pixels.iter().flat_map(|p| p.map(byte)).collect();
         RgbaImage::from_raw(self.w as u32, self.h as u32, bytes).unwrap_or_default()
     }
 
     /// The pixel there, or the nearest one at the edge.
-    fn at(&self, x: isize, y: isize) -> Pixel {
+    pub fn at(&self, x: isize, y: isize) -> Pixel {
         let x = x.clamp(0, self.w as isize - 1) as usize;
         let y = y.clamp(0, self.h as isize - 1) as usize;
         self.pixels[y * self.w + x]
@@ -72,7 +71,7 @@ impl Canvas {
     }
 
     /// Three box blurs, which look like a round one. The time does not depend on the radius.
-    fn blurred(&self, radius: usize) -> Self {
+    pub fn blurred(&self, radius: usize) -> Self {
         let mut out = Self {
             pixels: self.pixels.clone(),
             ..*self
@@ -248,6 +247,164 @@ fn artistic(c: &Canvas, effect: ArtisticEffect) -> Canvas {
             let soft = c.blurred((unit * 2.0) as usize);
             soft.map(|_, _, p| p.map(|v| (v * 4.0).round() / 4.0))
         }
+        E::Marker
+        | E::PencilGrayscale
+        | E::PaintBrush
+        | E::GlowDiffused
+        | E::Cement
+        | E::Texturizer
+        | E::CrisscrossEtching
+        | E::PastelsSmooth
+        | E::PlasticWrap => surfaces(c, effect, unit),
+    }
+}
+
+/// Noise without sharp corners, for spots of about `size` pixels.
+fn clouds(x: f32, y: f32, size: f32) -> f32 {
+    let (x, y) = (x / size, y / size);
+    let (left, top) = (x.floor(), y.floor());
+    let soft = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (tx, ty) = (soft(x - left), soft(y - top));
+    // Places left of the picture count as well.
+    let at = |dx: f32, dy: f32| {
+        let place = |v: f32| (v as i32).wrapping_add(4_096) as usize;
+        noise(place(left + dx), place(top + dy))
+    };
+    let (upper, lower) = (
+        at(0.0, 0.0) + (at(1.0, 0.0) - at(0.0, 0.0)) * tx,
+        at(0.0, 1.0) + (at(1.0, 1.0) - at(0.0, 1.0)) * tx,
+    );
+    upper + (lower - upper) * ty
+}
+
+/// Fine lines of a pen in one direction, from 0 to 1. `long` is how long a line is.
+fn strokes(x: usize, y: usize, slope: f32, wide: f32, long: f32) -> f32 {
+    let (x, y) = (x as f32, y as f32);
+    let (along, across) = (x + y * slope, y - x * slope);
+    // Much finer across than along
+    clouds(along / long * wide, across, wide)
+}
+
+/// Effects like a material or a tool on paper.
+fn surfaces(c: &Canvas, effect: ArtisticEffect, unit: f32) -> Canvas {
+    use ArtisticEffect as E;
+    let grey = |v: f32| [v, v, v, 1.0];
+    match effect {
+        E::Marker => {
+            // Felt tips have few colours and leave the paper white where it is light.
+            let soft = c.painted((unit * 2.0).clamp(2.0, 5.0) as isize);
+            soft.map(|x, y, p| {
+                let line = strokes(x, y, -0.6, unit * 2.2, 14.0);
+                let ink = p.map(|v| (v * 1.15 - 0.05).clamp(0.0, 1.0));
+                let bare = ((light(p) - 0.45) * 1.6 + (line - 0.5) * 1.4).clamp(0.0, 0.85);
+                mix(ink.map(|v| v * 0.95), [0.98, 0.98, 0.97, 1.0], bare)
+            })
+        }
+        E::PencilGrayscale => {
+            let edges = c.blurred(unit as usize).edges();
+            c.map(|x, y, p| {
+                let line = strokes(x, y, -0.8, unit * 1.2, 16.0);
+                let dark = 1.0 - light(p);
+                let shade = (dark * 0.9 + (line - 0.5) * 0.55 * (dark + 0.25)).clamp(0.0, 0.9);
+                let edge = (edges[y * c.w + x] * 0.7).min(0.6);
+                grey((0.97 - shade).min(0.97 - edge).max(0.06))
+            })
+        }
+        E::PaintBrush => {
+            let painted = c.painted((unit * 4.0).clamp(4.0, 9.0) as isize);
+            // The hairs of the brush follow the shapes in the picture.
+            let soft = painted.blurred((unit * 2.0) as usize);
+            painted.map(|x, y, p| {
+                let (ix, iy) = (x as isize, y as isize);
+                let step = unit as isize + 1;
+                let dx = light(soft.at(ix + step, iy)) - light(soft.at(ix - step, iy));
+                let dy = light(soft.at(ix, iy + step)) - light(soft.at(ix, iy - step));
+                let slope = if dx.hypot(dy) < 0.02 {
+                    0.3
+                } else {
+                    (-dx / if dy.abs() < 0.01 { 0.01 } else { dy }).clamp(-2.0, 2.0)
+                };
+                let slope = (slope * 2.0).round() / 2.0;
+                let hair = strokes(x, y, slope, unit * 1.3, 12.0) - 0.5;
+                p.map(|v| v * (1.0 + hair * 0.35))
+            })
+        }
+        E::GlowDiffused => {
+            let soft = c.blurred((unit * 5.0) as usize);
+            c.map(|x, y, p| {
+                let s = soft.pixels[y * c.w + x];
+                let grain = (noise(x, y) - 0.5) * 0.06;
+                // Both lights together, as if two slides were shown at once
+                std::array::from_fn(|i| 1.0 - (1.0 - p[i] * 0.85) * (1.0 - s[i] * 0.6) + grain)
+            })
+        }
+        E::Cement => {
+            let soft = c.painted((unit * 1.5).clamp(2.0, 4.0) as isize);
+            let height = |x: usize, y: usize| {
+                let (x, y) = (x as f32, y as f32);
+                clouds(x, y, unit * 2.0) + clouds(x, y, unit * 6.0) * 0.8
+            };
+            soft.map(|x, y, p| {
+                let slope = height(x + 1, y + 1) - height(x, y);
+                let dull = mix(p, grey(light(p)), 0.35);
+                let pit = if height(x, y) < 0.45 { 0.82 } else { 1.0 };
+                dull.map(|v| (v * 0.85 + 0.08) * (1.0 + slope * 0.9 / unit.sqrt()) * pit)
+            })
+        }
+        E::Texturizer => {
+            let period = (unit * 2.4).max(3.0);
+            c.map(|x, y, p| {
+                let turn = |v: usize| v as f32 / period * std::f32::consts::PI;
+                let (a, b) = (turn(x).sin(), turn(y).sin());
+                // Threads go over and under each other.
+                let over = (x as f32 / period) as i32 + (y as f32 / period) as i32;
+                let thread = if over % 2 == 0 { a.abs() } else { b.abs() };
+                p.map(|v| v * (0.8 + thread * 0.3) + 0.01)
+            })
+        }
+        E::CrisscrossEtching => {
+            let lines = [1.0, -1.0, 0.35, -0.35];
+            c.map(|x, y, p| {
+                let dark = 1.0 - light(p);
+                let mut ink: f32 = 0.0;
+                for (n, slope) in lines.into_iter().enumerate() {
+                    // More directions of lines the darker it is
+                    let level = 0.12 + n as f32 * 0.2;
+                    if dark > level {
+                        let line = strokes(x, y, slope, unit * 1.1, 20.0);
+                        let share = ((dark - level) * 0.7).min(0.3);
+                        ink = ink.max(((line + share - 0.72) * 5.0).clamp(0.0, 1.0));
+                    }
+                }
+                let paper = p.map(|v| v * 0.45 + 0.55);
+                mix(paper, p.map(|v| v * 0.4), ink * 0.85)
+            })
+        }
+        E::PastelsSmooth => {
+            let painted = c.painted((unit * 3.0).clamp(3.0, 7.0) as isize);
+            painted.map(|x, y, p| {
+                let chalk = strokes(x, y, -1.0, unit * 1.4, 8.0) - 0.5;
+                let v = light(p);
+                std::array::from_fn(|i| (v + (p[i] - v) * 1.25) * 0.88 + 0.1 + chalk * 0.12)
+            })
+        }
+        _ => {
+            // Plastic Wrap: folds shine where the light comes from the upper left.
+            let soft = c.blurred((unit * 2.5) as usize);
+            let far = (unit * 1.5).max(1.0) as isize;
+            c.map(|x, y, p| {
+                let (x, y) = (x as isize, y as isize);
+                let fold = light(soft.at(x + far, y + far)) - light(soft.at(x - far, y - far));
+                // Long folds that run down from the left
+                let wave = |far: f32| {
+                    let (x, y) = (x as f32 + far, y as f32 + far);
+                    clouds(x + y * 0.8, (y - x * 0.7) * 0.25, unit * 16.0)
+                };
+                let bent = (wave(unit * 1.5) - wave(-unit * 1.5)) * 2.2;
+                let shine = (fold * 3.0 + bent.powi(3) * 2.5 + bent * 0.25).clamp(-0.35, 0.8);
+                p.map(|v| v * 0.92 + shine.max(0.0) * (1.0 - v) + shine.min(0.0) * v)
+            })
+        }
     }
 }
 
@@ -279,79 +436,6 @@ fn warmth(kelvin: u16) -> [f32; 3] {
     std::array::from_fn(|i| lamp[i] / day[i])
 }
 
-/// Makes the background see-through: everything like the colours at the edges that can be reached
-/// from there.
-fn without_background(c: &mut Canvas) {
-    let (w, h) = (c.w, c.h);
-    let smooth = c.blurred(1);
-    let difference = |a: Pixel, b: Pixel| {
-        let d = |i: usize| (a[i] - b[i]) * (a[i] - b[i]);
-        (d(0) + d(1) + d(2)).sqrt()
-    };
-    // The few colours that make up most of the edge
-    let edge = (0..w)
-        .flat_map(|x| [(x, 0), (x, h - 1)])
-        .chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
-    let mut colors: Vec<(Pixel, usize)> = Vec::new();
-    let mut length = 0;
-    for (x, y) in edge.clone() {
-        let p = smooth.pixels[y * w + x];
-        length += 1;
-        if let Some((_, count)) = colors.iter_mut().find(|(c, _)| difference(*c, p) < 0.12) {
-            *count += 1;
-        } else if colors.len() < 64 {
-            colors.push((p, 1));
-        }
-    }
-    colors.retain(|(_, count)| *count * 12 > length);
-    let like = |p: Pixel, reach: f32| colors.iter().any(|(c, _)| difference(*c, p) < reach);
-
-    let mut gone = vec![false; w * h];
-    let mut queue: VecDeque<usize> = VecDeque::new();
-    for (x, y) in edge {
-        let i = y * w + x;
-        if !gone[i] && like(smooth.pixels[i], 0.16) {
-            gone[i] = true;
-            queue.push_back(i);
-        }
-    }
-    while let Some(i) = queue.pop_front() {
-        let (x, y) = (i % w, i / w);
-        let here = smooth.pixels[i];
-        for (nx, ny) in [
-            (x.wrapping_sub(1), y),
-            (x + 1, y),
-            (x, y.wrapping_sub(1)),
-            (x, y + 1),
-        ] {
-            if nx >= w || ny >= h {
-                continue;
-            }
-            let n = ny * w + nx;
-            let p = smooth.pixels[n];
-            // Slow changes such as a sky are followed, but not far from the first colour.
-            if !gone[n] && (like(p, 0.16) || (difference(here, p) < 0.02 && like(p, 0.35))) {
-                gone[n] = true;
-                queue.push_back(n);
-            }
-        }
-    }
-    // Soft edges look better than a staircase.
-    let mask = Canvas {
-        w,
-        h,
-        pixels: gone
-            .iter()
-            .map(|g| [if *g { 0.0 } else { 1.0 }; 4])
-            .collect(),
-    }
-    .blurred(1);
-    for (i, p) in c.pixels.iter_mut().enumerate() {
-        let kept = ((mask.pixels[i][0] - 0.4) / 0.6).clamp(0.0, 1.0);
-        p[3] *= if gone[i] { 0.0 } else { kept };
-    }
-}
-
 fn png(image: &RgbaImage) -> Result<Vec<u8>, PictureError> {
     let mut out = Vec::new();
     image
@@ -369,7 +453,7 @@ pub fn apply_effects(original: &[u8], source: &PictureSource) -> Result<Vec<u8>,
         return Err(PictureError::Unsupported);
     }
     if source.no_background {
-        without_background(&mut c);
+        crate::background::remove(&mut c, &source.marks);
     }
     if source.saturation != 1000 || source.warmth != 6500 {
         let saturation = f32::from(source.saturation) / 1000.0;
@@ -449,6 +533,14 @@ mod tests {
         edit(&mut source);
         let out = apply_effects(&disc(), &source).unwrap();
         image::load_from_memory(&out).unwrap().to_rgba8()
+    }
+
+    #[test]
+    fn effects_have_one_number_each() {
+        let mut numbers = ArtisticEffect::ALL.map(|(e, _)| e as usize).to_vec();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..22).collect::<Vec<_>>());
+        assert_eq!(ArtisticEffect::GlowEdges as usize, 12, "as in older files");
     }
 
     #[test]

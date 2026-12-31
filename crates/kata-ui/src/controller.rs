@@ -11,7 +11,7 @@ use kata_model::{
 };
 use kata_primitives::{Line240, NodeId, PointTwip, Twip};
 use kata_render::{CpuPageRenderer, Frame, PagePlace, RgbaImage};
-use kata_review::{DocumentStats, SearchMatch, SpellChecker, SpellIssue, compute_stats};
+use kata_review::{DocumentStats, KnownText, SearchMatch, SpellChecker, SpellIssue};
 use taffy::prelude::*;
 
 use crate::file_panel::{BrowserRequest, FileBrowserState};
@@ -60,6 +60,7 @@ pub enum RibbonTab {
     ChartDesign,
     SmartArtDesign,
     PictureFormat,
+    BackgroundRemoval,
     ShapeFormat,
     HeaderFooter,
     Equation,
@@ -106,6 +107,8 @@ pub enum ViewMode {
 pub enum DragMode {
     /// Selecting in an equation
     Equation,
+    /// Choosing cells of a sheet in a dialog
+    Cells,
     #[default]
     None,
     /// In the "Colors" dialog
@@ -142,6 +145,8 @@ pub enum DragMode {
     TableTool,
     /// Moving a yellow handle of a shape.
     ShapeHandle,
+    /// Marking what belongs to the background of a picture.
+    Background,
     /// Using a pen, the eraser or the lasso.
     Ink,
     /// Drawing the outline of a new shape.
@@ -352,6 +357,8 @@ pub struct AppController {
     /// Nothing but pages shows.
     pub full_screen: bool,
     pub stats: DocumentStats,
+    /// Counts and misspelled words of the paragraphs that did not change.
+    pub(crate) known_text: KnownText,
     pub dirty_since_save: bool,
     /// Table as it was before the running border drag.
     pub(crate) table_before_drag: Option<Table>,
@@ -386,6 +393,8 @@ pub struct AppController {
     pub(crate) click_into: Option<u32>,
     /// Whether the handles of the selected picture move the edges of its visible part.
     pub cropping: bool,
+    /// Choosing what belongs to the background of a picture.
+    pub background: Option<crate::background_tool::BackgroundTool>,
     pub(crate) crop_before: Option<kata_model::ImageCrop>,
     /// What the next drag on the page draws.
     pub drawing: Option<crate::shape_edit::Drawing>,
@@ -583,9 +592,10 @@ impl AppController {
         let layout = engine
             .layout_incremental(&doc)
             .expect("initial layout must succeed");
-        let stats = compute_stats(&doc);
+        let mut known_text = KnownText::default();
+        let stats = known_text.stats(&doc);
         let spell_checker = SpellChecker::default();
-        let spell_issues = spell_checker.check_document_fast(&doc, None);
+        let spell_issues = known_text.check(&spell_checker, &doc, None);
         let (font_tx, font_rx) = mpsc::channel();
         let (print_tx, print_rx) = mpsc::channel();
         Self {
@@ -608,6 +618,7 @@ impl AppController {
             show_grid: false,
             full_screen: false,
             stats,
+            known_text,
             dirty_since_save: false,
             table_before_drag: None,
             document_generation: 0,
@@ -627,6 +638,7 @@ impl AppController {
             handle_drag: None,
             click_into: None,
             cropping: false,
+            background: None,
             crop_before: None,
             drawing: None,
             by_hand: None,
@@ -921,13 +933,13 @@ impl AppController {
             self.lay_out_view();
             self.tint_pages();
         }
-        self.stats = compute_stats(&self.doc);
+        self.stats = self.known_text.stats(&self.doc);
         if self.spellcheck_enabled {
             let caret = self.doc.selection.is_collapsed().then_some((
                 self.doc.selection.head.paragraph,
                 self.doc.selection.head.byte_offset,
             ));
-            self.spell_issues = self.spell_checker.check_document_fast(&self.doc, caret);
+            self.spell_issues = self.known_text.check(&self.spell_checker, &self.doc, caret);
         }
         self.clamp_scroll();
     }
@@ -991,6 +1003,11 @@ impl AppController {
 
     /// To be called after every change to the document other than undo.
     pub(crate) fn edited(&mut self) {
+        // Whatever got here changed the document, so it is not what was signed any more.
+        if !self.doc.signatures().is_empty() {
+            self.doc.remove_signatures();
+            self.say("The document was changed, which removed its signatures");
+        }
         self.edits_made += 1;
         self.extending = false;
         self.dirty_since_save = true;
@@ -1050,6 +1067,7 @@ impl AppController {
         self.table_tool = None;
         self.table_stroke = None;
         self.cropping = false;
+        self.background = None;
         self.drag_mode = DragMode::None;
         self.table_before_drag = None;
         self.editing_header_footer = false;
@@ -1126,7 +1144,11 @@ impl AppController {
             return;
         };
         self.doc.mark_all_dirty();
-        if !keep || !self.edit_table("Resize Table", id, |t| *t = after) {
+        if !keep
+            || !self.edit_table("Resize Table", id, |t| {
+                *t = std::sync::Arc::unwrap_or_clone(after);
+            })
+        {
             self.relayout();
         }
     }
@@ -1292,6 +1314,10 @@ impl AppController {
                 if self.drag_mode == DragMode::Ink {
                     self.continue_ink(x, y);
                     self.finish_ink();
+                }
+                if self.drag_mode == DragMode::Background {
+                    self.continue_background_line(x, y);
+                    self.finish_background_line();
                 }
                 if self.drag_mode == DragMode::Outline {
                     self.release_outline();
@@ -1459,7 +1485,10 @@ impl AppController {
             self.put_pen_away();
             return;
         }
-        if self.drag_mode == DragMode::Ink {
+        if matches!(self.drag_mode, DragMode::Ink | DragMode::Background) {
+            return;
+        }
+        if !self.popup_open() && self.background_key(key, mods.primary()) {
             return;
         }
         if key == UiKey::Escape && (self.drawing.is_some() || self.table_tool.is_some()) {
@@ -2267,6 +2296,8 @@ impl AppController {
                 self.preferred_caret_x = None;
                 self.handle_delete();
             }
+            UiKey::Left | UiKey::Right | UiKey::Up | UiKey::Down
+                if self.step_in_vertical_text(key, mods.shift) => {}
             UiKey::Left => {
                 self.preferred_caret_x = None;
                 self.move_caret_horizontal(-1, mods.shift);
@@ -2619,6 +2650,38 @@ impl AppController {
         self.update_selection_head(new_pos, extend);
     }
 
+    /// Follows an arrow key in text that runs from the top to the bottom of the page, or up.
+    /// Returns whether the cursor is in such text.
+    fn step_in_vertical_text(&mut self, key: UiKey, extend: bool) -> bool {
+        let head = self.doc.selection.head;
+        let mut texts = self.layout.pages.iter().filter_map(|p| p.vertical_text());
+        let up = texts.find_map(|text| {
+            let mut lines = text.lines.iter();
+            lines.find(|l| l.line.para_id == head.paragraph)?;
+            Some(text.transform.degrees() > 180.0)
+        });
+        let Some(up) = up else {
+            return false;
+        };
+        let on = match key {
+            UiKey::Down => !up,
+            UiKey::Up => up,
+            _ => {
+                // The next line is on the left, or on the right if the text runs up.
+                let next = (key == UiKey::Right) == up;
+                let x = self.preferred_caret_x;
+                if let Some((pos, x)) = self.layout.step_in_vertical_text(head, next, x) {
+                    self.update_selection_head(pos, extend);
+                    self.preferred_caret_x = Some(x);
+                }
+                return true;
+            }
+        };
+        self.preferred_caret_x = None;
+        self.move_caret_horizontal(if on { 1 } else { -1 }, extend);
+        true
+    }
+
     /// Vertical Up/Down movement across BOTH body paragraphs AND table rows,
     /// cleanly entering tables from above/below and exiting below/above tables (`TC-UI-003`).
     fn move_caret_vertical(&mut self, dir: i32, extend: bool) {
@@ -2807,7 +2870,8 @@ impl AppController {
         let frame = build_word_ui_frame(self);
         if frame.canvas_rect.contains(x, y)
             && !self.popup_open()
-            && (self.begin_drawing(x, y, clicks)
+            && (self.begin_background_line(x, y)
+                || self.begin_drawing(x, y, clicks)
                 || self.begin_table_stroke(x, y)
                 || self.begin_ink(x, y))
         {
@@ -3119,6 +3183,7 @@ impl AppController {
             DragMode::Field(id) => self.drag_in_field(id, x),
             DragMode::Spectrum { light } => self.drag_spectrum(light, x, y),
             DragMode::Equation => self.drag_in_equation(x, y),
+            DragMode::Cells => self.drag_in_sheet(x, y),
             DragMode::FileList { top, height } => self.drag_file_list(y, top, height),
             DragMode::SelectBlock(start) => {
                 let dpi = self.effective_dpi();
@@ -3193,6 +3258,7 @@ impl AppController {
             DragMode::Draw(drag) => self.continue_drawing(drag, x, y),
             DragMode::TableTool => self.continue_table_stroke(x, y),
             DragMode::Ink => self.continue_ink(x, y),
+            DragMode::Background => self.continue_background_line(x, y),
             DragMode::Outline => self.drag_outline(x, y),
             DragMode::ShapeHandle => {
                 if let Some(drag) = self.handle_drag.clone() {
@@ -3778,7 +3844,7 @@ impl AppController {
         (drawn, ui.hits, ui.canvas_rect)
     }
 
-    fn shown_media(&self) -> &std::collections::BTreeMap<String, Vec<u8>> {
+    fn shown_media(&self) -> &kata_model::Files {
         match self.print.as_ref().filter(|_| self.backstage_open) {
             Some(panel) => &panel.doc.media,
             None => &self.doc.media,

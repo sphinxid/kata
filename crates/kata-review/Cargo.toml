@@ -8,9 +8,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+flate2.workspace = true
 kata-model.workspace = true
 kata-primitives.workspace = true
 regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 unicode-segmentation.workspace = true

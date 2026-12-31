@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod shared;
+
+pub use shared::{Files, SharedMap};
+
 use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
 
 use serde::{Deserialize, Serialize};

@@ -1,6 +1,8 @@
 //! Draws what is in the frame of a picture besides pixels: charts, for example.
 
 mod chart;
+mod chart_kinds;
+mod chart_solid;
 mod diagram;
 mod embedded;
 mod ink;

@@ -21,6 +21,7 @@ use crate::style::{
     Theme,
 };
 use crate::table_style::{CellBorders, TableAutoFit, TableStyleDef};
+use kata_primitives::{Files, SharedMap};
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -62,8 +63,8 @@ pub struct Document {
     pub numbering: NumberingRegistry,
     pub theme: Theme,
     pub sections: Vec<Section>,
-    pub paragraphs: BTreeMap<NodeId, Paragraph>,
-    pub tables: BTreeMap<NodeId, Table>,
+    pub paragraphs: SharedMap<Paragraph>,
+    pub tables: SharedMap<Table>,
     pub floats: BTreeMap<u32, FloatingObject>,
     pub headers: BTreeMap<u32, HeaderFooterStory>,
     pub footers: BTreeMap<u32, HeaderFooterStory>,
@@ -71,7 +72,7 @@ pub struct Document {
     pub endnotes: BTreeMap<u32, NoteStory>,
     pub bookmarks: BTreeMap<u32, BookmarkSpan>,
     pub comments: BTreeMap<u32, Comment>,
-    pub media: BTreeMap<String, Vec<u8>>,
+    pub media: Files,
     pub passthrough: OoxmlPassthroughStore,
     pub track_changes: bool,
     pub track_author: String,
@@ -100,12 +101,20 @@ pub struct Document {
     /// Leaves out what was drawn with a pen.
     #[serde(skip)]
     pub hide_ink: bool,
+    /// Who signed the file, and the file itself. As long as it is signed it cannot be changed.
+    #[serde(skip)]
+    signatures: Vec<crate::DocSignature>,
+    #[serde(skip)]
+    signed_file: Option<std::sync::Arc<Vec<u8>>>,
     /// How changes are shown.
     #[serde(skip)]
     pub change_view: ChangeView,
     /// Labels of footnotes that count anew on each page, which only the layout knows.
     #[serde(skip)]
     pub page_notes: BTreeMap<u32, String>,
+    /// Labels of all notes, by id and whether it is an endnote. Only a copy for the layout has them.
+    #[serde(skip)]
+    known_labels: Option<std::sync::Arc<BTreeMap<(u32, bool), String>>>,
     #[serde(skip)]
     cell_text: BTreeMap<NodeId, std::sync::Arc<CellText>>,
 }
@@ -126,6 +135,76 @@ pub enum Holder {
     Float(u32),
 }
 
+impl Document {
+    pub fn signatures(&self) -> &[crate::DocSignature] {
+        &self.signatures
+    }
+
+    pub fn signed_file(&self) -> Option<&[u8]> {
+        self.signed_file.as_deref().map(Vec::as_slice)
+    }
+
+    /// Takes note of the signatures of its file. The lines that were signed on show it.
+    pub fn note_signatures(&mut self, signatures: Vec<crate::DocSignature>, file: Vec<u8>) {
+        self.signed_file = Some(std::sync::Arc::new(file));
+        self.signatures = signatures;
+        self.show_signatures();
+    }
+
+    /// Makes an ordinary document of a signed one, which can be changed again.
+    pub fn remove_signatures(&mut self) {
+        self.signatures.clear();
+        self.signed_file = None;
+        self.show_signatures();
+    }
+
+    fn show_signatures(&mut self) {
+        let signatures = self.signatures.clone();
+        let show = |format: &mut crate::PictureFormat| {
+            if let Some(crate::Graphic::Signature(line)) = format.graphic.as_deref_mut() {
+                let mut own = signatures.iter().rev();
+                let own = own.find(|s| {
+                    let id = s.line.as_deref().unwrap_or_default();
+                    !id.is_empty() && id.eq_ignore_ascii_case(&line.id)
+                });
+                line.signed = own.map(|s| crate::graphic::SignedLine {
+                    text: if s.text.is_empty() {
+                        s.signer.clone()
+                    } else {
+                        s.text.clone()
+                    },
+                    time: s.time.clone(),
+                    is_valid: s.state == crate::SignatureState::Valid,
+                });
+            }
+        };
+        let ids: Vec<NodeId> = self.paragraphs.keys().copied().collect();
+        for id in ids {
+            let is_line = |run: &crate::Run| {
+                matches!(&run.content, crate::InlineKind::InlineImage { format, .. }
+                    if matches!(format.graphic.as_deref(), Some(crate::Graphic::Signature(_))))
+            };
+            let has_line = self
+                .paragraphs
+                .get(&id)
+                .is_some_and(|p| p.runs.iter().any(is_line));
+            if let Some(paragraph) = self.paragraphs.get_mut(&id).filter(|_| has_line) {
+                for run in &mut paragraph.runs {
+                    if let crate::InlineKind::InlineImage { format, .. } = &mut run.content {
+                        show(format);
+                    }
+                }
+                self.mark_paragraph_dirty(id);
+            }
+        }
+        for float in self.floats.values_mut() {
+            if let crate::FloatContent::Image { format, .. } = &mut float.content {
+                show(format);
+            }
+        }
+    }
+}
+
 impl Default for Document {
     fn default() -> Self {
         Self::new_empty()
@@ -136,7 +215,7 @@ impl Document {
     pub fn new_empty() -> Self {
         let first_id = NodeId(1);
         let first_para = Paragraph::new(first_id, ParagraphProps::default());
-        let mut paragraphs = BTreeMap::new();
+        let mut paragraphs = SharedMap::new();
         paragraphs.insert(first_id, first_para);
 
         let mut dirty_paragraphs = BTreeSet::new();
@@ -160,7 +239,7 @@ impl Document {
                 blocks: vec![Block::Paragraph(first_id)],
             }],
             paragraphs,
-            tables: BTreeMap::new(),
+            tables: SharedMap::new(),
             floats: BTreeMap::new(),
             headers: BTreeMap::new(),
             footers: BTreeMap::new(),
@@ -168,7 +247,7 @@ impl Document {
             endnotes: BTreeMap::new(),
             bookmarks: BTreeMap::new(),
             comments: BTreeMap::new(),
-            media: BTreeMap::new(),
+            media: SharedMap::new(),
             passthrough: OoxmlPassthroughStore::default(),
             track_changes: false,
             track_author: "Author".to_string(),
@@ -184,8 +263,11 @@ impl Document {
             highlight_merge: false,
             numerals: crate::Numerals::Arabic,
             hide_ink: false,
+            signatures: Vec::new(),
+            signed_file: None,
             change_view: ChangeView::default(),
             page_notes: BTreeMap::new(),
+            known_labels: None,
             cell_text: BTreeMap::new(),
         }
     }
@@ -483,8 +565,70 @@ impl Document {
 
     /// The number a note shows: notes count in reading order, whatever their ids are.
     pub fn note_label(&self, id: u32, endnote: bool) -> String {
+        if let Some(labels) = &self.known_labels {
+            let label = labels.get(&(id, endnote));
+            return label.map_or_else(|| id.to_string(), Clone::clone);
+        }
         let known = self.note_labels(endnote).into_iter().find(|n| n.0 == id);
         known.map_or_else(|| id.to_string(), |n| n.1)
+    }
+
+    /// A copy without the history, which would cost much with each change. It knows the labels of
+    /// the notes, so that each does not count through the whole document.
+    #[must_use]
+    pub fn for_layout(&self) -> Self {
+        let mut copy = Self {
+            revision: self.revision,
+            settings: self.settings.clone(),
+            styles: self.styles.clone(),
+            table_styles: self.table_styles.clone(),
+            numbering: self.numbering.clone(),
+            theme: self.theme.clone(),
+            sections: self.sections.clone(),
+            paragraphs: self.paragraphs.clone(),
+            tables: self.tables.clone(),
+            floats: self.floats.clone(),
+            headers: self.headers.clone(),
+            footers: self.footers.clone(),
+            footnotes: self.footnotes.clone(),
+            endnotes: self.endnotes.clone(),
+            bookmarks: self.bookmarks.clone(),
+            comments: self.comments.clone(),
+            media: self.media.clone(),
+            passthrough: crate::node::OoxmlPassthroughStore::default(),
+            track_changes: self.track_changes,
+            track_author: self.track_author.clone(),
+            markup_mode: self.markup_mode,
+            next_revision_id: self.next_revision_id,
+            selection: self.selection,
+            undo_stack: UndoStack::default(),
+            journal: EditJournal::default(),
+            next_node_id: self.next_node_id,
+            dirty_paragraphs: self.dirty_paragraphs.clone(),
+            show_field_codes: self.show_field_codes,
+            merge_preview: self.merge_preview.clone(),
+            highlight_merge: self.highlight_merge,
+            numerals: self.numerals,
+            hide_ink: self.hide_ink,
+            signatures: self.signatures.clone(),
+            signed_file: None,
+            change_view: self.change_view.clone(),
+            page_notes: self.page_notes.clone(),
+            known_labels: None,
+            cell_text: self.cell_text.clone(),
+        };
+        copy.count_notes();
+        copy
+    }
+
+    /// Works the labels of the notes out again, after `page_notes` was changed in such a copy.
+    pub fn count_notes(&mut self) {
+        let mut labels = BTreeMap::new();
+        for endnotes in [false, true] {
+            let all = self.note_labels(endnotes);
+            labels.extend(all.into_iter().map(|(id, l, _)| ((id, endnotes), l)));
+        }
+        self.known_labels = Some(std::sync::Arc::new(labels));
     }
 
     /// Locates `(section_idx, block_idx)` of top-level `Block::Table(table_id)`.
@@ -743,6 +887,9 @@ impl Document {
 
     /// Undoes the last committed transaction, restoring exact pre-transaction DOM & selection (`INV-08`).
     pub fn undo(&mut self) -> Result<bool, ModelError> {
+        if !self.signatures.is_empty() {
+            return Ok(false);
+        }
         let Some(tx) = self.undo_stack.undo.pop() else {
             return Ok(false);
         };
@@ -762,6 +909,9 @@ impl Document {
 
     /// Redoes the last undone transaction (`INV-09`).
     pub fn redo(&mut self) -> Result<bool, ModelError> {
+        if !self.signatures.is_empty() {
+            return Ok(false);
+        }
         let Some(tx) = self.undo_stack.redo.pop() else {
             return Ok(false);
         };
@@ -1743,7 +1893,7 @@ impl Document {
                 Ok(match self.media.insert(media_id.clone(), bytes.clone()) {
                     Some(old) => DocOp::AddMedia {
                         media_id: media_id.clone(),
-                        bytes: old,
+                        bytes: std::sync::Arc::unwrap_or_clone(old),
                     },
                     None => DocOp::RemoveMedia {
                         media_id: media_id.clone(),

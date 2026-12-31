@@ -2,9 +2,13 @@
 //!
 //! A PDF only says where each character is printed. Paragraphs, tables, columns, headers and page
 //! numbers are worked out from the positions, so the result looks similar but not identical.
+mod aligned;
 mod build;
 mod content;
+mod drawings;
+mod fit;
 mod fonts;
+mod functions;
 mod images;
 mod lines;
 mod tables;

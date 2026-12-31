@@ -391,6 +391,121 @@ fn a_tab_of_ones_own() {
     assert_eq!(ctrl.shown_tab(), RibbonTab::Home);
 }
 
+/// Picks a file in the dialog that is open.
+fn pick_file(ctrl: &mut AppController, path: &std::path::Path) {
+    let browser = ctrl.file_browser.as_mut().expect("open");
+    browser.navigate_to(path.parent().expect("a folder").to_path_buf());
+    let n = browser.entries.iter().position(|e| e.path == path);
+    act(
+        ctrl,
+        WidgetAction::FileBrowserClickEntry(n.expect("listed")),
+    );
+    act(ctrl, WidgetAction::FileBrowserConfirm);
+}
+
+#[test]
+fn themes_are_applied_kept_in_files_and_taken_from_them() {
+    use kata_ui::gallery::Gallery;
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = folder.path().join("House Style.thmx");
+    let mut ctrl = blank();
+    let before = ctrl.doc.theme.clone();
+    act(
+        &mut ctrl,
+        WidgetAction::Word(WordCommand::Gallery(Gallery::Themes)),
+    );
+    let themes: Vec<&str> = build_word_ui_frame(&ctrl)
+        .hits
+        .iter()
+        .filter_map(|h| match h.action {
+            WidgetAction::ApplyDesignTheme(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    assert!(themes.contains(&"Harbor"));
+    act(&mut ctrl, WidgetAction::ApplyDesignTheme("Harbor"));
+    assert_eq!(ctrl.doc.theme.name, "Harbor");
+    assert_eq!(ctrl.doc.theme.fonts.minor_latin, "Trebuchet MS");
+    let harbor = ctrl.doc.theme.colors.clone();
+
+    ctrl.last_folder = Some(folder.path().to_path_buf());
+    act(&mut ctrl, WidgetAction::Word(WordCommand::SaveTheme));
+    let browser = ctrl.file_browser.as_mut().expect("open");
+    browser.set_file_name("House Style.thmx");
+    act(&mut ctrl, WidgetAction::FileBrowserConfirm);
+    assert!(file.is_file());
+    press_with(
+        &mut ctrl,
+        UiKey::Char('z'),
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    assert_eq!(ctrl.doc.theme, before, "one step back");
+
+    act(&mut ctrl, WidgetAction::Word(WordCommand::BrowseThemes));
+    pick_file(&mut ctrl, &file);
+    assert_eq!(ctrl.doc.theme.name, "House Style");
+    assert_eq!(ctrl.doc.theme.colors, harbor);
+    assert!(ctrl.file_browser.is_none());
+
+    // Not a theme
+    let other = folder.path().join("other.thmx");
+    std::fs::write(&other, "nothing").expect("written");
+    act(&mut ctrl, WidgetAction::Word(WordCommand::BrowseThemes));
+    pick_file(&mut ctrl, &other);
+    let error = ctrl.file_browser.as_ref().and_then(|b| b.error_msg.clone());
+    assert!(error.is_some_and(|e| e.contains("other.thmx")));
+    assert_eq!(ctrl.doc.theme.name, "House Style");
+}
+
+#[test]
+fn a_group_of_ones_own_on_a_usual_tab() {
+    let mut ctrl = blank();
+    open(&mut ctrl, FormKind::CustomizeRibbon);
+    let form = ctrl.form.as_ref().expect("open");
+    let Some(Input::List { options, .. }) = form.part("tabs").map(|p| &p.input) else {
+        panic!("a list of tabs");
+    };
+    let review = options.iter().position(|r| r.ends_with("Review"));
+    on_form(
+        &mut ctrl,
+        FormAction::Choose("tabs", review.expect("there")),
+    );
+    on_form(&mut ctrl, FormAction::Press("group"));
+    ctrl.form
+        .as_mut()
+        .expect("open")
+        .set_text("name", "My Tools");
+    on_form(&mut ctrl, FormAction::Press("rename"));
+    search(&mut ctrl, "Small Caps");
+    on_form(&mut ctrl, FormAction::Press("add"));
+    on_form(&mut ctrl, FormAction::Ok);
+
+    let shown = |ctrl: &AppController| {
+        let frame = build_word_ui_frame(ctrl);
+        let small_caps = WidgetAction::Word(WordCommand::SmallCaps);
+        frame.hits.iter().any(|h| h.action == small_caps)
+    };
+    act(&mut ctrl, WidgetAction::SelectTab(RibbonTab::View));
+    assert!(!shown(&ctrl));
+    act(&mut ctrl, WidgetAction::SelectTab(RibbonTab::Review));
+    assert!(shown(&ctrl));
+    let spelling = |ctrl: &AppController| build_word_ui_frame(ctrl).hits.len();
+    let with = spelling(&ctrl);
+
+    // The usual tabs stay when their group is removed.
+    open(&mut ctrl, FormKind::CustomizeRibbon);
+    on_form(&mut ctrl, FormAction::Choose("tabs", review.unwrap()));
+    assert!(!ctrl.form.as_ref().unwrap().part("remove").unwrap().enabled);
+    on_form(&mut ctrl, FormAction::Choose("tabs", review.unwrap() + 1));
+    on_form(&mut ctrl, FormAction::Press("remove"));
+    on_form(&mut ctrl, FormAction::Ok);
+    assert!(!shown(&ctrl) && spelling(&ctrl) < with);
+    assert_eq!(ctrl.settings.ribbon, []);
+}
+
 #[test]
 fn shortcuts_of_ones_own() {
     let mut ctrl = blank();

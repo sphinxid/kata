@@ -280,7 +280,7 @@ impl PrintPanel {
             .chunks(usize::from(self.per_sheet))
             .nth(self.sheet)?
             .iter()
-            .filter_map(|n| Some((*n, self.layout.pages.get(*n)?)))
+            .filter_map(|n| Some((*n, self.layout.pages.get(*n)?.as_ref())))
             .collect();
         let inches = |t: Twip| t.to_px_f32(1.0);
         let first = pages.first()?.1;
@@ -398,7 +398,7 @@ fn picture_of(
     renderer: &mut kata_render::CpuPageRenderer,
     page: &LayoutPage,
     fonts: &kata_layout::FontDatabase,
-    media: &std::collections::BTreeMap<String, Vec<u8>>,
+    media: &kata_model::Files,
 ) -> Result<kata_io::PrintedPage, kata_io::IoError> {
     /// Larger paper gets fewer dots, as it needs a lot of memory otherwise.
     const MOST_DOTS: f32 = 36_000_000.0;
@@ -636,7 +636,7 @@ impl AppController {
 
     /// Takes in what the print system answered. Returns `true` if something changed.
     pub fn poll_printing(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_mail();
         while let Ok(news) = self.print_rx.try_recv() {
             changed = true;
             match news {

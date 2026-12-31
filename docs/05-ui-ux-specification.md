@@ -52,7 +52,7 @@ that the list and the ribbon agree.
 | Design | Themes, colors, fonts, watermark, page color and borders |
 | Layout | Margins, paper, columns, breaks, line numbers, hyphenation, indents, arranging objects |
 | References | Contents, notes, citations, captions, index, table of authorities |
-| Mailings | Envelopes, labels, mail merge |
+| Mailings | Envelopes, labels, mail merge, e-mail |
 | Review | Spelling, thesaurus, read aloud, comments, tracked changes, compare, protect |
 | View | Views, ruler, gridlines, panes, zoom, windows |
 | Developer | Content controls, form fields, protection |

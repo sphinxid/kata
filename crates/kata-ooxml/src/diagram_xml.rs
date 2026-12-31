@@ -4,14 +4,15 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use kata_model::graphic::{
-    Diagram, DiagramColors, DiagramLayout, DiagramNode, DiagramShape, DiagramText, DrawnDiagram,
-    OwnDefinitions,
+    Diagram, DiagramColors, DiagramFlow, DiagramLayout, DiagramNode, DiagramPicture, DiagramShape,
+    DiagramText, DrawnDiagram, OwnDefinitions,
 };
 use kata_model::shape::{Fill, Geometry, Tone};
 use kata_model::{Theme, ThemeColorSlot};
 
 use crate::shape_xml::{
-    Colors, read_fill, read_geometry, read_line, write_fill, write_geometry, write_line, write_tone,
+    Colors, MediaOf, read_fill, read_geometry, read_line, write_fill, write_geometry, write_line,
+    write_tone,
 };
 use crate::writer::xml_escape;
 use crate::xml_tree::Node;
@@ -34,6 +35,11 @@ pub(crate) struct Parts<'a> {
     pub style: &'a str,
     pub colors: &'a str,
     pub drawing: Option<&'a str>,
+    /// Pictures by the relationships of the data and of the drawing.
+    pub media: MediaOf<'a>,
+    pub drawn_media: MediaOf<'a>,
+    /// The size of a picture in pixels.
+    pub size: &'a dyn Fn(&str) -> Option<[u32; 2]>,
 }
 
 /// The relationship of the drawing, which is named in the data.
@@ -72,7 +78,7 @@ fn nearest(xml: &str) -> DiagramLayout {
     let kinds = list.map_or(&[][..], |l| &l.children);
     let kind = |c: &Node<'_>| {
         let kind = c.attr("type")?;
-        DiagramLayout::all().find(|e| e.3 == kind).map(|e| e.0)
+        DiagramLayout::all().find(|l| l.category() == kind)
     };
     kinds.iter().find_map(kind).unwrap_or_default()
 }
@@ -94,10 +100,11 @@ fn put_children<'x>(
     open.extend(children.map(|(_, to)| (*to, level)));
 }
 
-fn read_points(model: &Node<'_>) -> Option<Points> {
+fn read_points(model: &Node<'_>, parts: &Parts<'_>) -> Option<Points> {
     let list = model.child("ptLst")?;
     let mut texts: BTreeMap<&str, (String, bool)> = BTreeMap::new();
     let mut shown: Vec<(&str, &str)> = Vec::new();
+    let mut pictures: BTreeMap<&str, DiagramPicture> = BTreeMap::new();
     let mut root = None;
     for point in &list.children {
         let Some(id) = point.attr("modelId") else {
@@ -119,6 +126,12 @@ fn read_points(model: &Node<'_>) -> Option<Points> {
             "pres" => {
                 let of = point.child("prSet").and_then(|p| p.attr("presAssocID"));
                 shown.extend(of.map(|of| (id, of)));
+                let fill = point.child("spPr").and_then(|p| p.child("blipFill"));
+                let rid = fill.and_then(|f| f.child("blip")?.attr("embed"));
+                if let (Some(of), Some(media_id)) = (of, rid.and_then(parts.media)) {
+                    let size = (parts.size)(&media_id).unwrap_or_default();
+                    pictures.insert(of, DiagramPicture { media_id, size });
+                }
             }
             _ => {}
         }
@@ -154,6 +167,7 @@ fn read_points(model: &Node<'_>) -> Option<Points> {
             text,
             level,
             assistant,
+            picture: pictures.remove(id),
         });
         put_children(&below, id, level.saturating_add(1), &mut open);
     }
@@ -217,6 +231,7 @@ fn read_shape(
     node: &Node<'_>,
     theme: &Theme,
     places: &BTreeMap<String, usize>,
+    media: MediaOf<'_>,
 ) -> Option<DiagramShape> {
     let colors = Colors::new(theme);
     let properties = node.child("spPr")?;
@@ -231,7 +246,12 @@ fn read_shape(
         .and_then(|b| b.child("bodyPr"))
         .and_then(|b| b.attr("anchor"));
     let text = body.map_or_else(Vec::new, |b| read_text(b, colors, &usual));
-    let room = node.child("txXfrm").and_then(frame_of);
+    let place = node.child("txXfrm");
+    let room = place.and_then(frame_of);
+    let text_turn = match place {
+        Some(place) if !text.is_empty() => turn + place.int("rot").unwrap_or(0) as i32,
+        _ => 0,
+    };
     let frame = frame_of(xfrm)?;
     Some(DiagramShape {
         node: node.attr("modelId").and_then(|id| places.get(id)).copied(),
@@ -239,18 +259,19 @@ fn read_shape(
         turn,
         flip: [xfrm.flag("flipH"), xfrm.flag("flipV")],
         geometry: read_geometry(properties).map_or_else(Geometry::default, plain),
-        fill: read_fill(properties, colors, &|_| None, &Fill::None).unwrap_or_default(),
+        fill: read_fill(properties, colors, media, &Fill::None).unwrap_or_default(),
         line: read_line(properties.child("ln"), colors, None),
         room: room.filter(|r| *r != frame && !text.is_empty()),
         text,
         from_top: start == Some("t"),
+        text_turn: text_turn.rem_euclid(21_600_000),
     })
 }
 
 /// Reads a diagram, or `None` if it has nothing Kata could show.
 pub(crate) fn read(parts: &Parts<'_>, theme: &Theme) -> Option<Diagram> {
     let model = Node::parse(parts.data, "dataModel", &[])?;
-    let points = read_points(&model)?;
+    let points = read_points(&model, parts)?;
     let list = &model.child("ptLst")?.children;
     let about = list.iter().find(|p| p.attr("type") == Some("doc"))?;
     let about = about.child("prSet");
@@ -259,10 +280,9 @@ pub(crate) fn read(parts: &Parts<'_>, theme: &Theme) -> Option<Diagram> {
         .and_then(|v| v.child("dir"))
         .and_then(|d| d.attr("val"));
     let mut own = OwnDefinitions::default();
-    let id = unique_id(parts.layout, "layoutDef").and_then(|id| known(&id, "layout/"));
-    let layout = id.and_then(|id| DiagramLayout::all().find(|e| e.2 == id));
-    let layout = if let Some(entry) = layout {
-        entry.0
+    let id = unique_id(parts.layout, "layoutDef");
+    let layout = if let Some(layout) = id.and_then(|id| DiagramLayout::from_uri(&id)) {
+        layout
     } else {
         own.layout = Some(parts.layout.to_string());
         nearest(parts.layout)
@@ -284,7 +304,7 @@ pub(crate) fn read(parts: &Parts<'_>, theme: &Theme) -> Option<Diagram> {
         .and_then(|xml| Node::parse(xml, "spTree", &[]));
     let shapes: Vec<DiagramShape> = tree.map_or_else(Vec::new, |tree| {
         let shapes = tree.children.iter().filter(|c| c.name == "sp");
-        let shapes = shapes.filter_map(|s| read_shape(s, theme, &points.places));
+        let shapes = shapes.filter_map(|s| read_shape(s, theme, &points.places, parts.drawn_media));
         shapes.take(MOST * 4).collect()
     });
     if points.nodes.is_empty() && shapes.is_empty() {
@@ -321,12 +341,11 @@ fn text_of(text: &str) -> String {
 }
 
 /// The part with the entries. `drawing` is the relationship of the finished drawing.
-pub(crate) fn write_data(diagram: &Diagram, drawing: &str) -> String {
-    let (_, _, file_name, category) = diagram.layout.entry();
+pub(crate) fn write_data(diagram: &Diagram, drawing: &str, rid: MediaOf<'_>) -> String {
     let usual = |group: &str, name: &str| format!("{URN}{group}{name}");
     let own = |xml: &Option<String>, tag| xml.as_ref().and_then(|xml| unique_id(xml, tag));
     let layout = own(&diagram.own.layout, "layoutDef");
-    let layout = layout.unwrap_or_else(|| usual("layout/", file_name));
+    let layout = layout.unwrap_or_else(|| diagram.layout.uri());
     let style = own(&diagram.own.style, "styleDef");
     let style =
         style.unwrap_or_else(|| usual("quickstyle/simple", &(diagram.style + 1).to_string()));
@@ -354,7 +373,7 @@ pub(crate) fn write_data(diagram: &Diagram, drawing: &str) -> String {
         ),
         doc,
         xml_escape(&layout),
-        category,
+        diagram.layout.category(),
         xml_escape(&style),
         xml_escape(&colors),
         family,
@@ -399,6 +418,20 @@ pub(crate) fn write_data(diagram: &Diagram, drawing: &str) -> String {
                 kind,
                 link,
                 text_of("")
+            );
+        }
+        if let Some(rid) = node.picture.as_ref().and_then(|p| rid(&p.media_id)) {
+            let _ = write!(
+                points,
+                concat!(
+                    r#"<dgm:pt modelId="{}" type="pres"><dgm:prSet presAssocID="{}" "#,
+                    r#"presName="image" presStyleCnt="0"/><dgm:spPr><a:blipFill>"#,
+                    r#"<a:blip r:embed="{}"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#,
+                    r#"</dgm:spPr></dgm:pt>"#
+                ),
+                guid(7, n),
+                id,
+                rid
             );
         }
         let from = parent.map_or_else(|| doc.clone(), |p| guid(2, p));
@@ -481,7 +514,12 @@ fn write_text(shape: &DiagramShape, theme: &Theme, out: &mut String) {
 }
 
 /// The finished drawing for a frame of this size in EMU.
-pub(crate) fn write_drawing(diagram: &Diagram, theme: &Theme, size: [i64; 2]) -> String {
+pub(crate) fn write_drawing(
+    diagram: &Diagram,
+    theme: &Theme,
+    size: [i64; 2],
+    rid: MediaOf<'_>,
+) -> String {
     let mut out = format!(
         concat!(
             "{}\n<dsp:drawing {} xmlns:dsp=\"{}\"><dsp:spTree><dsp:nvGrpSpPr>",
@@ -512,7 +550,7 @@ pub(crate) fn write_drawing(diagram: &Diagram, theme: &Theme, size: [i64; 2]) ->
         };
         let _ = write!(out, ">{}</a:xfrm>", place(shape.frame));
         write_geometry(&shape.geometry, &mut out);
-        write_fill(&shape.fill, theme, &|_| None, &mut out);
+        write_fill(&shape.fill, theme, rid, &mut out);
         write_line(shape.line.as_ref(), theme, "a:ln", &mut out);
         out.push_str(concat!(
             r#"</dsp:spPr><dsp:style><a:lnRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:lnRef>"#,
@@ -523,7 +561,11 @@ pub(crate) fn write_drawing(diagram: &Diagram, theme: &Theme, size: [i64; 2]) ->
         if !shape.text.is_empty() {
             write_text(shape, theme, &mut out);
             let room = place(shape.room.unwrap_or(shape.frame));
-            let _ = write!(out, "<dsp:txXfrm>{room}</dsp:txXfrm>");
+            let turn = match shape.text_turn - shape.turn {
+                0 => String::new(),
+                turn => format!(r#" rot="{turn}""#),
+            };
+            let _ = write!(out, "<dsp:txXfrm{turn}>{room}</dsp:txXfrm>");
         }
         out.push_str("</dsp:sp>");
     }
@@ -776,9 +818,9 @@ fn layout_body(layout: DiagramLayout) -> String {
         alg("lin", &[("linDir", from)]) + NO_SHAPE + &constr(items)
     };
     match layout {
-        L::BlockList => snake(0.6) + &nodes("node1", "rect", &space("sibTrans")),
-        L::Matrix => snake(1.0) + &nodes("node1", "roundRect", &space("sibTrans")),
-        L::Process => {
+        L::BLOCK_LIST => snake(0.6) + &nodes("node1", "rect", &space("sibTrans")),
+        L::MATRIX => snake(1.0) + &nodes("node1", "roundRect", &space("sibTrans")),
+        L::PROCESS => {
             line(
                 "fromL",
                 &[
@@ -789,7 +831,7 @@ fn layout_body(layout: DiagramLayout) -> String {
                 ],
             ) + &nodes("node1", "roundRect", &between("conn", "conn"))
         }
-        L::DownProcess => {
+        L::DOWN_PROCESS => {
             line(
                 "fromT",
                 &[
@@ -800,7 +842,7 @@ fn layout_body(layout: DiagramLayout) -> String {
                 ],
             ) + &nodes("node1", "roundRect", &between("conn", "conn"))
         }
-        L::ArrowProcess => {
+        L::ARROW_PROCESS => {
             line(
                 "fromL",
                 &[
@@ -810,7 +852,7 @@ fn layout_body(layout: DiagramLayout) -> String {
                 ],
             ) + &nodes("node1", "roundRect", &space("sibTrans"))
         }
-        L::Chevrons => {
+        L::CHEVRONS => {
             line(
                 "fromL",
                 &[
@@ -820,7 +862,7 @@ fn layout_body(layout: DiagramLayout) -> String {
                 ],
             ) + &nodes("node1", "chevron", &space("sibTrans"))
         }
-        L::Equation => {
+        L::EQUATION => {
             line(
                 "fromL",
                 &[
@@ -831,11 +873,11 @@ fn layout_body(layout: DiagramLayout) -> String {
                 ],
             ) + &nodes("node1", "ellipse", &between("mathPlus", "tx"))
         }
-        L::BulletList | L::ColumnList | L::Target => {
+        L::BULLET_LIST | L::COLUMN_LIST | L::TARGET => {
             let below = r#"<dgm:layoutNode name="childText" styleLbl="revTx"><dgm:varLst><dgm:bulletEnabled val="1"/></dgm:varLst><dgm:alg type="tx"><dgm:param type="stBulletLvl" val="1"/><dgm:param type="txAnchorVert" val="t"/></dgm:alg><dgm:shape type="rect" r:blip=""><dgm:adjLst/></dgm:shape><dgm:presOf axis="des" ptType="node"/>"#;
             let below = format!("{below}{SHRINK}</dgm:layoutNode>");
             let head = text_node("parentText", "node1", "roundRect", false);
-            if layout == L::ColumnList {
+            if layout == L::COLUMN_LIST {
                 let column = format!(
                     r#"<dgm:layoutNode name="column">{}{NO_SHAPE}{}{head}{below}</dgm:layoutNode>"#,
                     alg("lin", &[("linDir", "fromT")]),
@@ -867,7 +909,7 @@ fn layout_body(layout: DiagramLayout) -> String {
                 ) + &for_each("each", "ch", "node", &(head + &below))
             }
         }
-        L::Cycle => {
+        L::CYCLE => {
             alg("cycle", &[("stAng", "0"), ("spanAng", "360")])
                 + NO_SHAPE
                 + &constr(&[
@@ -878,7 +920,7 @@ fn layout_body(layout: DiagramLayout) -> String {
                 ])
                 + &nodes("node1", "ellipse", &between("conn", "conn"))
         }
-        L::Venn => {
+        L::VENN => {
             alg("cycle", &[("stAng", "0"), ("spanAng", "360")])
                 + NO_SHAPE
                 + &constr(&[
@@ -888,7 +930,7 @@ fn layout_body(layout: DiagramLayout) -> String {
                 ])
                 + &nodes("vennNode1", "ellipse", "")
         }
-        L::Radial => {
+        L::RADIAL => {
             let outer = for_each(
                 "outer",
                 "ch",
@@ -914,9 +956,9 @@ fn layout_body(layout: DiagramLayout) -> String {
                     &(text_node("centerShape", "node0", "ellipse", false) + &outer),
                 )
         }
-        L::OrgChart | L::Hierarchy | L::SideHierarchy => tree_body(layout),
-        L::Pyramid | L::InvertedPyramid => {
-            let from = if layout == L::Pyramid {
+        L::ORG_CHART | L::HIERARCHY | L::SIDE_HIERARCHY => tree_body(layout),
+        L::PYRAMID | L::INVERTED_PYRAMID => {
+            let from = if layout == L::PYRAMID {
                 "fromT"
             } else {
                 "fromB"
@@ -925,11 +967,68 @@ fn layout_body(layout: DiagramLayout) -> String {
                 + NO_SHAPE
                 + &nodes("node1", "trapezoid", "")
         }
+        _ => plain_body(layout),
     }
 }
 
+/// The flow of a layout with one shape for each entry, and a place for a picture if it has one.
+/// Programs that know the layout by its name use their own, finer description.
+fn plain_body(layout: DiagramLayout) -> String {
+    let flow = match layout.flow() {
+        DiagramFlow::Tree => return tree_body(layout),
+        DiagramFlow::Rows => alg(
+            "snake",
+            &[
+                ("grDir", "tL"),
+                ("flowDir", "row"),
+                ("contDir", "sameDir"),
+                ("off", "ctr"),
+            ],
+        ),
+        DiagramFlow::Across => alg("lin", &[("linDir", "fromL")]),
+        DiagramFlow::Down => alg("lin", &[("linDir", "fromT")]),
+        DiagramFlow::Round => alg("cycle", &[("stAng", "0"), ("spanAng", "360")]),
+    };
+    let shape = layout.main_shape();
+    let (name, node) = if layout.has_pictures() {
+        let image = format!(
+            concat!(
+                r#"<dgm:layoutNode name="image" styleLbl="node1"><dgm:alg type="sp"/>"#,
+                r#"<dgm:shape type="{}" r:blip="" blipPhldr="1"><dgm:adjLst/></dgm:shape>"#,
+                r#"<dgm:presOf/></dgm:layoutNode>"#
+            ),
+            layout.picture_shape()
+        );
+        let node = format!(
+            r#"<dgm:layoutNode name="both">{}{NO_SHAPE}{}{image}{}</dgm:layoutNode>"#,
+            alg("composite", &[]),
+            constr(&[
+                ("w", "image", "w", 1.0),
+                ("h", "image", "h", 0.7),
+                ("w", "node", "w", 1.0),
+                ("h", "node", "h", 0.3),
+                ("t", "node", "h", 0.7),
+            ]),
+            text_node("node", "node1", shape, true)
+        );
+        ("both", node)
+    } else {
+        ("node", text_node("node", "node1", shape, true))
+    };
+    let next = for_each("next", "followSib", "sibTrans", &space("sibTrans"));
+    let same = format!("w {name}");
+    flow + NO_SHAPE
+        + &constr(&[
+            ("w", name, "w", 1.0),
+            ("h", name, &same, 0.7),
+            ("w", "sibTrans", &same, 0.1),
+            ("h", "sibTrans", &same, 0.1),
+        ])
+        + &for_each("each", "ch", "node", &(node + &next))
+}
+
 fn tree_body(layout: DiagramLayout) -> String {
-    let side = layout == DiagramLayout::SideHierarchy;
+    let side = layout == DiagramLayout::SIDE_HIERARCHY;
     let (down, across) = if side {
         ("fromL", "fromT")
     } else {
@@ -991,11 +1090,11 @@ pub(crate) fn write_layout(diagram: &Diagram) -> String {
     if let Some(own) = &diagram.own.layout {
         return own.clone();
     }
-    let (layout, name, id, category) = diagram.layout.entry();
+    let layout = diagram.layout;
     let data = r#" useDef="1"><dgm:dataModel><dgm:ptLst/><dgm:bg/><dgm:whole/></dgm:dataModel>"#;
     format!(
         concat!(
-            "{}\n<dgm:layoutDef {} uniqueId=\"{}layout/{}\"><dgm:title val=\"{}\"/>",
+            "{}\n<dgm:layoutDef {} uniqueId=\"{}\"><dgm:title val=\"{}\"/>",
             r#"<dgm:desc val=""/><dgm:catLst><dgm:cat type="{}" pri="400"/></dgm:catLst>"#,
             "<dgm:sampData{}</dgm:sampData><dgm:styleData{}</dgm:styleData>",
             "<dgm:clrData{}</dgm:clrData>",
@@ -1004,14 +1103,13 @@ pub(crate) fn write_layout(diagram: &Diagram) -> String {
         ),
         START,
         SPACES,
-        URN,
-        id,
-        name,
-        category,
+        layout.uri(),
+        layout.name(),
+        layout.category(),
         data,
         data,
         data,
-        layout_body(*layout)
+        layout_body(layout)
     )
 }
 
@@ -1021,28 +1119,46 @@ mod tests {
 
     const SIZE: [i64; 2] = [5_486_400, 3_200_400];
 
+    fn rid(media_id: &str) -> Option<String> {
+        (media_id == "one.png").then(|| "rId1".to_string())
+    }
+
+    fn media(rid: &str) -> Option<String> {
+        (rid == "rId1").then(|| "one.png".to_string())
+    }
+
     #[test]
     fn every_layout_is_read_back_as_it_was() {
         let theme = Theme::default();
-        for (layout, name, ..) in DiagramLayout::all() {
-            let mut diagram = Diagram::sample(*layout);
+        for layout in DiagramLayout::all() {
+            let name = layout.name();
+            let mut diagram = Diagram::sample(layout);
             for (n, node) in diagram.nodes.iter_mut().enumerate().skip(1) {
                 node.text = format!("Entry <{n}> & more");
             }
+            if let Some(node) = diagram.nodes.last_mut() {
+                node.picture = Some(DiagramPicture {
+                    media_id: "one.png".into(),
+                    size: [640, 480],
+                });
+            }
             diagram.style = 1;
-            diagram.reversed = *layout == DiagramLayout::Process;
+            diagram.reversed = layout == DiagramLayout::PROCESS;
             diagram.colors = DiagramColors::Colorful(2);
-            let data = write_data(&diagram, "rId9");
+            let data = write_data(&diagram, "rId9", &rid);
             assert_eq!(drawing_rid(&data), Some("rId9"));
             let (layout, style) = (write_layout(&diagram), write_style(&diagram));
             let colors = write_colors(&diagram, &theme);
-            let drawing = write_drawing(&diagram, &theme, SIZE);
+            let drawing = write_drawing(&diagram, &theme, SIZE, &rid);
             let parts = Parts {
                 data: &data,
                 layout: &layout,
                 style: &style,
                 colors: &colors,
                 drawing: Some(&drawing),
+                media: &media,
+                drawn_media: &media,
+                size: &|_| Some([640, 480]),
             };
             let mut again = read(&parts, &theme).expect("a diagram");
             let drawn = again.drawn.clone().map(|d| d.shapes);
@@ -1059,9 +1175,9 @@ mod tests {
     #[test]
     fn foreign_definitions_are_kept() {
         let theme = Theme::default();
-        let diagram = Diagram::sample(DiagramLayout::Cycle);
-        let layout = write_layout(&diagram).replace("layout/cycle2", "layout/gear1");
-        let (data, style) = (write_data(&diagram, "x"), write_style(&diagram));
+        let diagram = Diagram::sample(DiagramLayout::CYCLE);
+        let layout = write_layout(&diagram).replace("layout/cycle2", "layout/unheardOf");
+        let (data, style) = (write_data(&diagram, "x", &rid), write_style(&diagram));
         let colors = write_colors(&diagram, &theme);
         let parts = Parts {
             data: &data,
@@ -1069,10 +1185,13 @@ mod tests {
             style: &style,
             colors: &colors,
             drawing: None,
+            media: &media,
+            drawn_media: &media,
+            size: &|_| None,
         };
         let again = read(&parts, &theme).expect("a diagram");
-        assert_eq!(again.layout, DiagramLayout::Cycle, "the nearest");
+        assert_eq!(again.layout, DiagramLayout::CYCLE, "the nearest");
         assert_eq!(write_layout(&again), layout);
-        assert!(write_data(&again, "x").contains("layout/gear1"));
+        assert!(write_data(&again, "x", &rid).contains("layout/unheardOf"));
     }
 }

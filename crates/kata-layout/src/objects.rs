@@ -16,8 +16,11 @@ use serde::{Deserialize, Serialize};
 use crate::display::{DrawCommand, Paint, PathOp, PathStroke, SoftKind, SoftShape};
 use crate::fonts::FontDatabase;
 use crate::geometry::{Outline, OutlinePath, Shade, Step, outline};
+use crate::margins::PageFields;
+use crate::metafile::{is_metafile, metafile_commands};
 use crate::paginator::{PlacedFloat, PlacedLine, emit_placed_line_commands};
 use crate::paragraph::{FieldEvalContext, LineBox, LineSpan, ParagraphLayouter};
+use crate::solid::Thing;
 use crate::table::{LaidOutTable, TableLayouter};
 use crate::tint::PictureTint;
 use crate::word_art;
@@ -48,8 +51,12 @@ fn turn(pt: PointTwip, frame: RectTwip, degrees: f64) -> PointTwip {
 
 impl PlacedText {
     /// Where a point of the page is among the lines before they are turned.
-    pub fn from_page(&self, pt: PointTwip) -> PointTwip {
+    pub fn off_page(&self, pt: PointTwip) -> PointTwip {
         turn(pt, self.frame, -self.transform.degrees())
+    }
+
+    pub fn point_on_page(&self, pt: PointTwip) -> PointTwip {
+        turn(pt, self.frame, self.transform.degrees())
     }
 
     /// The part of the page covered by a part of the text.
@@ -66,15 +73,29 @@ impl PlacedText {
         RectTwip::new(middle.x - Twip(w.0 / 2), middle.y - Twip(h.0 / 2), w, h)
     }
 
+    /// Frame and turn on the page of an object among the lines, whose frame does not turn.
+    pub fn turned(&self, frame: RectTwip, own: ObjectTransform) -> (RectTwip, ObjectTransform) {
+        let half = |v: Twip| Twip(v.0 / 2);
+        let middle = PointTwip {
+            x: frame.x + half(frame.width),
+            y: frame.y + half(frame.height),
+        };
+        let middle = turn(middle, self.frame, self.transform.degrees());
+        let (x, y) = (middle.x - half(frame.width), middle.y - half(frame.height));
+        let by = i64::from(own.rotation) + i64::from(self.transform.rotation);
+        let frame = RectTwip::new(x, y, frame.width, frame.height);
+        (frame, own.with_rotation(by))
+    }
+
     pub fn contains(&self, pt: PointTwip) -> bool {
-        self.frame.contains(self.from_page(pt))
+        self.frame.contains(self.off_page(pt))
     }
 }
 
 /// Lines and tables of a shape, from the top of its text.
 #[derive(Clone, Default)]
 pub(crate) struct LaidText {
-    lines: Vec<(Twip, LineBox)>,
+    lines: Vec<(Twip, Arc<LineBox>)>,
     tables: Vec<(Twip, Arc<LaidOutTable>)>,
     height: Twip,
 }
@@ -179,8 +200,15 @@ fn lay_out(
                     continue;
                 };
                 out.height += std::mem::take(&mut after);
-                let laid =
-                    TableLayouter::layout_table_with_lists(doc, table, fonts, width, 0, &mut lists);
+                let laid = TableLayouter::layout_table_with_lists(
+                    doc,
+                    table,
+                    fonts,
+                    width,
+                    0,
+                    &mut lists,
+                    PageFields { ctx, texts: None },
+                );
                 let top = out.height;
                 for row in &laid.rows {
                     out.height += row.height;
@@ -383,7 +411,7 @@ pub(crate) fn emit_object(
             format,
             ..
         } => emit_picture(
-            (&doc.theme, fonts),
+            (&doc.theme, fonts, &doc.media),
             media_id,
             rect,
             *crop,
@@ -392,10 +420,11 @@ pub(crate) fn emit_object(
             out,
         ),
         FloatContent::Shape(shape) => {
-            emit_shape(doc, shape, rect, out);
-            if let Some(text) = &object.text {
-                emit_text(doc, fonts, shape, text, &object.tables, out);
+            let mut text = Vec::new();
+            if let Some(placed) = &object.text {
+                emit_text(doc, fonts, shape, placed, &object.tables, &mut text);
             }
+            emit_shape_with(doc, shape, rect, text, out);
         }
     }
     mark_change(doc, fl.revision.as_ref(), rect, out);
@@ -533,9 +562,19 @@ pub(crate) fn paint_of(fill: &Fill, theme: &Theme, frame: [f64; 4], shade: Shade
                 },
             }
         }
-        Fill::Picture { media_id, opacity } => Paint::Picture {
+        Fill::Picture {
+            media_id,
+            opacity,
+            crop,
+        } => Paint::Picture {
             media_id: media_id.clone(),
-            frame: RectTwip::new(twip(x), twip(y), twip(w), twip(h)),
+            frame: {
+                // The whole picture, of which the shape shows a part
+                let [l, t, r, b] = crop.map(|v| f64::from(v) / 100_000.0);
+                let (own_w, own_h) = (w / (1.0 - l - r).max(0.01), h / (1.0 - t - b).max(0.01));
+                let (x, y) = (x - l * own_w, y - t * own_h);
+                RectTwip::new(twip(x), twip(y), twip(own_w), twip(own_h))
+            },
             tint: PictureTint {
                 transparency: WHOLE - (*opacity).min(WHOLE),
                 ..PictureTint::default()
@@ -561,7 +600,7 @@ pub(crate) fn stroke_of(line: &Line) -> PathStroke {
 }
 
 /// Draws a line, with arrow heads if it has ends.
-fn emit_line(path: &[Step], line: &Line, theme: &Theme, out: &mut Vec<DrawCommand>) {
+pub(crate) fn emit_line(path: &[Step], line: &Line, theme: &Theme, out: &mut Vec<DrawCommand>) {
     let color = tone_color(&line.tone, theme);
     let mut path = path.to_vec();
     let mut heads = Vec::new();
@@ -776,12 +815,123 @@ fn silhouette(outline: &Outline, filled: bool) -> Vec<Step> {
     paths.flat_map(|p| p.steps.iter().copied()).collect()
 }
 
+/// Reflection, shadow and glow of a shape.
+fn emit_behind(
+    shape: &Shape,
+    silhouette: &[PathOp],
+    stroke: i32,
+    filled: bool,
+    theme: &Theme,
+    out: &mut Vec<DrawCommand>,
+) {
+    let effects = &shape.effects;
+    if let Some(reflection) = &effects.reflection {
+        let opacity = f64::from(reflection.opacity) / 1000.0;
+        let main = shape
+            .fill
+            .main_tone()
+            .or(shape.line.as_ref().map(|l| &l.tone));
+        let color = main.map_or(SHADE, |t| tone_color(t, theme));
+        let steps = crate::soft::to_steps(silhouette);
+        let (mut left, mut top, mut bottom) = (f64::MAX, f64::MAX, f64::MIN);
+        for (x, y) in steps
+            .iter()
+            .filter(|s| **s != Step::Close)
+            .map(|s| point(*s))
+        {
+            left = left.min(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+        }
+        if bottom >= top {
+            let distance = reflection.distance.0 as f64;
+            let mirrored = steps
+                .iter()
+                .map(|s| s.map(|x, y| (x, 2.0 * bottom - y + distance)));
+            let reach = (bottom - top) * f64::from(reflection.size) / 1000.0;
+            let i = |v: f64| v.round().clamp(-2e9, 2e9) as i32;
+            out.push(DrawCommand::DrawPath {
+                path: mirrored.map(to_op).collect(),
+                paint: Paint::Linear {
+                    from: [i(left), i(bottom + distance)],
+                    to: [i(left), i(bottom + distance + reach.max(1.0))],
+                    stops: vec![
+                        (0, see_through(color, opacity)),
+                        (WHOLE, see_through(color, 0.0)),
+                    ],
+                },
+                stroke: (!filled).then(|| PathStroke {
+                    width: stroke,
+                    ..PathStroke::default()
+                }),
+            });
+        }
+    }
+    emit_effects_behind(silhouette, stroke, effects, theme, 1.0, out);
+}
+
 pub(crate) fn emit_shape(
     doc: &Document,
     shape: &Shape,
     rect: RectTwip,
     out: &mut Vec<DrawCommand>,
 ) {
+    emit_shape_with(doc, shape, rect, Vec::new(), out);
+}
+
+/// Draws a shape with its text, which is turned in space as well.
+fn emit_shape_with(
+    doc: &Document,
+    shape: &Shape,
+    rect: RectTwip,
+    text: Vec<DrawCommand>,
+    out: &mut Vec<DrawCommand>,
+) {
+    if shape.effects.solid.as_ref().is_none_or(|s| s.is_flat()) {
+        emit_flat_shape(doc, shape, rect, out);
+        out.extend(text);
+        return;
+    }
+    let theme = &doc.theme;
+    let frame = [emu(rect.x), emu(rect.y), emu(rect.width), emu(rect.height)];
+    let [x, y, w, h] = frame;
+    let filled = !shape.fill.is_none() && !shape.geometry.is_line();
+    let [a, b, c, d, e, f] = shape.transform.matrix(x, y, w, h);
+    let around: Vec<Step> = silhouette(&shape_outline(shape, rect), filled)
+        .iter()
+        .map(|s| s.map(|px, py| (a * px + c * py + e, b * px + d * py + f)))
+        .collect();
+    let main = shape.fill.main_tone();
+    let thing = Thing {
+        frame,
+        outline: &around,
+        filled,
+        tone: main.map_or(SHADE, |t| tone_color(t, theme)),
+        effects: &shape.effects,
+        theme,
+    };
+    let Some((space, seen)) = thing.seen() else {
+        return;
+    };
+    let line = shape.line.as_ref().filter(|_| !filled);
+    let stroke = line.map_or(0, |l| stroke_of(l).width);
+    emit_behind(shape, &to_ops(&seen), stroke, filled, theme, out);
+    // What belongs to the front moves with it.
+    let front = Shape {
+        effects: Effects {
+            shadow: shape.effects.shadow.clone().filter(|s| s.inner),
+            soft_edge: shape.effects.soft_edge,
+            ..Effects::default()
+        },
+        ..shape.clone()
+    };
+    let mut flat = Vec::new();
+    emit_flat_shape(doc, &front, rect, &mut flat);
+    flat.extend(text);
+    thing.emit(&space, &flat, out);
+}
+
+fn emit_flat_shape(doc: &Document, shape: &Shape, rect: RectTwip, out: &mut Vec<DrawCommand>) {
     let theme = &doc.theme;
     let frame = [emu(rect.x), emu(rect.y), emu(rect.width), emu(rect.height)];
     let [x, y, w, h] = frame;
@@ -809,37 +959,7 @@ pub(crate) fn emit_shape(
         .collect();
     let stroke = line.filter(|_| !filled).map_or(0, |l| stroke_of(l).width);
     let effects = &shape.effects;
-    if let Some(reflection) = &effects.reflection {
-        let opacity = f64::from(reflection.opacity) / 1000.0;
-        let main = shape.fill.main_tone().or(line.map(|l| &l.tone));
-        let color = main.map_or(SHADE, |t| tone_color(t, theme));
-        let bottom = shape.transform.bounding_rect(rect).bottom();
-        let bottom = emu(bottom);
-        let distance = reflection.distance.0 as f64;
-        let mirrored = crate::soft::to_steps(&silhouette);
-        let mirrored = mirrored
-            .iter()
-            .map(|s| s.map(|x, y| (x, 2.0 * bottom - y + distance)));
-        let height = emu(shape.transform.bounding_rect(rect).height);
-        let reach = height * f64::from(reflection.size) / 1000.0;
-        let i = |v: f64| v.round().clamp(-2e9, 2e9) as i32;
-        out.push(DrawCommand::DrawPath {
-            path: mirrored.map(to_op).collect(),
-            paint: Paint::Linear {
-                from: [i(x), i(bottom + distance)],
-                to: [i(x), i(bottom + distance + reach.max(1.0))],
-                stops: vec![
-                    (0, see_through(color, opacity)),
-                    (WHOLE, see_through(color, 0.0)),
-                ],
-            },
-            stroke: (!filled).then(|| PathStroke {
-                width: stroke,
-                ..PathStroke::default()
-            }),
-        });
-    }
-    emit_effects_behind(&silhouette, stroke, effects, theme, 1.0, out);
+    emit_behind(shape, &silhouette, stroke, filled, theme, out);
 
     let soft = effects.soft_edge.filter(|r| r.0 > 0 && filled);
     if let (Some(radius), Some(tone)) = (soft, shape.fill.main_tone()) {
@@ -892,7 +1012,7 @@ pub(crate) fn emit_shape(
 }
 
 pub(crate) fn emit_picture(
-    (theme, fonts): (&Theme, &FontDatabase),
+    (theme, fonts, media): (&Theme, &FontDatabase, &kata_primitives::Files),
     media_id: &str,
     rect: RectTwip,
     crop: ImageCrop,
@@ -918,14 +1038,32 @@ pub(crate) fn emit_picture(
     }
     let [x, y, w, h] = [emu(rect.x), emu(rect.y), emu(rect.width), emu(rect.height)];
     let tint = PictureTint::new(format, theme, (w, h));
-    let image = |dest, transform, tint| DrawCommand::DrawImage {
-        media_id: media_id.to_string(),
-        dest,
-        crop,
-        transform,
-        tint,
+    let drawing = media.get(media_id).filter(|b| is_metafile(b));
+    let image = |dest, transform, tint| {
+        if let Some(bytes) = drawing {
+            return metafile_commands(bytes, media_id, fonts, dest, crop, transform);
+        }
+        vec![DrawCommand::DrawImage {
+            media_id: media_id.to_string(),
+            dest,
+            crop,
+            transform,
+            tint,
+        }]
     };
     let effects = &format.effects;
+    if effects.solid.as_ref().is_some_and(|s| !s.is_flat()) {
+        emit_picture_in_space(
+            (theme, fonts, media),
+            media_id,
+            rect,
+            crop,
+            transform,
+            format,
+            out,
+        );
+        return;
+    }
     let plain_shape = format.geometry.is_rect();
     let shape = outline(&format.geometry, w, h);
     let [a, b, c, d, e, f] = transform.matrix(x, y, w, h);
@@ -952,11 +1090,14 @@ pub(crate) fn emit_picture(
             fade: Some((reflection.opacity, reflection.size)),
             ..tint
         };
-        out.push(image(dest, mirror, tint));
+        // A reflection fades, which a drawing cannot.
+        if drawing.is_none() {
+            out.extend(image(dest, mirror, tint));
+        }
     }
     emit_effects_behind(&silhouette, 0, effects, theme, 1.0, out);
     if plain_shape && format.line.is_none() {
-        out.push(image(rect, transform, tint));
+        out.extend(image(rect, transform, tint));
     } else {
         let turns = !transform.is_identity();
         if turns {
@@ -976,7 +1117,7 @@ pub(crate) fn emit_picture(
             let clip: Vec<Step> = clip.flat_map(on_page).collect();
             out.push(DrawCommand::PushClipPath(to_ops(&clip)));
         }
-        out.push(image(rect, ObjectTransform::default(), tint));
+        out.extend(image(rect, ObjectTransform::default(), tint));
         if !plain_shape {
             out.push(DrawCommand::PopClip);
         }
@@ -992,6 +1133,48 @@ pub(crate) fn emit_picture(
     emit_inner_shadow(&silhouette, effects, theme, out);
 }
 
+fn emit_picture_in_space(
+    scene: (&Theme, &FontDatabase, &kata_primitives::Files),
+    media_id: &str,
+    rect: RectTwip,
+    crop: ImageCrop,
+    transform: ObjectTransform,
+    format: &PictureFormat,
+    out: &mut Vec<DrawCommand>,
+) {
+    let theme = scene.0;
+    let frame = [emu(rect.x), emu(rect.y), emu(rect.width), emu(rect.height)];
+    let [x, y, w, h] = frame;
+    let [a, b, c, d, e, f] = transform.matrix(x, y, w, h);
+    let around: Vec<Step> = silhouette(&outline(&format.geometry, w, h), true)
+        .iter()
+        .map(|s| s.map(|px, py| (a * px + c * py + e, b * px + d * py + f)))
+        .collect();
+    let thing = Thing {
+        frame,
+        outline: &around,
+        filled: true,
+        tone: SHADE,
+        effects: &format.effects,
+        theme,
+    };
+    let Some((space, seen)) = thing.seen() else {
+        return;
+    };
+    emit_effects_behind(&to_ops(&seen), 0, &format.effects, theme, 1.0, out);
+    let front = PictureFormat {
+        effects: Effects {
+            shadow: format.effects.shadow.clone().filter(|s| s.inner),
+            soft_edge: format.effects.soft_edge,
+            ..Effects::default()
+        },
+        ..format.clone()
+    };
+    let mut flat = Vec::new();
+    emit_picture(scene, media_id, rect, crop, transform, &front, &mut flat);
+    thing.emit(&space, &flat, out);
+}
+
 /// What a shape without text looks like in this place.
 pub fn shape_commands(doc: &Document, shape: &Shape, rect: RectTwip) -> Vec<DrawCommand> {
     let mut out = Vec::new();
@@ -1002,6 +1185,7 @@ pub fn shape_commands(doc: &Document, shape: &Shape, rect: RectTwip) -> Vec<Draw
 /// What a picture looks like in this place.
 pub fn picture_commands(
     theme: (&Theme, &FontDatabase),
+    media: &kata_primitives::Files,
     media_id: &str,
     rect: RectTwip,
     crop: ImageCrop,
@@ -1009,7 +1193,9 @@ pub fn picture_commands(
 ) -> Vec<DrawCommand> {
     let mut out = Vec::new();
     let transform = ObjectTransform::default();
-    emit_picture(theme, media_id, rect, crop, transform, format, &mut out);
+    let (theme, fonts) = theme;
+    let scene = (theme, fonts, media);
+    emit_picture(scene, media_id, rect, crop, transform, format, &mut out);
     out
 }
 
@@ -1025,21 +1211,7 @@ pub(crate) fn emit_span_effects(
         if crate::text_marks::draw_relief(&span.props, &span.outline, origin, out) {
             return true;
         }
-        if span.outline.is_empty() {
-            return false;
-        }
-        // Wide or narrow letters.
-        let [x, y] = [origin.0.0 * 635, origin.1.0 * 635];
-        let moved = crate::soft::to_steps(&span.outline);
-        let moved = moved
-            .iter()
-            .map(|s| s.map(|a, b| (a + f64::from(x), b + f64::from(y))));
-        out.push(DrawCommand::DrawPath {
-            path: moved.map(to_op).collect(),
-            paint: Paint::Solid(span.props.color),
-            stroke: None,
-        });
-        return true;
+        return false;
     };
     let (dx, dy) = (emu(origin.0), emu(origin.1));
     let steps = crate::soft::to_steps(&span.outline);

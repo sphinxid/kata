@@ -10,7 +10,8 @@ both.
   not run on GitHub yet, so run it after adding a library.
 - **Fonts** that are built in need the SIL Open Font License or Apache-2.0, with the text in
   `assets/fonts/LICENSES`.
-- **Icons** are from WordCraft; see [their note](../crates/kata-ui/assets/icons/README.md).
+- **Icons** are drawn for Kata. Do not copy them from other programs; how they are made is in
+  [their note](../crates/kata-ui/assets/icons/README.md).
 
 ## Rules for code
 
@@ -40,8 +41,8 @@ both.
    it looks different.
 3. `cargo xtask ci` passes.
 4. The documents say what is true after the change.
-5. No personal or confidential documents, in tests or anywhere else. `.gitignore` leaves out all `.pdf`
-   and `.docx` files outside of `tests/corpus`.
+5. No personal or confidential documents, in tests or anywhere else. `.gitignore` leaves out all `.pdf`,
+   `.doc`, `.docx` and `.xlsx` files outside of `tests/corpus`.
 
 For a big change, such as a new format or another structure of the document, open an issue first and
 describe what it is for and how it would work.

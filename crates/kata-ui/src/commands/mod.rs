@@ -7,7 +7,7 @@ pub(crate) mod extra;
 mod insert;
 mod quick_tables;
 mod references;
-mod review;
+pub(crate) mod review;
 mod table;
 mod text;
 
@@ -21,6 +21,7 @@ use kata_primitives::{Color, Twip};
 
 use kata_model::shape::{Fill, TextAnchor, TextTurn};
 
+use crate::background_tool::BackgroundCommand;
 use crate::chart_edit::ChartCommand;
 use crate::colors::ColorFor;
 use crate::control_edit::{ControlCommand, NewControl};
@@ -124,6 +125,8 @@ pub enum WordCommand {
     RemoveCoverPage,
     PaperSize(u8),
     KeepDesign,
+    BrowseThemes,
+    SaveTheme,
     Hyphenate(bool),
     PageText(PageTextDirection),
     FitOnePage,
@@ -342,6 +345,7 @@ pub enum WordCommand {
     CropTool,
     ResetPictureLook,
     RemoveBackground,
+    Background(BackgroundCommand),
     FillWithPicture,
     TurnText(TextTurn),
     AnchorText(TextAnchor),
@@ -668,6 +672,9 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "Theme Fonts...", "" => C::Gallery(Gallery::ThemeFonts);
         "Paragraph Spacing...", "" => C::Gallery(Gallery::Spacing);
         "Set as Default for New Documents", "" => C::KeepDesign;
+        "Themes...", "" => C::Gallery(Gallery::Themes);
+        "Browse for Themes...", "" => C::BrowseThemes;
+        "Save Current Theme...", "" => C::SaveTheme;
     ]
     DESIGN, "Page Background": [
         "Watermark...", "" => C::Form(FormKind::Watermark);
@@ -689,7 +696,9 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "Fit One Page", "" => C::FitOnePage;
         "Text Direction: Horizontal", "" => C::PageText(PageTextDirection::Horizontal);
         "Text Direction: Vertical", "" => C::PageText(PageTextDirection::Vertical);
-        "Text Direction: Upwards", "" => C::PageText(PageTextDirection::Upwards);
+        "Text Direction: Rotate All Text 90°", "" => C::PageText(PageTextDirection::Turned);
+        "Text Direction: Rotate All Text 270°", "" => C::PageText(PageTextDirection::Upwards);
+        "Text Direction: Rotate Asian Characters 270°", "" => C::PageText(PageTextDirection::AsianTurned);
     ]
     LAYOUT, "Hyphenation": [
         "Hyphenation: None", "" => C::Hyphenate(false);
@@ -769,12 +778,15 @@ pub const COMMANDS: &[CommandInfo] = commands![
     ]
     MAILINGS, "Start Mail Merge": [
         "Start Mail Merge: Letters", "" => M(Mail::Start(Some(MergeKind::Letters)));
+        "Start Mail Merge: E-mail Messages", "" => M(Mail::Start(Some(MergeKind::Email)));
         "Start Mail Merge: Envelopes...", "" => M(Mail::Start(Some(MergeKind::Envelopes)));
         "Start Mail Merge: Labels...", "" => M(Mail::Start(Some(MergeKind::Labels)));
         "Start Mail Merge: Directory", "" => M(Mail::Start(Some(MergeKind::Directory)));
         "Start Mail Merge: Normal Word Document", "" => M(Mail::Start(None));
+        "Step-by-Step Mail Merge Wizard...", "" => M(Mail::Steps);
         "Select Recipients: Type a New List...", "" => C::Form(FormKind::NewList);
         "Select Recipients: Use an Existing List...", "" => M(Mail::UseList);
+        "Select Recipients: Choose from Outlook Contacts...", "" => C::Form(FormKind::Contacts);
         "Edit Recipient List...", "Alt+Shift+E" => M(Mail::EditRecipients);
     ]
     MAILINGS, "Write & Insert Fields": [
@@ -809,6 +821,9 @@ pub const COMMANDS: &[CommandInfo] = commands![
             => C::Form(FormKind::FinishMerge { print: false });
         "Print Merged Documents...", "Alt+Shift+M"
             => C::Form(FormKind::FinishMerge { print: true });
+        "Send E-mail Messages...", "" => C::Form(FormKind::MergeEmail);
+        "Mail Account...", "" => C::Form(FormKind::MailAccount);
+        "Stop Sending Messages", "" => M(Mail::StopSending);
     ]
     REVIEW, "Comments": [
         "Reply to Comment...", "" => C::Ask(Prompt::CommentReply);
@@ -926,7 +941,8 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "Change Picture...", "" => C::ChangePicture;
         "Crop by Dragging", "" => C::CropTool;
         "Crop to Shape...", "" => C::Gallery(Gallery::CropToShape);
-        "Remove or Restore Background", "" => C::RemoveBackground;
+        "Remove Background", "" => C::RemoveBackground;
+        "Restore Background", "" => C::Background(BackgroundCommand::Discard);
         "Compress Pictures...", "" => C::Gallery(Gallery::Compress);
         "Reset Picture Look", "" => C::ResetPictureLook;
         "Format Picture...", "" => C::FormatObject;
@@ -938,6 +954,7 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "Artistic Effects...", "" => C::Gallery(Gallery::Artistic);
         "Picture Transparency...", "" => C::Gallery(Gallery::Transparency);
         "Picture Styles...", "" => C::Gallery(Gallery::PictureStyles);
+        "Picture Layout...", "" => C::Gallery(Gallery::PictureLayouts);
         "Picture Border...", "" => C::Gallery(Gallery::Outline);
         "Picture Effects...", "" => C::Gallery(Gallery::Effects);
     ]
@@ -946,6 +963,7 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "Chart...", "" => C::Form(FormKind::InsertChart);
         "SmartArt...", "" => C::Form(FormKind::InsertDiagram);
         "Icons...", "" => C::Gallery(Gallery::Icons);
+        "Search Icons...", "" => C::Form(FormKind::Icons);
         "WordArt...", "" => C::Gallery(Gallery::WordArt);
         "Screenshot", "" => C::Screenshot { part: false };
         "Screen Clipping", "" => C::Screenshot { part: true };
@@ -970,6 +988,8 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "Shape Fill...", "" => C::Gallery(Gallery::Fill);
         "Shape Outline...", "" => C::Gallery(Gallery::Outline);
         "Shape Effects...", "" => C::Gallery(Gallery::Effects);
+        "3-D Format and Rotation...", "" => C::Form(FormKind::ThreeD);
+        "Gradient Fill...", "" => C::Form(FormKind::GradientFill);
         "Text Direction in Shape...", "" => C::Gallery(Gallery::TextDirection);
         "Align Text in Shape...", "" => C::Gallery(Gallery::AlignText);
         "Transform Text...", "" => C::Gallery(Gallery::Transform);
@@ -1042,6 +1062,8 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "SmartArt Layouts...", "" => C::Gallery(Gallery::DiagramLayouts);
         "Change SmartArt Colors...", "" => C::Gallery(Gallery::DiagramColors);
         "SmartArt Styles...", "" => C::Gallery(Gallery::DiagramStyles);
+        "Shape Picture...", "" => C::Diagram(DiagramCommand::Picture);
+        "Remove Shape Picture", "" => C::Diagram(DiagramCommand::NoPicture);
         "Reset Graphic", "" => C::Diagram(DiagramCommand::Reset);
     ]
     CHART, "Chart": [
@@ -1165,6 +1187,8 @@ pub const COMMANDS: &[CommandInfo] = commands![
         "Mark as Final (on/off)", "" => C::MarkFinal;
         "Always Open Read-Only (on/off)", "" => C::ReadOnlyAdvice;
         "Encrypt with Password...", "" => C::Form(FormKind::EncryptFile);
+        "Sign This Document...", "" => C::Form(FormKind::Sign);
+        "View Signatures...", "" => C::Form(FormKind::Signatures);
     ]
     None, "File": [
         "AutoSave (on/off)", "" => C::AutoSave;
@@ -1261,6 +1285,7 @@ impl AppController {
 
     pub fn run_word_command(&mut self, command: WordCommand) {
         self.active_popover = None;
+        self.before_command(&command);
         // What the buttons of the File page do shows above the document, except for a switch.
         if self.backstage_open && command != WordCommand::AutoSave {
             self.close_backstage();
@@ -1283,6 +1308,13 @@ impl AppController {
             C::RemoveCoverPage => self.remove_cover_page(),
             C::PaperSize(n) => self.use_paper(n.into()),
             C::KeepDesign => self.keep_design(),
+            C::BrowseThemes => {
+                self.open_builtin_file_browser(crate::file_panel::FilePanelMode::LoadTheme, "");
+            }
+            C::SaveTheme => {
+                let name = format!("{}.thmx", self.doc.theme.name);
+                self.open_builtin_file_browser(crate::file_panel::FilePanelMode::SaveTheme, &name);
+            }
             C::Hyphenate(on) => self.set_hyphenation(on),
             C::PageText(direction) => self.turn_page_text(direction),
             C::Look(command) => self.run_view_command(command),
@@ -1554,7 +1586,9 @@ impl AppController {
             C::HideAll(hidden) => self.hide_all(hidden),
             C::CropTool => self.toggle_crop_tool(),
             C::ResetPictureLook => self.reset_picture_look(),
-            C::RemoveBackground => self.toggle_background(),
+            C::RemoveBackground if self.background.is_some() => {}
+            C::RemoveBackground => self.begin_background(),
+            C::Background(command) => self.run_background_command(command),
             C::FillWithPicture => {
                 if self.selected_shape().is_some() {
                     self.open_builtin_file_browser(crate::file_panel::FilePanelMode::ShapeFill, "");
@@ -1591,6 +1625,9 @@ impl AppController {
             C::MathAlign(align) => self.align_equation(align),
             C::MathNumber => self.number_equation(),
             C::MathStructure(change) => self.change_structure(change),
+            C::ChangePicture if self.selected_diagram().is_some() => {
+                self.run_diagram_command(DiagramCommand::Picture);
+            }
             C::ChangePicture => {
                 if self.selected_object().is_some() {
                     self.open_builtin_file_browser(

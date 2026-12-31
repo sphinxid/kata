@@ -911,8 +911,10 @@ impl<'a> TextCopy<'a> {
                 if !media_id.is_empty() {
                     *media_id = self.picture(ctrl, media_id)?;
                 }
-                if let Some(source) = &mut format.look.source {
-                    source.media_id = self.picture(ctrl, &source.media_id)?;
+                let others: Vec<String> = format.other_media().map(str::to_string).collect();
+                for old in others {
+                    let new = self.picture(ctrl, &old)?;
+                    format.rename_media(&old, &new);
                 }
             }
             _ => {}

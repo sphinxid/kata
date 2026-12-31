@@ -33,10 +33,15 @@ pub enum MailCommand {
     UpdateLabels,
     Preview,
     Go(Step),
+    /// Leaves out the recipient that the preview shows.
+    Exclude,
+    StopSending,
+    /// Opens the pane that leads through a mail merge.
+    Steps,
 }
 
 /// Recipients as they were read from the file that the document names.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Mail {
     pub list: RecipientList,
     /// Where the list is from, as in the settings of the document
@@ -49,6 +54,13 @@ pub struct Mail {
     /// A list that waits for a name of its file, or for a choice of the sheet
     pub(crate) new_list: Option<RecipientList>,
     pub(crate) lists: Vec<kata_io::NamedList>,
+    /// Where the pane with the steps is, from 0
+    pub step: usize,
+    /// Kept only as long as the program runs
+    pub(crate) password: String,
+    pub(crate) sending: Option<crate::forms::Sending>,
+    /// What went wrong with the messages
+    pub(crate) report: Vec<String>,
 }
 
 /// What a field for mail merge shows before there is a recipient.
@@ -244,7 +256,12 @@ impl AppController {
             }
             MailCommand::Start(Some(kind)) => {
                 self.edit_merge("Start Mail Merge", |how| how.kind = kind);
+                if kind == MergeKind::Email {
+                    // Messages have no pages.
+                    self.set_view(crate::controller::ViewMode::WebLayout);
+                }
                 self.say(match kind {
+                    MergeKind::Email => "Each recipient gets a message of their own",
                     MergeKind::Directory => "Each recipient gets an entry in one document",
                     _ => "Each recipient gets a letter of their own",
                 });
@@ -269,6 +286,11 @@ impl AppController {
                 self.relayout();
             }
             MailCommand::Preview => self.go_to_recipient(self.mail.at),
+            MailCommand::Exclude => self.exclude_recipient(),
+            MailCommand::StopSending => self.stop_sending(),
+            MailCommand::Steps => {
+                self.toggle_side_pane(crate::side_panes::SidePane::MergeSteps);
+            }
             MailCommand::Go(step) => {
                 let last = self.recipients().len().saturating_sub(1);
                 self.go_to_recipient(match step {

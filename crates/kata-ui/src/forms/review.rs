@@ -608,6 +608,10 @@ impl AppController {
     }
 
     pub(crate) fn toggle_final(&mut self) {
+        if !self.doc.signatures().is_empty() {
+            self.open_form(FormKind::Signatures);
+            return;
+        }
         let on = !self.doc.settings.is_final;
         if on && self.doc.protection().is_some() {
             self.say("Stop the protection of the document first");

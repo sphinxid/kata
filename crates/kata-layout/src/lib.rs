@@ -7,16 +7,22 @@ pub mod fonts;
 pub mod geometry;
 pub mod graphic;
 pub mod hyphenation;
+mod kept;
+mod margins;
 pub mod math;
+pub mod metafile;
 pub mod objects;
 pub mod paginator;
 pub mod paragraph;
 mod shaping;
 pub mod soft;
+mod solid;
+mod symbols;
 mod system_fonts;
 pub mod table;
 mod text_marks;
 pub mod tint;
+mod vertical;
 pub mod word_art;
 
 pub use display::{
@@ -28,14 +34,14 @@ pub use font_catalog::{
     primary_catalog_font_for_script,
 };
 /// What renderers need, so that they can do without the document model.
-pub use kata_model::shape::{ArtisticEffect, PictureSource};
+pub use kata_model::shape::{ArtisticEffect, BackgroundMark, PictureSource};
 pub use kata_model::{ImageCrop, ObjectTransform};
 
 pub use fonts::{FontDatabase, FontId, FontMetrics, FontMode, FontStyleKey};
 pub use math::{LaidOutMathBox, MathLayouter, MathPlace, MathRow};
 pub use paginator::{
-    LayoutConfig, LayoutEngine, LayoutError, LayoutPage, LayoutSnapshot, PageStartCheckpoint,
-    PlacedFloat, PlacedLine, PlacedText,
+    LayoutConfig, LayoutEngine, LayoutError, LayoutPage, LayoutSnapshot, PlacedFloat, PlacedLine,
+    PlacedText,
 };
 pub use paragraph::{
     ExclusionZone, FieldEvalContext, LaidOutParagraph, LineBox, LineImage, LineSpan,

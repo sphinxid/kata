@@ -42,7 +42,7 @@ pub fn read_recipient_lists(path: &Path) -> Result<Vec<NamedList>, IoError> {
         }
         "json" => one(parse_json_list(&text()?)?),
         "vcf" => one(parse_cards(&text()?)),
-        "csv" | "tsv" | "txt" | "tab" | "" => one(parse_csv_list(&text()?)),
+        "csv" | "tsv" | "txt" | "tab" | "" => one(short(parse_csv_list(&text()?))),
         _ => tables_of(&crate::open_document_file(path)?),
     };
     lists.retain(|l| !l.list.is_empty() || lists_nothing_else(kind));
@@ -50,6 +50,28 @@ pub fn read_recipient_lists(path: &Path) -> Result<Vec<NamedList>, IoError> {
         return Err(IoError::Format("there is no list of people in it".into()));
     }
     Ok(lists)
+}
+
+/// Outlook writes about ninety columns for contacts, most of them empty. Those are left out.
+fn short(mut list: RecipientList) -> RecipientList {
+    const MANY: usize = 40;
+    if list.columns.len() < MANY {
+        return list;
+    }
+    let used: Vec<bool> = (0..list.columns.len())
+        .map(|n| {
+            list.rows
+                .iter()
+                .any(|r| r.get(n).is_some_and(|v| !v.is_empty()))
+        })
+        .collect();
+    let keep = |row: &mut Vec<String>| {
+        let mut used = used.iter();
+        row.retain(|_| used.next().is_none_or(|u| *u));
+    };
+    keep(&mut list.columns);
+    list.rows.iter_mut().for_each(keep);
+    list
 }
 
 /// A list without entries is still one that can be filled in.
@@ -176,10 +198,47 @@ pub fn parse_json_list(json: &str) -> Result<RecipientList, IoError> {
     Ok(RecipientList { columns, rows })
 }
 
+/// Reads `=C3=BC` in an encoding such as `Windows-1252`. Line breaks become spaces.
+fn quoted_printable(text: &str, encoding: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('=') {
+        bytes.extend(rest[..at].bytes());
+        let code = rest.get(at + 1..at + 3);
+        let code = code.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match code {
+            Some(b'\r') => {}
+            Some(b'\n') => bytes.push(b' '),
+            Some(byte) => bytes.push(byte),
+            None => bytes.push(b'='),
+        }
+        rest = &rest[at + if code.is_some() { 3 } else { 1 }..];
+    }
+    bytes.extend(rest.bytes());
+    let encoding = encoding_rs::Encoding::for_label(encoding.as_bytes());
+    let encoding = encoding.unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(&bytes).0.into_owned()
+}
+
 /// Reads an address book of contact cards.
 fn parse_cards(text: &str) -> RecipientList {
-    // Long lines go on after a space.
-    let text = text
+    // Long lines go on after a space, and in the way of Outlook after a `=`.
+    let mut whole = String::with_capacity(text.len());
+    let mut goes_on = false;
+    for line in text.lines() {
+        if !goes_on {
+            whole.push('\n');
+        }
+        let head = line.split(':').next().unwrap_or("").to_ascii_uppercase();
+        let quoted = goes_on || head.contains("QUOTED-PRINTABLE");
+        goes_on = quoted && line.ends_with('=');
+        whole.push_str(if goes_on {
+            &line[..line.len() - 1]
+        } else {
+            line
+        });
+    }
+    let text = whole
         .replace("\r\n", "\n")
         .replace("\n ", "")
         .replace("\n\t", "");
@@ -196,6 +255,11 @@ fn parse_cards(text: &str) -> RecipientList {
         let key = key.rsplit('.').next().unwrap_or("");
         let kinds: Vec<String> = name.map(str::to_ascii_uppercase).collect();
         let is = |kind: &str| kinds.iter().any(|k| k.contains(kind));
+        let decoded = is("QUOTED-PRINTABLE").then(|| {
+            let label = kinds.iter().find_map(|k| k.strip_prefix("CHARSET="));
+            quoted_printable(value, label.unwrap_or("UTF-8"))
+        });
+        let value = decoded.as_deref().unwrap_or(value);
         let mut parts: Vec<String> = vec![String::new()];
         let mut chars = value.chars();
         while let Some(c) = chars.next() {
@@ -320,5 +384,23 @@ mod tests {
         assert_eq!(list.value(0, "E-mail Address"), Some("ada@example.com"));
         assert_eq!(list.value(1, "First Name"), Some("Alan M."));
         assert_eq!(list.value(1, "Last Name"), Some("Turing"));
+    }
+
+    #[test]
+    fn contact_cards_of_outlook() {
+        let list = parse_cards(
+            "BEGIN:VCARD\r\nVERSION:2.1\r\nN;LANGUAGE=en-us;CHARSET=Windows-1252;\
+             ENCODING=QUOTED-PRINTABLE:M=FCller;Zo=EB\r\n\
+             ADR;WORK;PREF;ENCODING=QUOTED-PRINTABLE:;;1 Main St=0D=0A=\r\n\
+             Floor 2;Bonn;;53111;Germany\r\n\
+             EMAIL;PREF;INTERNET:zoe@example.org\r\nEND:VCARD\r\n",
+        );
+        let row = &list.rows[0];
+        assert_eq!((row[1].as_str(), row[2].as_str()), ("Zoë", "Müller"));
+        assert_eq!(
+            (row[4].as_str(), row[6].as_str()),
+            ("1 Main St Floor 2", "Bonn")
+        );
+        assert_eq!(row[12], "zoe@example.org");
     }
 }

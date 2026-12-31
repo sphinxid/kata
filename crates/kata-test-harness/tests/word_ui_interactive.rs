@@ -248,7 +248,7 @@ fn word_ui_full_interactive_clicks_drags_and_screenshots() {
 /// Font/Paragraph/PageSetup/WordCount/Shortcuts dialogs, Hyperlink (`Ctrl+K`),
 /// Multi-Paragraph selection editing & copy/paste, and `.txt`/`.tex` format support.
 #[test]
-fn wordcraft_parity_dialogs_palette_context_menu_mailings_and_multiparagraph() {
+fn word_parity_dialogs_palette_context_menu_mailings_and_multiparagraph() {
     let dump_dir = std::env::var("KATA_DUMP_UI_SCREENSHOTS").ok();
     let mut renderer = CpuPageRenderer::new();
 

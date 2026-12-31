@@ -4,6 +4,7 @@ use std::io::Cursor;
 use kata_model::shape::{ArtisticEffect, Fill, Geometry, Recolor, TextAnchor, TextTurn};
 use kata_model::{Document, FloatingObject, Shape, WrapMode};
 use kata_primitives::{RectTwip, Twip};
+use kata_ui::background_tool::BackgroundCommand;
 use kata_ui::commands::{Prompt, WordCommand as C};
 use kata_ui::gallery::Gallery;
 use kata_ui::object_change::{Change, EffectChange, LineChange, Setting};
@@ -643,12 +644,81 @@ fn removing_the_background_keeps_the_middle() {
     let (mut ctrl, _) = with_picture();
     let original = picture(&ctrl).0;
     run(&mut ctrl, C::RemoveBackground);
+    assert_eq!(picture(&ctrl).0, original, "not before it is kept");
+    assert!(has_button(&ctrl, "Mark Areas to Remove"));
+    run(&mut ctrl, C::Background(BackgroundCommand::Keep));
     let bytes = &ctrl.doc.media[&picture(&ctrl).0];
     let image = image::load_from_memory(bytes).unwrap().to_rgba8();
     assert_eq!(image.get_pixel(3, 3)[3], 0, "the white around it is gone");
     assert_eq!(image.get_pixel(200, 150)[3], 255);
     run(&mut ctrl, C::RemoveBackground);
-    assert_eq!(picture(&ctrl).0, original, "the second time brings it back");
+    run(&mut ctrl, C::Background(BackgroundCommand::Discard));
+    assert_eq!(picture(&ctrl).0, original, "all of it is back");
+}
+
+fn has_button(ctrl: &AppController, label: &str) -> bool {
+    let frame = build_word_ui_frame(ctrl);
+    let text = |c: &kata_render::UiDrawCmd| match c {
+        kata_render::UiDrawCmd::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    };
+    let all: Vec<String> = frame.front.iter().filter_map(text).collect();
+    label.split(' ').all(|w| all.iter().any(|t| t.contains(w)))
+}
+
+#[test]
+fn lines_say_what_belongs_to_the_background() {
+    let (mut ctrl, object) = with_picture();
+    let steps = ctrl.doc.undo_stack.undo.len();
+    run(&mut ctrl, C::RemoveBackground);
+    run(&mut ctrl, C::Background(BackgroundCommand::MarkRemove));
+    let f = ctrl.object_frame(object, (0.0, 0.0)).unwrap();
+    // The middle belongs to the subject until a line says otherwise.
+    let from = (f.cx - f.w * 0.1, f.cy);
+    drag(&mut ctrl, from, (f.cx + f.w * 0.1, f.cy), NONE);
+    run(&mut ctrl, C::Background(BackgroundCommand::MarkKeep));
+    let from = (f.cx - f.w * 0.48, f.cy - f.h * 0.48);
+    drag(&mut ctrl, from, (f.cx - f.w * 0.4, f.cy - f.h * 0.48), NONE);
+    drag(&mut ctrl, from, (f.cx - f.w * 0.4, f.cy - f.h * 0.40), NONE);
+    assert_eq!(ctrl.background.as_ref().map(|t| t.marks.len()), Some(3));
+    press(&mut ctrl, UiKey::Char('z'), CTRL);
+    assert_eq!(ctrl.background.as_ref().map(|t| t.marks.len()), Some(2));
+    assert_eq!(ctrl.doc.undo_stack.undo.len(), steps);
+
+    press(&mut ctrl, UiKey::Enter, NONE);
+    assert!(ctrl.background.is_none());
+    assert_eq!(ctrl.doc.undo_stack.undo.len(), steps + 1);
+    let (media, _, format) = picture(&ctrl);
+    let image = image::load_from_memory(&ctrl.doc.media[&media]).unwrap();
+    let image = image.to_rgba8();
+    let (w, h) = image.dimensions();
+    assert_eq!(image.get_pixel(w / 2, h / 2)[3], 0, "the middle is gone");
+    assert_eq!(image.get_pixel(w / 20, h / 50)[3], 255, "the corner stays");
+    let marks = format.look.source.map(|s| s.marks).unwrap_or_default();
+    assert_eq!(marks.len(), 2);
+
+    // The lines are in the file, and can be changed later.
+    let mut again = app();
+    again.doc = round_trip(&ctrl.doc);
+    assert_eq!(picture(&again).2.look.source.map(|s| s.marks), Some(marks));
+    ctrl.select_object(object);
+    run(&mut ctrl, C::RemoveBackground);
+    assert_eq!(ctrl.background.as_ref().map(|t| t.marks.len()), Some(2));
+    press(&mut ctrl, UiKey::Escape, NONE);
+    assert_eq!(picture(&ctrl).0, media, "Escape changes nothing");
+}
+
+#[test]
+fn a_click_next_to_the_picture_keeps_the_background_changes() {
+    let (mut ctrl, object) = with_picture();
+    let original = picture(&ctrl).0;
+    run(&mut ctrl, C::RemoveBackground);
+    let f = ctrl.object_frame(object, (0.0, 0.0)).unwrap();
+    let at = (f.cx, f.cy + f.h * 0.5 + 60.0);
+    drag(&mut ctrl, at, at, NONE);
+    assert!(ctrl.background.is_none());
+    ctrl.select_object(object);
+    assert_ne!(picture(&ctrl).0, original);
 }
 
 #[test]
@@ -886,4 +956,106 @@ fn new_word_art_keeps_its_own_colors() {
     let before = runs(&ctrl);
     type_text(&mut ctrl, "Gold");
     assert_eq!(runs(&ctrl), before);
+}
+
+fn form(ctrl: &mut AppController, action: kata_ui::form::FormAction) {
+    ctrl.dispatch_widget_action(WidgetAction::Form(Box::new(action)), 0.0, 0.0);
+}
+
+/// A rectangle that is selected.
+fn with_shape() -> (AppController, u32) {
+    let mut ctrl = app();
+    let id = draw(&mut ctrl, BOX, (2.0, 3.0), (4.0, 4.5));
+    (ctrl, id)
+}
+
+#[test]
+fn gradient_stops_can_be_added_moved_and_removed() {
+    use kata_ui::form::FormAction as F;
+    use kata_ui::forms::FormKind;
+    let (mut ctrl, id) = with_shape();
+    let before = shape(&ctrl, id).fill.clone();
+    run(&mut ctrl, C::Form(FormKind::GradientFill));
+    form(&mut ctrl, F::Press("add"));
+    let color = kata_model::ColorValue::Rgb(kata_primitives::Color::rgb(250, 10, 10));
+    form(&mut ctrl, F::Color("color", Some(color.clone())));
+    form(&mut ctrl, F::Step("position", 1));
+    form(&mut ctrl, F::Ok);
+    let Fill::Gradient(gradient) = shape(&ctrl, id).fill.clone() else {
+        panic!("a gradient");
+    };
+    let places: Vec<u16> = gradient.stops.iter().map(|s| s.at).collect();
+    assert_eq!(places, [0, 550, 1000]);
+    assert_eq!(gradient.stops[1].tone.color, color);
+
+    let again = round_trip(&ctrl.doc);
+    let kept = again.floats.values().find_map(|f| f.shape()).unwrap();
+    assert_eq!(kept.fill, Fill::Gradient(gradient));
+
+    run(&mut ctrl, C::Form(FormKind::GradientFill));
+    form(&mut ctrl, F::Choose("stops", 1));
+    form(&mut ctrl, F::Press("remove"));
+    form(&mut ctrl, F::Press("remove"));
+    form(&mut ctrl, F::Choose("kind", 1));
+    form(&mut ctrl, F::Ok);
+    let Fill::Gradient(gradient) = shape(&ctrl, id).fill.clone() else {
+        panic!("a gradient");
+    };
+    assert_eq!(gradient.stops.len(), 2, "two have to stay");
+    assert_eq!(gradient.kind, kata_model::shape::GradientKind::Radial);
+    press(&mut ctrl, UiKey::Char('z'), CTRL);
+    press(&mut ctrl, UiKey::Char('z'), CTRL);
+    assert_eq!(shape(&ctrl, id).fill.clone(), before);
+}
+
+#[test]
+fn shapes_and_pictures_turn_in_space() {
+    use kata_layout::DrawCommand;
+    use kata_ui::form::FormAction as F;
+    use kata_ui::forms::FormKind;
+    let commands = |ctrl: &AppController| ctrl.layout.pages[0].display_list.commands.clone();
+    let is_matrix = |c: &DrawCommand| matches!(c, DrawCommand::PushMatrix(_));
+    let (mut ctrl, id) = with_shape();
+    type_text(&mut ctrl, "On the box");
+    press(&mut ctrl, UiKey::Escape, NONE);
+    change(
+        &mut ctrl,
+        Change::Effect(EffectChange::Rotation(Some("isometricLeftDown"))),
+    );
+    assert_eq!(commands(&ctrl).iter().filter(|c| is_matrix(c)).count(), 1);
+    change(
+        &mut ctrl,
+        Change::Effect(EffectChange::Bevel(Some(
+            kata_model::shape::BevelKind::Circle,
+        ))),
+    );
+    run(&mut ctrl, C::Form(FormKind::ThreeD));
+    form(&mut ctrl, F::Step("depth", 10));
+    form(&mut ctrl, F::Step("turn_x", 1));
+    assert_eq!(ctrl.form.as_ref().unwrap().chosen("view"), Some(0));
+    form(&mut ctrl, F::Ok);
+    let solid = shape(&ctrl, id).effects.solid.clone().expect("in space");
+    assert_eq!(solid.turn[0], 50 * 60_000);
+    assert!(solid.depth.0 > 0 && solid.bevel.is_some());
+    let again = round_trip(&ctrl.doc);
+    let kept = again.floats.values().find_map(|f| f.shape()).unwrap();
+    assert_eq!(kept.effects.solid.as_ref(), Some(&solid));
+
+    change(&mut ctrl, Change::Effect(EffectChange::Solid(None)));
+    assert!(!commands(&ctrl).iter().any(is_matrix));
+
+    let (mut ctrl, _) = with_picture();
+    change(
+        &mut ctrl,
+        Change::Effect(EffectChange::Rotation(Some("perspectiveRelaxed"))),
+    );
+    let all = commands(&ctrl);
+    let pushed = all.iter().filter(|c| is_matrix(c)).count();
+    let popped = all.iter().filter(|c| **c == DrawCommand::PopTransform);
+    assert!(pushed > 20 && popped.count() == pushed);
+    let again = round_trip(&ctrl.doc);
+    let mut ctrl = app();
+    ctrl.doc = again;
+    let camera = picture(&ctrl).2.effects.solid.map(|s| s.camera);
+    assert_eq!(camera.as_deref(), Some("perspectiveRelaxed"));
 }

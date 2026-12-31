@@ -96,6 +96,13 @@ So a file can be opened, changed and saved without losing them. They are not sho
 Kata opens files that are encrypted by Word 2007 and later and saves them with the newer method (agile
 encryption, AES). The password for editing restrictions is stored as Word does it.
 
+### Signatures
+
+Kata signs a document as Word does (XML signatures in `_xmlsignatures`), with a certificate from a
+`.pfx`, `.p12` or `.pem` file or one it makes itself, and checks the signatures of a file it opens. A
+signed document cannot be edited until its signatures are removed. Kata checks that nothing was changed
+since; it does not check who issued the certificate.
+
 ### Limits for harmful files
 
 | Limit | Value |
@@ -111,5 +118,5 @@ XML entities are not expanded. The other formats have limits of their own.
 ### Known differences from Word
 
 - Saving compresses the package anew, so the file is not the same byte for byte, even without changes.
-- Kinds of charts and layouts of SmartArt that Kata does not know are kept; see
-  [10](10-word-parity-check.md).
+- Maps in charts are kept but not drawn. SmartArt with a layout that Kata does not know is shown as it
+  was saved.

@@ -15,6 +15,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 use crate::controller::{AppController, DragMode, Modifiers, UiEvent, UiKey};
 use crate::graphics::{CardState, Graphics};
 use crate::screen::{Screen, first_size};
+use crate::start_signal::StartSignal;
 use crate::widgets::{ActivePopover, HitTarget, UiRect, WidgetAction};
 use crate::workspace::{KeeperMaker, Shell, WindowKey, Workspace};
 
@@ -55,6 +56,7 @@ struct DesktopApp {
     panes: Vec<Pane>,
     proxy: EventLoopProxy<AidEvent>,
     graphics: Graphics,
+    start: StartSignal,
 }
 
 impl Pane {
@@ -453,6 +455,7 @@ impl DesktopApp {
                 logical(width),
                 logical(height),
             ));
+        let attrs = self.start.give(event_loop, attrs);
         let Ok(win) = event_loop.create_window(attrs) else {
             return;
         };
@@ -693,6 +696,7 @@ fn map_char_key(key: &Key) -> Option<UiKey> {
 pub fn run_desktop_app(
     mut controller: AppController,
     keepers: Option<KeeperMaker>,
+    start: StartSignal,
 ) -> Result<(), String> {
     tracing::info!("Starting Kata desktop shell");
     let event_loop = EventLoop::<AidEvent>::with_user_event()
@@ -710,6 +714,7 @@ pub fn run_desktop_app(
         panes: Vec::new(),
         proxy: event_loop.create_proxy(),
         graphics: Graphics::default(),
+        start,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.space.finish();

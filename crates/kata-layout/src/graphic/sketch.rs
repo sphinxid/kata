@@ -7,7 +7,7 @@ use kata_primitives::{Color, HalfPt, RectTwip, Twip};
 use crate::display::{DrawCommand, Paint, PathStroke, PositionedGlyph};
 use crate::fonts::{FontDatabase, FontId};
 use crate::geometry::{Outline, Shade, Step};
-use crate::objects::{paint_of, stroke_of, to_ops};
+use crate::objects::{emit_line, paint_of, to_ops};
 
 pub(crate) const EMU: f64 = 12_700.0;
 
@@ -25,6 +25,9 @@ pub(crate) struct Ink {
     pub bold: bool,
     pub color: Color,
 }
+
+/// A font, and whether it is bold and italic
+pub(crate) type Face = (FontId, bool, bool);
 
 pub(crate) struct Sketch<'a> {
     pub theme: &'a Theme,
@@ -97,7 +100,11 @@ impl<'a> Sketch<'a> {
     }
 
     pub fn outline(&mut self, steps: &[Step], line: &Line) {
-        self.stroke_with(steps, stroke_of(line), line.tone.resolve(self.theme));
+        let steps: Vec<Step> = steps
+            .iter()
+            .map(|s| s.map(|x, y| (x * EMU, y * EMU)))
+            .collect();
+        emit_line(&steps, line, self.theme, &mut self.out);
     }
 
     fn stroke_with(&mut self, steps: &[Step], stroke: PathStroke, color: Color) {
@@ -135,11 +142,19 @@ impl<'a> Sketch<'a> {
     }
 
     pub fn width(&self, text: &str, size: f64, bold: bool) -> f64 {
-        let font = self.font(bold);
+        self.width_in((self.font(bold), bold, false), text, size)
+    }
+
+    /// The font of this name; also whether it is bold and italic.
+    pub fn face(&self, name: &str, bold: bool, italic: bool) -> Face {
+        (self.fonts.resolve_font(name, bold, italic), bold, italic)
+    }
+
+    pub fn width_in(&self, (font, bold, italic): Face, text: &str, size: f64) -> f64 {
         let size = Self::half_points(size);
         let wide = |c| {
             self.fonts
-                .measure_char_with_fallback(font, bold, false, size, c)
+                .measure_char_with_fallback(font, bold, italic, size, c)
                 .2
         };
         text.chars().map(|c| f64::from(wide(c).0)).sum::<f64>() / 20.0
@@ -166,7 +181,22 @@ impl<'a> Sketch<'a> {
     }
 
     fn put(&mut self, text: &str, x: f64, baseline: f64, ink: Ink) {
-        let font = self.font(ink.bold);
+        self.put_in(
+            (self.font(ink.bold), ink.bold, false),
+            text,
+            (x, baseline),
+            ink,
+        );
+    }
+
+    /// Writes one line of text in this font, from here on.
+    pub fn put_in(
+        &mut self,
+        (font, bold, italic): Face,
+        text: &str,
+        (x, baseline): (f64, f64),
+        ink: Ink,
+    ) {
         let size = Self::half_points(ink.size);
         let mut at = twip(x);
         let mut run: Option<(FontId, Twip, String, Vec<PositionedGlyph>)> = None;
@@ -174,7 +204,7 @@ impl<'a> Sketch<'a> {
         for c in text.chars() {
             let (own, glyph_id, advance) = self
                 .fonts
-                .measure_char_with_fallback(font, ink.bold, false, size, c);
+                .measure_char_with_fallback(font, bold, italic, size, c);
             if run.as_ref().is_some_and(|r| r.0 != own) {
                 done.extend(run.take());
             }
@@ -194,6 +224,7 @@ impl<'a> Sketch<'a> {
         done.extend(run);
         for (font_id, origin_x, text, glyphs) in done {
             self.out.push(DrawCommand::DrawGlyphRun {
+                scale: 100,
                 font_id,
                 font_size: size,
                 origin_x,

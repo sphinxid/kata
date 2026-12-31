@@ -22,12 +22,12 @@ const MOST_SERIES: usize = 500;
 
 // ------------------------------------------------------------------------------------------ reading
 
-struct ChartReader<'a> {
-    colors: Colors<'a>,
-    theme: &'a Theme,
+pub(crate) struct ChartReader<'a> {
+    pub colors: Colors<'a>,
+    pub theme: &'a Theme,
 }
 
-fn val<'n>(node: &'n Node<'_>, name: &str) -> Option<&'n str> {
+pub(crate) fn val<'n>(node: &'n Node<'_>, name: &str) -> Option<&'n str> {
     node.child(name)?.attr("val")
 }
 
@@ -37,7 +37,7 @@ fn yes(node: &Node<'_>, name: &str) -> bool {
     child.is_some_and(|c| !matches!(c.attr("val"), Some("0" | "false")))
 }
 
-fn all_text(node: &Node<'_>, out: &mut String) {
+pub(crate) fn all_text(node: &Node<'_>, out: &mut String) {
     match node.name.as_str() {
         "t" => out.push_str(&node.text),
         "p" if !out.is_empty() => out.push('\n'),
@@ -116,12 +116,12 @@ impl ChartReader<'_> {
         (!out.trim().is_empty()).then_some(out)
     }
 
-    fn fill(&self, node: Option<&Node<'_>>) -> Option<Fill> {
+    pub fn fill(&self, node: Option<&Node<'_>>) -> Option<Fill> {
         read_fill(node?, self.colors, &|_| None, &Fill::None)
     }
 
     /// The colour of a series or of a part of it.
-    fn tone(&self, properties: Option<&Node<'_>>, line: bool) -> Option<Tone> {
+    pub fn tone(&self, properties: Option<&Node<'_>>, line: bool) -> Option<Tone> {
         let properties = properties?;
         if line {
             return Some(read_line(properties.child("ln"), self.colors, None)?.tone);
@@ -193,12 +193,31 @@ impl ChartReader<'_> {
         // Lines go over the columns, so the first group that is not one says what it is.
         let is_line = |g: &&&Node<'_>| g.name.starts_with("line");
         let main = groups.iter().find(|g| !is_line(g)).or(groups.first())?;
-        chart.kind = kind_of(main)?;
         let alone = groups.len() == 1;
-        if !alone && !matches!(chart.kind.kind, ChartKind::Column | ChartKind::Line) {
-            return None;
+        let prices = groups.iter().find(|g| g.name == "stockChart");
+        if let Some(prices) = prices {
+            let volume = groups.iter().find(|g| g.name == "barChart");
+            if groups.len() != 1 + usize::from(volume.is_some()) {
+                return None;
+            }
+            let count = prices.children.iter().filter(|c| c.name == "ser").count();
+            chart.kind = ChartType {
+                kind: ChartKind::Stock,
+                form: u8::from(count > 3) + 2 * u8::from(volume.is_some()),
+                ..ChartType::default()
+            };
+        } else {
+            chart.kind = kind_of(main)?;
+            if !alone && !matches!(chart.kind.kind, ChartKind::Column | ChartKind::Line) {
+                return None;
+            }
         }
-        if let Some(gap) = main.child("gapWidth").and_then(|g| g.int("val")) {
+        if val(main, "splitType") == Some("pos") {
+            let split = main.child("splitPos").and_then(|s| s.int("val"));
+            chart.more.split = split.unwrap_or(0).clamp(0, 1_000) as u32;
+        }
+        let gap = main.child("gapWidth").or_else(|| main.child("gapDepth"));
+        if let Some(gap) = gap.and_then(|g| g.int("val")) {
             chart.gap = gap.clamp(0, 500) as u16;
         }
         let overlap = main.child("overlap").and_then(|g| g.int("val"));
@@ -242,13 +261,15 @@ impl ChartReader<'_> {
 
         let mut found: Vec<(i64, ChartSeries)> = Vec::new();
         for group in &groups {
-            let as_line = !alone && chart.kind.kind != ChartKind::Line && is_line(&group);
-            let second = ids(group) != own;
+            let stock = chart.kind.kind == ChartKind::Stock;
+            let as_line = !alone && !stock && chart.kind.kind != ChartKind::Line && is_line(&group);
+            let second = !stock && ids(group) != own;
             let lines = as_line
-                || matches!(
-                    chart.kind.kind,
-                    ChartKind::Line | ChartKind::Scatter | ChartKind::Radar
-                );
+                || !chart.kind.is_solid()
+                    && matches!(
+                        chart.kind.kind,
+                        ChartKind::Line | ChartKind::Scatter | ChartKind::Radar
+                    );
             for series in group.children.iter().filter(|c| c.name == "ser") {
                 if found.len() >= MOST_SERIES {
                     break;
@@ -286,8 +307,25 @@ impl ChartReader<'_> {
                 _ => ChartPlace::Right,
             });
         }
+        self.whole(space, &mut chart);
+        if chart.kind.stacking == Stacking::Percent && chart.up.format == "0%" {
+            chart.up.format.clear();
+        }
+        find_colors(&mut chart);
+        if chart.kind.kind == ChartKind::OfPie {
+            // The slice for all others has a colour, but no line in the table.
+            let count = chart.series.first().map_or(0, |s| s.values.len());
+            chart.points.retain(|(n, _)| (*n as usize) < count);
+        }
+        chart.settle_combination();
+        Some(chart)
+    }
+
+    /// The background, and what all texts have in common.
+    pub fn whole(&self, space: &Node<'_>, chart: &mut Chart) {
         if let Some(properties) = space.child("spPr") {
-            chart.background = self.fill(Some(properties)).unwrap_or(chart.background);
+            let fill = self.fill(Some(properties));
+            chart.background = fill.unwrap_or(std::mem::take(&mut chart.background));
             chart.border = read_line(properties.child("ln"), self.colors, None);
         }
         if let Some(text) = space.child("txPr").and_then(|t| t.find("defRPr")) {
@@ -301,11 +339,6 @@ impl ChartReader<'_> {
         } else {
             chart.text_size = 20;
         }
-        if chart.kind.stacking == Stacking::Percent && chart.up.format == "0%" {
-            chart.up.format.clear();
-        }
-        find_colors(&mut chart);
-        Some(chart)
     }
 
     fn series(&self, node: &Node<'_>, chart: &mut Chart, lines: bool) -> ChartSeries {
@@ -327,6 +360,9 @@ impl ChartReader<'_> {
             if kind == ChartKind::Scatter && without {
                 chart.kind.lines = false;
             }
+        }
+        if kind == ChartKind::Bubble && yes(node, "bubble3D") {
+            chart.kind.form = 1;
         }
         let mut fill = self.tone(properties, lines);
         if fill.is_none() && lines {
@@ -392,8 +428,23 @@ fn kind_of(group: &Node<'_>) -> Option<ChartType> {
         "scatterChart" => ChartKind::Scatter,
         "bubbleChart" => ChartKind::Bubble,
         "radarChart" => ChartKind::Radar,
-        // Stocks, surfaces and pies of pies stay as they are.
+        "ofPieChart" => ChartKind::OfPie,
+        "surfaceChart" | "surface3DChart" => ChartKind::Surface,
         _ => return None,
+    };
+    let wire = u8::from(yes(group, "wireframe"));
+    let form = match group.name.as_str() {
+        "bar3DChart" | "area3DChart"
+            if matches!(val(group, "grouping"), None | Some("standard")) =>
+        {
+            2
+        }
+        "line3DChart" => 2,
+        "bar3DChart" | "area3DChart" | "pie3DChart" => 1,
+        "ofPieChart" => u8::from(val(group, "ofPieType") == Some("bar")),
+        "surface3DChart" => wire,
+        "surfaceChart" => 2 + wire,
+        _ => 0,
     };
     let filled = val(group, "radarStyle") == Some("filled");
     Some(ChartType {
@@ -402,6 +453,7 @@ fn kind_of(group: &Node<'_>) -> Option<ChartType> {
         markers: false,
         lines: !(kind == ChartKind::Radar && filled),
         smooth: false,
+        form,
     })
 }
 
@@ -426,7 +478,10 @@ fn find_colors(chart: &mut Chart) {
         chart.points.clear();
     }
     for (colors, _) in ChartColors::ALL {
+        // The prices of a stock have no colour of their own.
+        let stock = chart.kind.kind == ChartKind::Stock && chart.kind.form >= 2;
         let mut all = chart.series.iter().enumerate();
+        let mut all = all.by_ref().filter(|(n, _)| !stock || *n == 0);
         if all.all(|(n, s)| s.fill == Some(colors.tone(n, count))) {
             chart.colors = colors;
             for series in &mut chart.series {
@@ -452,11 +507,13 @@ pub(crate) fn read(xml: &str, theme: &Theme) -> Option<Chart> {
 /// The numbers of a chart as a workbook.
 pub(crate) fn workbook(chart: &Chart) -> Sheet {
     let (head, rows) = chart.table();
-    let labels = chart.columns().first() == Some(&ChartColumn::Labels) && !chart.kind.is_xy();
+    let is_label = |c: &&ChartColumn| matches!(c, ChartColumn::Outer(_) | ChartColumn::Labels);
+    let labels = chart.columns().iter().filter(is_label).count();
+    let labels = if chart.kind.is_xy() { 0 } else { labels };
     let cell = |n: usize, text: &String| {
         if text.is_empty() {
             Cell::Empty
-        } else if let Some(n) = number(text).filter(|_| n > 0 || !labels) {
+        } else if let Some(n) = number(text).filter(|_| n >= labels) {
             Cell::Number(n)
         } else {
             Cell::Text(text.clone())
@@ -472,6 +529,23 @@ pub(crate) fn workbook(chart: &Chart) -> Sheet {
     }
 }
 
+/// The size and colour of texts, as `a:defRPr`.
+pub(crate) fn text_look(chart: &Chart, theme: &Theme, size: u32, out: &mut String) {
+    let tone = if chart.light_text {
+        Tone::theme(ThemeColorSlot::Light1)
+    } else {
+        // 65% of black, as Word has it
+        Tone::solid(ColorValue::Theme {
+            slot: ThemeColorSlot::Dark1,
+            tint: Some(166),
+            shade: None,
+        })
+    };
+    let _ = write!(out, r#"<a:defRPr sz="{size}" b="0"><a:solidFill>"#);
+    write_tone(&tone, theme, out);
+    out.push_str("</a:solidFill></a:defRPr>");
+}
+
 struct ChartWriter<'a> {
     chart: &'a Chart,
     theme: &'a Theme,
@@ -483,6 +557,7 @@ const ACROSS: u32 = 111_111_111;
 const UP: u32 = 222_222_222;
 const ACROSS_2: u32 = 333_333_333;
 const UP_2: u32 = 444_444_444;
+const DEEP: u32 = 555_555_555;
 
 impl ChartWriter<'_> {
     fn tag(&mut self, name: &str, value: impl std::fmt::Display) {
@@ -490,19 +565,7 @@ impl ChartWriter<'_> {
     }
 
     fn text_look(&mut self, size: u32) {
-        let tone = if self.chart.light_text {
-            Tone::theme(ThemeColorSlot::Light1)
-        } else {
-            // 65% of black, as Word has it
-            Tone::solid(ColorValue::Theme {
-                slot: ThemeColorSlot::Dark1,
-                tint: Some(166),
-                shade: None,
-            })
-        };
-        let _ = write!(self.out, r#"<a:defRPr sz="{size}" b="0"><a:solidFill>"#);
-        write_tone(&tone, self.theme, &mut self.out);
-        self.out.push_str("</a:solidFill></a:defRPr>");
+        text_look(self.chart, self.theme, size, &mut self.out);
     }
 
     fn title(&mut self, text: &str, size: u32, turned: bool) {
@@ -614,11 +677,16 @@ impl ChartWriter<'_> {
             self.chart.kind.kind
         };
         let stacked = self.chart.kind.stacking != Stacking::None;
+        let solid = self.chart.kind.is_solid();
         // Word refuses the whole file when a place does not fit the kind of chart.
         let place = match (kind, labels.place) {
-            (_, LabelPlace::Usual) | (ChartKind::Pie, LabelPlace::InsideBase) => None,
+            _ if solid => None,
+            (_, LabelPlace::Usual)
+            | (ChartKind::Pie | ChartKind::OfPie, LabelPlace::InsideBase) => None,
             (ChartKind::Column | ChartKind::Bar, LabelPlace::OutsideEnd) if stacked => None,
-            (ChartKind::Column | ChartKind::Bar | ChartKind::Pie, place) => Some(place),
+            (ChartKind::Column | ChartKind::Bar | ChartKind::Pie | ChartKind::OfPie, place) => {
+                Some(place)
+            }
             (ChartKind::Line | ChartKind::Scatter | ChartKind::Bubble, LabelPlace::Center) => {
                 Some(LabelPlace::Center)
             }
@@ -635,7 +703,7 @@ impl ChartWriter<'_> {
                     LabelPlace::Center | LabelPlace::Usual => "ctr",
                 },
             ),
-            (ChartKind::Line | ChartKind::Scatter, None) => self.tag("dLblPos", "t"),
+            (ChartKind::Line | ChartKind::Scatter, None) if !solid => self.tag("dLblPos", "t"),
             _ => {}
         }
         self.tag("showLegendKey", 0);
@@ -659,9 +727,17 @@ impl ChartWriter<'_> {
             self.texts("tx", &cell, std::slice::from_ref(&series.name));
         }
         let tone = chart.tone(n, usize::MAX);
-        let marks = as_line || matches!(kind, ChartKind::Scatter | ChartKind::Radar);
+        let solid = chart.kind.is_solid();
+        let marks = as_line && !solid || matches!(kind, ChartKind::Scatter | ChartKind::Radar);
+        let price = kind == ChartKind::Stock && (n > 0 || chart.kind.form < 2);
+        let round = u8::from(kind == ChartKind::Bubble && chart.kind.form == 1);
         let filled = kind == ChartKind::Radar && !chart.kind.lines;
-        if kind == ChartKind::Scatter && !chart.kind.lines {
+        if price {
+            self.out.push_str(concat!(
+                r#"<c:spPr><a:ln w="28575"><a:noFill/></a:ln></c:spPr>"#,
+                r#"<c:marker><c:symbol val="none"/></c:marker>"#
+            ));
+        } else if kind == ChartKind::Scatter && !chart.kind.lines {
             self.out
                 .push_str(r#"<c:spPr><a:ln w="19050"><a:noFill/></a:ln></c:spPr>"#);
         } else if !chart.kind.is_round() {
@@ -677,14 +753,21 @@ impl ChartWriter<'_> {
                 self.out
                     .push_str(r#"<c:marker><c:symbol val="none"/></c:marker>"#);
             }
-        } else if !as_line && matches!(kind, ChartKind::Column | ChartKind::Bar | ChartKind::Bubble)
+        } else if !as_line
+            && !price
+            && matches!(
+                kind,
+                ChartKind::Column | ChartKind::Bar | ChartKind::Bubble | ChartKind::Stock
+            )
         {
             self.tag("invertIfNegative", 0);
         }
         let points: Vec<(u32, Tone)> = if chart.kind.is_round() {
-            let all = 0..series.values.len();
+            // One more for the slice of those beside the pie
+            let more = usize::from(kind == ChartKind::OfPie);
+            let all = 0..series.values.len() + more;
             all.map(|c| (c as u32, chart.tone(n, c))).collect()
-        } else if chart.series.len() == 1 && !marks {
+        } else if chart.series.len() == 1 && !marks && kind != ChartKind::Surface {
             chart.points.clone()
         } else {
             Vec::new()
@@ -695,7 +778,7 @@ impl ChartWriter<'_> {
                 self.tag("invertIfNegative", 0);
             }
             if kind != ChartKind::Area {
-                self.tag("bubble3D", 0);
+                self.tag("bubble3D", round);
             }
             if chart.kind.is_round() {
                 self.out.push_str("<c:spPr>");
@@ -708,7 +791,9 @@ impl ChartWriter<'_> {
             }
             self.out.push_str("</c:dPt>");
         }
-        self.labels(as_line);
+        if kind != ChartKind::Surface {
+            self.labels(as_line);
+        }
         if chart.kind.is_xy() {
             if series.xs.is_empty() {
                 self.numbers("xVal", ChartColumn::Labels, &chart.categories);
@@ -718,7 +803,7 @@ impl ChartWriter<'_> {
             self.numbers("yVal", ChartColumn::Values(n), &series.values);
             if kind == ChartKind::Bubble {
                 self.numbers("bubbleSize", ChartColumn::Sizes(n), &series.sizes);
-                self.tag("bubble3D", 0);
+                self.tag("bubble3D", round);
             }
         } else {
             if let Some(range) = self.range(ChartColumn::Labels, chart.categories.len()) {
@@ -726,7 +811,7 @@ impl ChartWriter<'_> {
             }
             self.numbers("val", ChartColumn::Values(n), &series.values);
         }
-        if as_line || kind == ChartKind::Scatter {
+        if as_line || price || kind == ChartKind::Scatter {
             self.tag("smooth", u8::from(chart.kind.smooth));
         }
         self.out.push_str("</c:ser>");
@@ -735,27 +820,47 @@ impl ChartWriter<'_> {
     /// Series that share an axis, as columns, lines and so on.
     fn group(&mut self, series: &[usize], as_line: bool, second: bool) {
         let chart = self.chart;
-        let kind = if as_line {
-            ChartKind::Line
-        } else {
-            chart.kind.kind
+        // The volume of a stock is shown as columns.
+        let volume = chart.kind.kind == ChartKind::Stock && !second && chart.kind.form >= 2;
+        let kind = match chart.kind.kind {
+            _ if as_line => ChartKind::Line,
+            _ if volume => ChartKind::Column,
+            kind => kind,
         };
+        let solid = chart.kind.is_solid();
         let grouping = match (chart.kind.stacking, kind) {
             _ if as_line && chart.kind.kind != ChartKind::Line => "standard",
             (Stacking::Stacked, _) => "stacked",
             (Stacking::Percent, _) => "percentStacked",
-            (Stacking::None, ChartKind::Column | ChartKind::Bar) => "clustered",
+            (Stacking::None, ChartKind::Column | ChartKind::Bar) if chart.kind.form != 2 => {
+                "clustered"
+            }
             (Stacking::None, _) => "standard",
         };
         let name = match kind {
+            ChartKind::Column | ChartKind::Bar if solid => "bar3DChart",
             ChartKind::Column | ChartKind::Bar => "barChart",
+            ChartKind::Line if solid => "line3DChart",
             ChartKind::Line => "lineChart",
+            ChartKind::Area if solid => "area3DChart",
             ChartKind::Area => "areaChart",
+            ChartKind::Pie if chart.kind.form == 1 => "pie3DChart",
             ChartKind::Pie => "pieChart",
+            ChartKind::OfPie => "ofPieChart",
+            ChartKind::Stock => "stockChart",
+            ChartKind::Surface if chart.kind.form >= 2 => "surfaceChart",
+            ChartKind::Surface => "surface3DChart",
             ChartKind::Doughnut => "doughnutChart",
             ChartKind::Scatter => "scatterChart",
             ChartKind::Bubble => "bubbleChart",
             ChartKind::Radar => "radarChart",
+            // These are written in their own format.
+            ChartKind::Treemap
+            | ChartKind::Sunburst
+            | ChartKind::Histogram
+            | ChartKind::BoxWhisker
+            | ChartKind::Waterfall
+            | ChartKind::Funnel => return,
         };
         let _ = write!(self.out, "<c:{name}>");
         match kind {
@@ -764,6 +869,11 @@ impl ChartWriter<'_> {
             ChartKind::Scatter => self.tag("scatterStyle", "lineMarker"),
             ChartKind::Radar if !chart.kind.lines => self.tag("radarStyle", "filled"),
             ChartKind::Radar => self.tag("radarStyle", "marker"),
+            ChartKind::OfPie => {
+                let bar = chart.kind.form == 1;
+                self.tag("ofPieType", if bar { "bar" } else { "pie" });
+            }
+            ChartKind::Surface => self.tag("wireframe", chart.kind.form % 2),
             _ => {}
         }
         if matches!(
@@ -772,17 +882,59 @@ impl ChartWriter<'_> {
         ) {
             self.tag("grouping", grouping);
         }
-        self.tag("varyColors", u8::from(chart.kind.is_round()));
+        if !matches!(kind, ChartKind::Stock | ChartKind::Surface) {
+            self.tag("varyColors", u8::from(chart.kind.is_round()));
+        }
         for n in series {
             self.series(*n);
         }
         match kind {
+            ChartKind::Column | ChartKind::Bar if solid => {
+                self.tag("gapWidth", chart.gap);
+                self.tag("shape", "box");
+            }
             ChartKind::Column | ChartKind::Bar => {
                 self.tag("gapWidth", chart.gap);
                 self.tag("overlap", chart.overlap);
             }
+            ChartKind::Line | ChartKind::Area if solid => self.tag("gapDepth", chart.gap),
             ChartKind::Line => self.tag("marker", 1),
+            ChartKind::Pie if chart.kind.form == 1 => {}
             ChartKind::Pie => self.tag("firstSliceAng", 0),
+            ChartKind::OfPie => {
+                self.tag("gapWidth", chart.gap);
+                if chart.more.split > 0 {
+                    self.tag("splitType", "pos");
+                    self.tag("splitPos", chart.more.split);
+                }
+                self.tag("secondPieSize", 75);
+                self.out.push_str("<c:serLines/>");
+            }
+            ChartKind::Stock => {
+                self.out.push_str("<c:hiLowLines><c:spPr>");
+                let mut line = Self::faint();
+                line.tone = Tone::solid(ColorValue::Theme {
+                    slot: ThemeColorSlot::Dark1,
+                    tint: Some(191),
+                    shade: None,
+                });
+                write_line(Some(&line), self.theme, "a:ln", &mut self.out);
+                self.out.push_str("</c:spPr></c:hiLowLines>");
+                if chart.kind.form % 2 == 1 {
+                    self.out.push_str("<c:upDownBars>");
+                    self.tag("gapWidth", 150);
+                    for (name, tone) in [
+                        ("upBars", Tone::theme(ThemeColorSlot::Light1)),
+                        ("downBars", line.tone.clone()),
+                    ] {
+                        let _ = write!(self.out, "<c:{name}><c:spPr>");
+                        write_fill(&Fill::Solid(tone), self.theme, &|_| None, &mut self.out);
+                        write_line(Some(&line), self.theme, "a:ln", &mut self.out);
+                        let _ = write!(self.out, "</c:spPr></c:{name}>");
+                    }
+                    self.out.push_str("</c:upDownBars>");
+                }
+            }
             ChartKind::Doughnut => {
                 self.tag("firstSliceAng", 0);
                 self.tag("holeSize", chart.hole);
@@ -801,8 +953,57 @@ impl ChartWriter<'_> {
             };
             self.tag("axId", a);
             self.tag("axId", b);
+            if self.is_deep() {
+                self.tag("axId", DEEP);
+            } else if solid {
+                self.tag("axId", 0);
+            }
         }
         let _ = write!(self.out, "</c:{name}>");
+    }
+
+    /// Whether the series have an axis of their own, to the back.
+    fn is_deep(&self) -> bool {
+        let kind = &self.chart.kind;
+        kind.kind == ChartKind::Surface || kind.is_solid() && kind.form == 2
+    }
+
+    fn deep_axis(&mut self) {
+        self.out.push_str("<c:serAx>");
+        self.tag("axId", DEEP);
+        self.out
+            .push_str(r#"<c:scaling><c:orientation val="minMax"/></c:scaling>"#);
+        self.tag("delete", u8::from(self.chart.across.hidden));
+        self.tag("axPos", "b");
+        self.tag("majorTickMark", "none");
+        self.tag("minorTickMark", "none");
+        self.tag("tickLblPos", "nextTo");
+        self.tag("crossAx", ACROSS);
+        self.tag("crosses", "autoZero");
+        self.out.push_str("</c:serAx>");
+    }
+
+    /// From where solid charts are looked at.
+    fn view(&mut self) {
+        let kind = &self.chart.kind;
+        let [x, y] = match kind.kind {
+            ChartKind::Surface if kind.form >= 2 => [90, 0],
+            ChartKind::Pie if kind.form == 1 => [30, 0],
+            ChartKind::Surface => [15, 20],
+            _ if kind.is_solid() => [15, 20],
+            _ => return,
+        };
+        let right = u8::from(kind.is_solid());
+        self.out.push_str("<c:view3D>");
+        self.tag("rotX", x);
+        self.tag("rotY", y);
+        if right == 1 {
+            self.tag("rAngAx", 1);
+        } else {
+            self.tag("rAngAx", 0);
+            self.tag("perspective", if x == 90 { 0 } else { 30 });
+        }
+        self.out.push_str("</c:view3D>");
     }
 
     fn axis(&mut self, up: bool, second: bool) {
@@ -878,7 +1079,8 @@ impl ChartWriter<'_> {
         self.tag("crossAx", other);
         self.tag("crosses", if second && up { "max" } else { "autoZero" });
         if values {
-            let area = chart.kind.kind == ChartKind::Area || chart.kind.is_xy();
+            let area = matches!(chart.kind.kind, ChartKind::Area | ChartKind::Surface)
+                || chart.kind.is_xy();
             self.tag("crossBetween", if area { "midCat" } else { "between" });
         } else {
             self.tag("auto", 1);
@@ -905,12 +1107,17 @@ impl ChartWriter<'_> {
             self.title(title, size, false);
         }
         self.tag("autoTitleDeleted", u8::from(title.is_none()));
+        self.view();
         self.out.push_str("<c:plotArea><c:layout/>");
-        let second = chart.series.iter().any(|s| s.second_axis);
+        let volume = chart.kind.kind == ChartKind::Stock && chart.kind.form >= 2;
+        let second = volume || chart.series.iter().any(|s| s.second_axis);
         let combined = chart.kind.kind == ChartKind::Column;
         for (as_line, on_second) in [(false, false), (true, false), (false, true), (true, true)] {
             let own = |n: &usize| {
                 let s = &chart.series[*n];
+                if volume {
+                    return !as_line && (*n > 0) == on_second;
+                }
                 (combined && s.as_line) == as_line && s.second_axis == on_second
             };
             let own: Vec<usize> = (0..chart.series.len()).filter(own).collect();
@@ -923,6 +1130,9 @@ impl ChartWriter<'_> {
         if !chart.kind.is_round() {
             self.axis(false, false);
             self.axis(true, false);
+            if self.is_deep() {
+                self.deep_axis();
+            }
             if second {
                 self.axis(true, true);
                 self.axis(false, true);
@@ -977,6 +1187,12 @@ mod tests {
 
     fn again(chart: &Chart) -> Chart {
         let theme = Theme::default();
+        if chart.kind.kind.is_new() {
+            let xml = crate::chart_ex_xml::write(chart, &theme);
+            let colors = crate::chart_ex_xml::write_colors(chart);
+            let read = crate::chart_ex_xml::read(&xml, Some(&colors), &theme);
+            return read.expect("is a chart");
+        }
         read(&write(chart, &theme), &theme).expect("is a chart")
     }
 
@@ -984,8 +1200,17 @@ mod tests {
     fn every_type_is_read_back_as_it_was() {
         for (_, types) in ChartType::ALL {
             for (name, kind) in types {
-                let chart = Chart::sample(*kind);
+                let mut chart = Chart::sample(*kind);
                 assert_eq!(again(&chart), chart, "{name}");
+                chart.colors = ChartColors::Shades(2);
+                chart.labels = Some(ChartLabels::default());
+                let drawn = again(&chart);
+                assert_eq!(drawn.kind, chart.kind, "{name}");
+                if kind.kind != ChartKind::Surface {
+                    assert_eq!(drawn.labels, chart.labels, "{name}");
+                }
+                let prices = kind.kind == ChartKind::Stock && kind.form < 2;
+                assert_eq!(drawn.colors == chart.colors, !prices, "{name}");
             }
         }
     }
@@ -1008,6 +1233,7 @@ mod tests {
         chart.series[1].as_line = true;
         chart.series[2].as_line = true;
         chart.series[2].second_axis = true;
+        chart.settle_combination();
         chart.series[0].fill = Some(Tone::solid(ColorValue::Rgb(Color::rgb(1, 2, 3))));
         for n in 1..3 {
             chart.series[n].fill = Some(chart.colors.tone(n, 3));
@@ -1052,7 +1278,7 @@ mod tests {
             "",
             "<c:chartSpace/>",
             "<c:chartSpace><c:chart><c:plotArea/></c:chart></c:chartSpace>",
-            "<c:chartSpace><c:chart><c:plotArea><c:surfaceChart/></c:plotArea></c:chart></c:chartSpace>",
+            "<c:chartSpace><c:chart><c:plotArea><c:oddChart/></c:plotArea></c:chart></c:chartSpace>",
         ] {
             assert!(read(xml, &theme).is_none());
         }

@@ -5,11 +5,13 @@ use std::fmt::Write as _;
 
 use kata_model::graphic::{Blob, EmbeddedObject, SignatureLine};
 use kata_model::node::{AnchorRelH, AnchorRelV, FloatingObject, WrapMode};
+use kata_model::workbook::{Book, SheetView};
 use kata_primitives::{Emu, Twip};
 
 use crate::compound::{Entry, is_compound, read_streams, write_file};
-use crate::sheet::{Cell, Sheet, read_workbook, write_workbook};
+use crate::sheet::{Cell, Sheet};
 use crate::stories::{css, points};
+use crate::workbook::{plain_book, read_book, write_book};
 use crate::writer::xml_escape;
 use crate::xml_tree::Node;
 
@@ -59,28 +61,16 @@ const KNOWN: [(&str, &str, &str, &str); 6] = [
 ];
 const OLE_TYPE: &str = "application/vnd.openxmlformats-officedocument.oleObject";
 
-/// The values of the first sheet, as they are shown.
-fn cells_of(bytes: &[u8]) -> Vec<Vec<String>> {
-    let sheets = read_workbook(bytes).unwrap_or_default();
-    let Some(sheet) = sheets.into_iter().next() else {
-        return Vec::new();
+/// The values of the chosen sheet as they are shown, and how they look.
+fn cells_of(bytes: &[u8]) -> (Vec<Vec<String>>, SheetView) {
+    let Ok(book) = read_book(bytes) else {
+        return Default::default();
     };
-    let rows = sheet.rows.iter().take(MOST_ROWS);
-    let mut rows: Vec<Vec<String>> = rows
-        .map(|row| row.iter().take(MOST_COLUMNS).map(Cell::text).collect())
-        .collect();
-    while rows
-        .last()
-        .is_some_and(|row| row.iter().all(String::is_empty))
-    {
-        rows.pop();
+    let (cells, view) = book.view(MOST_ROWS, MOST_COLUMNS);
+    if cells.iter().flatten().all(String::is_empty) {
+        return Default::default();
     }
-    let used = |row: &Vec<String>| row.iter().rposition(|c| !c.is_empty()).map_or(0, |n| n + 1);
-    let wide = rows.iter().map(used).max().unwrap_or(0);
-    for row in &mut rows {
-        row.resize(wide, String::new());
-    }
-    rows
+    (cells, view)
 }
 
 /// Puts a file into a document.
@@ -95,7 +85,7 @@ pub fn embed_file(file_name: &str, bytes: Vec<u8>) -> EmbeddedObject {
     let known = known.filter(|_| bytes.starts_with(b"PK"));
     object.program = known.map_or("Package", |k| k.0).to_string();
     if known.is_some() && end.starts_with("xls") {
-        object.cells = cells_of(&bytes);
+        (object.cells, object.view) = cells_of(&bytes);
     }
     object.as_icon = object.cells.is_empty();
     object.data = Blob::new(bytes);
@@ -117,7 +107,14 @@ pub fn embed_sheet(file_name: &str, rows: &[Vec<String>]) -> Option<EmbeddedObje
             .map(|row| row.iter().map(cell).collect())
             .collect(),
     };
-    let object = embed_file(file_name, write_workbook(&sheet).ok()?);
+    let mut book = plain_book(&sheet);
+    book.fit_columns(0);
+    embed_book(file_name, &book)
+}
+
+/// Puts a workbook into a document. `None`: there is nothing in its sheet, or it is too large.
+pub fn embed_book(file_name: &str, book: &Book) -> Option<EmbeddedObject> {
+    let object = embed_file(file_name, write_book(book).ok()?);
     (!object.cells.is_empty()).then_some(object)
 }
 
@@ -374,6 +371,7 @@ pub(crate) fn read(xml: &str) -> Option<OldDrawing> {
                 .attr("showsigndate")
                 .is_some_and(|v| v.starts_with('f')),
             id: text("id"),
+            signed: None,
         })
     };
     let floats = css(style, "position") == Some("absolute");
@@ -402,7 +400,7 @@ pub(crate) fn read_file(program: &str, path: &str, bytes: &[u8], as_icon: bool) 
         ..EmbeddedObject::default()
     };
     if object.extension().starts_with("xls") {
-        object.cells = cells_of(&data);
+        (object.cells, object.view) = cells_of(&data);
     }
     object.data = Blob::new(data);
     object

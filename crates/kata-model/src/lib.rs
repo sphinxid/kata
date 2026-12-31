@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod append;
+mod asian;
 pub mod combined;
 mod contents;
 mod control;
@@ -24,6 +25,8 @@ pub mod table_grid;
 pub mod table_style;
 mod track;
 pub mod typography;
+pub mod workbook;
+pub use asian::{AsianRules, LetterPlace, is_wide};
 pub use track::{Change, ChangePart};
 
 pub use contents::ContentsLine;
@@ -33,6 +36,7 @@ pub use control::{
 pub use document::{Document, Holder, ModelError};
 pub use field::FieldCode;
 pub use graphic::Graphic;
+pub use kata_primitives::{Files, SharedMap};
 pub use math::{
     FracKind, LinearFormat, MathAlign, MathChange, MathCursor, MathEditor, MathExpr, MathLook,
     MathNode, MathStep,
@@ -58,7 +62,7 @@ pub use numbering::{
     NumberingRegistry, format_number, number_words,
 };
 pub use ops::{AppliedTransaction, CoalesceKey, DocOp, Transaction, UndoStack};
-pub use protect::{EVERYONE, Editing, PasswordHash, Protection};
+pub use protect::{DocSignature, EVERYONE, Editing, PasswordHash, Protection, SignatureState};
 pub use references::{
     CitationStyle, DocProperties, Names, NoteNumbering, NotePlace, NoteRestart, Person, Source,
 };

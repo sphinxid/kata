@@ -2,7 +2,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
+use kata_layout::FontDatabase;
 use kata_model::shape::{Fill, Shape};
 use kata_model::{
     Alignment, AnchorRelH, AnchorRelV, Block, BorderSpec, BorderStyle, CellBorders, CellMargins,
@@ -15,7 +17,11 @@ use kata_model::{
 use kata_primitives::{Color, EighthPt, Emu, HalfPt, NodeId, Twip};
 
 use super::PdfImport;
+use super::aligned::take_aligned_tables;
 use super::content::{PageItems, PlacedImage, Rect, Rule, apply_text_rules};
+use super::drawings::{take_drawings, take_leftovers, take_turned_text};
+use super::fit::fit;
+use super::fonts::Face;
 use super::images::Picture;
 use super::lines::{Element, Look, Row, Word, bands, is_cjk, rows};
 use super::tables::{FoundTable, join, take_bars, take_ruled_tables, take_tables};
@@ -46,6 +52,10 @@ struct Item {
     space_before: f64,
     space_after: f64,
     page_break: bool,
+    /// Where the text of the page begins that this item is the first of.
+    page_top: Option<f64>,
+    /// The number of that page.
+    page: Option<usize>,
     /// Ends the column before this item.
     column_break: bool,
     /// Where it starts and ends on the page.
@@ -106,6 +116,58 @@ struct Running {
     is_header: bool,
     /// The line that sets it apart from the text, and how far away it is.
     line: Option<(Rule, f64)>,
+}
+
+/// The fonts that the document will be shown with here. They tell how the text has to be set so
+/// that lines end where they did.
+pub(super) fn fonts() -> &'static Arc<FontDatabase> {
+    static FONTS: OnceLock<Arc<FontDatabase>> = OnceLock::new();
+    FONTS.get_or_init(|| Arc::new(FontDatabase::system_with_fallback()))
+}
+
+/// Height of a line and width of the letters, in points.
+fn natural_height(look: &Look) -> f64 {
+    let fonts = fonts();
+    let id = fonts.resolve_font(&look.face.family, look.face.bold, look.face.italic);
+    let (.., height) = fonts.line_metrics_twips(id, HalfPt(2000));
+    f64::from(height.0) / 20_000.0 * look.size
+}
+
+fn natural_width(text: &str, look: &Look) -> f64 {
+    let fonts = fonts();
+    let face = &look.face;
+    let id = fonts.resolve_font(&face.family, face.bold, face.italic);
+    let wide = |c| fonts.measure_char_with_fallback(id, face.bold, face.italic, HalfPt(2000), c);
+    let sum: i64 = text.chars().map(|c| i64::from(wide(c).2.0)).sum();
+    sum as f64 / 20_000.0 * look.size
+}
+
+/// How much wider or narrower the letters of the PDF are than those of the fonts here, in percent.
+fn widths(pages: &[Vec<Row>]) -> HashMap<Rc<Face>, u16> {
+    let mut sums: HashMap<Rc<Face>, (f64, f64)> = HashMap::new();
+    let words = pages.iter().flatten().flat_map(|r| &r.words);
+    for word in words {
+        // The place of a part of a word is not known.
+        let [(text, look)] = word.pieces.as_slice() else {
+            continue;
+        };
+        if look.script != 0 || text.chars().count() < 2 {
+            continue;
+        }
+        let sum = sums.entry(Rc::clone(&look.face)).or_default();
+        if sum.1 > 20_000.0 {
+            continue;
+        }
+        let gaps = text.chars().count().saturating_sub(1) as f64;
+        sum.0 += (word.x1 - word.x0 - gaps * f64::from(look.spacing) / 20.0).max(0.0) / look.size;
+        sum.1 += natural_width(text, look) / look.size;
+    }
+    sums.into_iter()
+        .filter(|(_, (_, here))| *here > 5.0)
+        .map(|(face, (there, here))| (face, (there / here * 100.0 + 0.3).floor()))
+        .filter(|(_, share)| (75.0..=130.0).contains(share) && (*share < 99.0 || *share > 101.0))
+        .map(|(face, share)| (face, share as u16))
+        .collect()
 }
 
 struct Metrics {
@@ -183,7 +245,7 @@ impl Metrics {
 
 pub(super) fn build(
     mut pages: Vec<PageItems>,
-    pictures: Vec<Picture>,
+    mut pictures: Vec<Picture>,
 ) -> Result<PdfImport, IoError> {
     let mut notices = Vec::new();
     let unknown: usize = pages.iter().map(|p| p.unknown_chars).sum();
@@ -204,13 +266,10 @@ pub(super) fn build(
     if lost > 0 {
         notices.push(count(lost, "picture"));
     }
-    let drawings = pages
-        .iter()
-        .filter(|p| p.drawings > 0 || unused_fills(p))
-        .count();
+    let drawings = pages.iter().filter(|p| p.drawings > 0).count();
     if drawings > 0 {
         notices.push(format!(
-            "line drawings on {drawings} page{} were left out",
+            "drawings on {drawings} page{} were left out",
             if drawings == 1 { "" } else { "s" }
         ));
     }
@@ -228,18 +287,24 @@ pub(super) fn build(
     let mut tables: Vec<Vec<FoundTable>> = Vec::new();
     let mut page_rows = Vec::new();
     for page in &mut pages {
+        take_drawings(page, &mut pictures);
         let mut found = take_ruled_tables(page);
         if page.horizontal.len() <= MAX_LINES {
             page.horizontal = join(&page.horizontal);
         }
         found.extend(take_tables(page));
         found.extend(take_bars(page, &found));
+        found.extend(take_aligned_tables(page));
+        take_leftovers(page, &found, &mut pictures);
+        take_turned_text(page, &mut pictures);
         tables.push(found);
         apply_text_rules(&mut page.chars, &mut page.horizontal);
         page_rows.push(rows(std::mem::take(&mut page.chars)));
     }
-    let running = take_running(&mut pages, &mut page_rows);
+    let has_tables: Vec<bool> = tables.iter().map(|t| !t.is_empty()).collect();
+    let running = take_running(&mut pages, &mut page_rows, &has_tables, &pictures);
     let metrics = Metrics::measure(&page_rows);
+    let widths = widths(&page_rows);
 
     let mut layout = Layout {
         metrics,
@@ -258,6 +323,8 @@ pub(super) fn build(
         doc: Document::new_empty(),
         media: Vec::new(),
         metrics: layout.metrics,
+        widths,
+        starts: Vec::new(),
         next_float: 1,
         next_link: 1,
         next_story: 1,
@@ -269,13 +336,15 @@ pub(super) fn build(
             .with_guessed_format()
             .ok()
             .and_then(|r| r.into_dimensions().ok());
-        writer.media.push(size.map(|_| id.clone()));
-        if size.is_some() {
+        let is_known = size.is_some() || picture.extension == "emf";
+        writer.media.push(is_known.then(|| id.clone()));
+        if is_known {
             writer.doc.media.insert(id, picture.bytes);
         }
     }
     writer.write(layout.sections, &areas, &running, &layout.ends);
-    let doc = writer.doc;
+    let mut doc = writer.doc;
+    fit(&mut doc, &writer.starts, areas.len());
     doc.check_invariants()
         .map_err(|e| IoError::Format(format!("cannot rebuild the PDF as a document: {e}")))?;
     if doc.paragraphs.values().all(|p| p.runs.is_empty()) && doc.floats.is_empty() {
@@ -286,20 +355,6 @@ pub(super) fn build(
         notices,
         converted: true,
     })
-}
-
-/// Coloured areas that are neither the background of the page nor behind text.
-fn unused_fills(page: &PageItems) -> bool {
-    let shows = |r: &Rect, color: Color| {
-        color != Color::WHITE
-            && r.width() > 8.0
-            && r.width() < page.width * 0.9
-            && !page
-                .chars
-                .iter()
-                .any(|c| r.contains(f64::midpoint(c.x0, c.x1), c.y - c.size * 0.3))
-    };
-    page.fills.iter().any(|(r, c)| shows(r, *c))
 }
 
 fn is_scan(image: &PlacedImage, page: &PageItems) -> bool {
@@ -337,6 +392,8 @@ fn numbers(text: &str) -> (String, Vec<String>) {
 struct PageRunning {
     header: Vec<Running>,
     footer: Vec<Running>,
+    /// Pictures above and below the text, with the number that alike ones share.
+    pictures: Vec<(bool, usize, PlacedImage)>,
     number: Option<i64>,
 }
 
@@ -357,7 +414,81 @@ impl PageRunning {
                 running.row.y / 4.0
             );
         }
+        for (is_header, which, image) in &self.pictures {
+            let place = |v: f64| (v / 4.0).round();
+            let (x, y) = (place(image.bounds.x0), place(image.bounds.y0));
+            let _ = writeln!(key, "{is_header}|{which}|{x}|{y}");
+        }
         key
+    }
+}
+
+/// Whether a picture is above the text, which one it is and where it stands
+type Place = (bool, usize, i64, i64);
+
+/// Takes pictures out of the pages that come back in the same place above or below the text.
+fn take_running_pictures(
+    pages: &mut [PageItems],
+    rows: &[Vec<Row>],
+    pictures: &[Picture],
+    found: &mut [PageRunning],
+) {
+    let mut kinds: HashMap<&[u8], usize> = HashMap::new();
+    let kinds: Vec<usize> = pictures
+        .iter()
+        .enumerate()
+        .map(|(n, p)| *kinds.entry(p.bytes.as_slice()).or_insert(n))
+        .collect();
+    let mut seen: BTreeMap<Place, Vec<(usize, usize)>> = BTreeMap::new();
+    for (p, (page, rows)) in pages.iter().zip(rows).enumerate() {
+        for (i, image) in page.images.iter().enumerate() {
+            let b = &image.bounds;
+            let is_header = if b.y1 < page.height * 0.2 {
+                true
+            } else if b.y0 > page.height * 0.8 {
+                false
+            } else {
+                continue;
+            };
+            // Not in the middle of the text
+            let apart = rows.iter().all(|r| {
+                let middle = f64::midpoint(r.top(), r.bottom());
+                if is_header {
+                    middle > b.y0
+                } else {
+                    middle < b.y1
+                }
+            });
+            if apart {
+                let place = |v: f64| (v / 4.0).round() as i64;
+                let key = (is_header, kinds[image.picture], place(b.x0), place(b.y0));
+                seen.entry(key).or_default().push((p, i));
+            }
+        }
+    }
+    let mut remove = Vec::new();
+    for ((is_header, which, ..), places) in seen {
+        if places.len() < 2 || places.windows(2).any(|w| w[0].0 == w[1].0) {
+            continue;
+        }
+        for (p, i) in places {
+            let mut image = pages[p].images[i].clone();
+            image.behind = true;
+            found[p].pictures.push((is_header, which, image));
+            remove.push((p, i));
+        }
+    }
+    remove.sort_unstable();
+    for (p, i) in remove.into_iter().rev() {
+        pages[p].images.remove(i);
+    }
+    // What is alone below the text of its page must not become a part of the text.
+    for (page, rows) in pages.iter_mut().zip(rows) {
+        let end = rows.last().map(Row::bottom);
+        for image in &mut page.images {
+            let is_low = image.bounds.y0 > page.height * 0.88;
+            image.behind |= is_low && end.is_some_and(|end| end < image.bounds.y0);
+        }
     }
 }
 
@@ -370,7 +501,12 @@ struct Stretch {
     number: Option<i64>,
 }
 
-fn take_running(pages: &mut [PageItems], rows: &mut [Vec<Row>]) -> Vec<Stretch> {
+fn take_running(
+    pages: &mut [PageItems],
+    rows: &mut [Vec<Row>],
+    has_tables: &[bool],
+    pictures: &[Picture],
+) -> Vec<Stretch> {
     let bucket = |row: &Row| (row.y / 3.0).round() as i64;
     let candidate = |page: &PageItems, rows: &[Row], i: usize| {
         let row = &rows[i];
@@ -425,6 +561,13 @@ fn take_running(pages: &mut [PageItems], rows: &mut [Vec<Row>]) -> Vec<Stretch> 
         let numbered = places.iter().filter(|(p, i)| number_of(*p, *i).is_some());
         let mostly_numbered = numbered.count() * 10 >= places.len() * 7;
         let common = places.len() >= 3 && places.len() * 5 >= full_pages * 2;
+        // Pages with a single line each have no header, but little text.
+        let alone = places
+            .iter()
+            .filter(|(p, _)| content[*p] == 1 && pages[*p].images.is_empty() && !has_tables[*p]);
+        if alone.count() * 2 > places.len() {
+            continue;
+        }
         for (p, i) in places {
             let row = &rows[p][i];
             let number = number_of(p, i);
@@ -487,6 +630,7 @@ fn take_running(pages: &mut [PageItems], rows: &mut [Vec<Row>]) -> Vec<Stretch> 
     for (p, i) in remove.into_iter().rev() {
         rows[p].remove(i);
     }
+    take_running_pictures(pages, rows, pictures, &mut found);
     stretches(&found, &content)
 }
 
@@ -597,7 +741,16 @@ impl Layout {
                     matches!(e, Element::Row(r) if image.bounds.contains(f64::midpoint(r.x0(), r.x1()), middle))
                 })
                 .count();
-            if covers_text > 0 && !page.hidden_text {
+            let beside_table = elements.iter().any(|e| {
+                let Element::Table(t) = e else { return false };
+                let (a, b) = (&t.bounds, &image.bounds);
+                let common = a.y1.min(b.y1) - a.y0.max(b.y0);
+                let next_to =
+                    common > 0.5 * b.height() && (a.x1 <= b.x0 + 3.0 || b.x1 <= a.x0 + 3.0);
+                let under = common > 0.3 * a.height().min(b.height()) && a.common(b).is_some();
+                next_to || under
+            });
+            if image.behind || beside_table || covers_text > 0 && !page.hidden_text {
                 background.push(image);
             } else {
                 elements.push(Element::Image(image));
@@ -643,7 +796,6 @@ impl Layout {
             x1: page.width - 72.0,
             y1: page.height - 72.0,
         });
-        let previous = areas.last().copied();
         areas.push(area);
 
         let first_page = self.sections.is_empty();
@@ -673,15 +825,33 @@ impl Layout {
         if turn || first_page {
             self.stretch = wanted;
         }
-        if bands.is_empty() && !first_page && same_size {
+        let nothing = bands
+            .iter()
+            .flat_map(|b| &b.columns)
+            .flat_map(|c| &c.2)
+            .all(|e| matches!(e, Element::Rule(_)));
+        let mut alone = None;
+        if nothing {
+            let mut rest = bands.drain(..).flat_map(|b| b.columns).flat_map(|c| c.2);
+            alone = rest.find_map(|e| match e {
+                Element::Rule(rule) => Some((rule, 0.0)),
+                _ => None,
+            });
+        }
+        if nothing && !first_page && same_size {
             // An empty page.
             self.push(Item {
+                page: Some(page_index),
+                page_top: Some(area.y0),
+                line_below: alone.take(),
                 area: (area.x0, area.x1),
                 page_break: true,
                 ..Item::default()
             });
         }
         let mut cursor = area.y0;
+        // Where the items of this page begin
+        let mut start: Option<(usize, usize)> = None;
         for band in bands {
             let columns = band.columns.len();
             let gutter = match band.columns.as_slice() {
@@ -724,8 +894,16 @@ impl Layout {
                 };
                 let (mut items, end) = self.flow(elements, (left, right), top);
                 bottom = bottom.max(end);
-                if fresh && same_size && !turn {
-                    self.start_page(&mut items, previous, &area, size);
+                if fresh {
+                    if same_size && !turn {
+                        self.start_page(&mut items);
+                    }
+                    if let Some(first) = items.first_mut().filter(|i| new_page || i.page_break) {
+                        first.page_top = Some(area.y0);
+                        first.page = Some(page_index);
+                    }
+                    let last = self.sections.len().saturating_sub(1);
+                    start = Some((last, self.sections.last().map_or(0, |s| s.items.len())));
                 }
                 fresh = false;
                 let joined = !new_page && self.join(&mut items);
@@ -748,21 +926,28 @@ impl Layout {
         }
         if !background.is_empty() {
             let area = (area.x0, area.x1);
-            let section = self.sections.last_mut();
-            if let Some(section) = section {
-                if section.items.is_empty() {
-                    section.items.push(Item {
+            let (section, first) = start.unwrap_or((self.sections.len().saturating_sub(1), 0));
+            if self.sections.is_empty() || start.is_none() {
+                self.push(Item {
+                    area,
+                    ..Item::default()
+                });
+            }
+            if let Some(section) = self.sections.get_mut(section) {
+                // Positioned relative to the page, so any paragraph on it will do. The first one
+                // is the least likely to move to another page.
+                let own = section.items.iter().skip(first);
+                let own = own
+                    .take_while(|i| !matches!(i.kind, Kind::Table(_)))
+                    .count();
+                if own == 0 {
+                    let gap = Item {
                         area,
                         ..Item::default()
-                    });
+                    };
+                    section.items.insert(first.min(section.items.len()), gap);
                 }
-                // Positioned relative to the page, so any paragraph on it will do.
-                if let Some(anchor) = section
-                    .items
-                    .iter_mut()
-                    .rev()
-                    .find(|i| !matches!(i.kind, Kind::Table(_)))
-                {
+                if let Some(anchor) = section.items.get_mut(first) {
                     anchor.floats.extend(
                         background
                             .into_iter()
@@ -790,22 +975,12 @@ impl Layout {
         }
     }
 
-    /// Decides whether a page starts with a page break or simply because the one before is full.
-    fn start_page(
-        &self,
-        items: &mut Vec<Item>,
-        previous: Option<Rect>,
-        area: &Rect,
-        size: (f64, f64),
-    ) {
+    /// Starts a new page, unless a paragraph goes on from the page before.
+    fn start_page(&self, items: &mut Vec<Item>) {
         let Some(first) = items.first() else {
             return;
         };
-        let full = previous.is_some_and(|p| p.y1 > area.y1.max(size.1 * 0.8) - 40.0);
-        let continuing = self.continues(first);
-        let heading =
-            matches!(&first.kind, Kind::Text(t) if t.rows[0].size > self.metrics.body * 1.12);
-        if continuing || (full && !heading) {
+        if self.continues(first) {
             return;
         }
         if matches!(first.kind, Kind::Table(_)) {
@@ -1436,6 +1611,10 @@ fn segments(row: &Row, skip: usize) -> Vec<(Vec<Word>, bool)> {
 // ------------------------------------------------------------------ document
 
 struct Writer {
+    /// Paragraphs that begin a page, with the number of the page
+    starts: Vec<(usize, NodeId)>,
+    /// Width of the letters of some fonts in percent
+    widths: HashMap<Rc<Face>, u16>,
     doc: Document,
     media: Vec<Option<String>>,
     metrics: Metrics,
@@ -1532,8 +1711,11 @@ impl Writer {
         // Justified lines all end at the margin, while tables and long words may go beyond it.
         let lines: usize = ends.values().sum();
         let usual = ends.iter().max_by_key(|(_, n)| **n);
+        // Where lines that are not justified end most often is no margin: others go beyond it.
+        let beyond = |x: i64| ends.range(x + 2..).map(|(_, n)| n).sum::<usize>();
         let right = usual
             .filter(|(x, n)| **n * 8 >= lines && **n >= 8 && **x as f64 > widest * 0.8)
+            .filter(|(x, n)| beyond(**x) * 4 <= **n)
             .map_or(widest, |(x, _)| *x as f64 + 0.5);
         let top = low(areas.iter().map(|a| a.y0).collect(), 0.1);
         let bottom = high(areas.iter().map(|a| a.y1).collect(), 0.95);
@@ -1619,7 +1801,17 @@ impl Writer {
                 page_number_start: number,
                 ..SectionProps::default()
             };
-            let mut blocks = self.blocks(section.items);
+            let mut items = section.items;
+            for item in &mut items {
+                if let Some(from) = item.page_top {
+                    let more = (from - f64::from(props.margin_top.0) / 20.0).max(0.0);
+                    if matches!(item.kind, Kind::Table(_)) {
+                        continue;
+                    }
+                    item.space_before += more;
+                }
+            }
+            let mut blocks = self.blocks(items);
             if !matches!(blocks.last(), Some(Block::Paragraph(_)))
                 && (i + 1 == count || blocks.is_empty())
             {
@@ -1636,14 +1828,27 @@ impl Writer {
 
     /// The header and the footer of a kind of page.
     fn stories(&mut self, page: &PageRunning, area: (f64, f64)) -> (Option<u32>, Option<u32>) {
-        (
-            self.story(&page.header, true, area),
-            self.story(&page.footer, false, area),
-        )
+        let mut both = [true, false].map(|is_header| {
+            let rows = if is_header {
+                &page.header
+            } else {
+                &page.footer
+            };
+            let images = page.pictures.iter().filter(|(h, ..)| *h == is_header);
+            let images: Vec<PlacedImage> = images.map(|(.., i)| i.clone()).collect();
+            self.story(rows, &images, is_header, area)
+        });
+        (both[0].take(), both[1].take())
     }
 
-    fn story(&mut self, rows: &[Running], is_header: bool, area: (f64, f64)) -> Option<u32> {
-        if rows.is_empty() {
+    fn story(
+        &mut self,
+        rows: &[Running],
+        images: &[PlacedImage],
+        is_header: bool,
+        area: (f64, f64),
+    ) -> Option<u32> {
+        if rows.is_empty() && images.is_empty() {
             return None;
         }
         let mut blocks = Vec::new();
@@ -1671,6 +1876,14 @@ impl Writer {
             blocks.push(self.paragraph(&item, &block, running.number.as_deref()));
             self.metrics.headings = headings;
             self.metrics.body = body;
+        }
+        if blocks.is_empty() {
+            blocks.push(self.empty(1.0, false));
+        }
+        if let Some(Block::Paragraph(anchor)) = blocks.first().copied() {
+            for image in images {
+                self.float(anchor, image, WrapMode::BehindText, 0.0, area);
+            }
         }
         let id = self.next_story;
         self.next_story += 1;
@@ -1732,12 +1945,21 @@ impl Writer {
                 Kind::Images(images) => self.pictures(&item, images),
                 Kind::Table(_) => {
                     if let Kind::Table(table) = item.kind {
-                        blocks.push(self.table(table, item.area));
+                        let table = self.table(table, item.area);
+                        if let (Some(page), Block::Table(id)) = (item.page, &table)
+                            && let Some(row) = self.doc.tables[id].rows.first()
+                            && let Some(Block::Paragraph(first)) =
+                                row.cells.first().and_then(|c| c.blocks.first())
+                        {
+                            self.starts.push((page, *first));
+                        }
+                        blocks.push(table);
                     }
                     continue;
                 }
             };
             if let Block::Paragraph(anchor) = block {
+                self.starts.extend(item.page.map(|page| (page, anchor)));
                 for (image, wrap, offset) in &item.floats {
                     self.float(anchor, image, *wrap, *offset, item.area);
                 }
@@ -1750,7 +1972,7 @@ impl Writer {
         blocks
     }
 
-    fn look(look: &Look, heading: bool) -> RunProps {
+    fn look(&self, look: &Look, heading: bool) -> RunProps {
         let toggle = |on: bool| match (on, heading) {
             (true, _) => ToggleProp::ToggleOn,
             (false, true) => ToggleProp::ForceOff,
@@ -1774,6 +1996,7 @@ impl Writer {
                 -1 => Some(VerticalAlign::Subscript),
                 _ => None,
             },
+            scale: self.widths.get(&look.face).copied(),
             spacing: (look.spacing != 0).then_some(Twip(look.spacing)),
             ..RunProps::default()
         }
@@ -1800,7 +2023,7 @@ impl Writer {
                 } else {
                     before
                 };
-                let mut props = Self::look(source, heading);
+                let mut props = self.look(source, heading);
                 if !before.underline {
                     props.underline = None;
                 }
@@ -1826,7 +2049,7 @@ impl Writer {
                 );
             }
             for (text, look) in &word.pieces {
-                let mut props = Self::look(look, heading);
+                let mut props = self.look(look, heading);
                 if no_highlight {
                     props.highlight = None;
                 }
@@ -1912,12 +2135,15 @@ impl Writer {
         let parts = segments(first, skip);
         let content_left = first.words[skip..].first().map_or(first.x0(), |w| w.x0);
 
+        let looks = rows.iter().flat_map(|r| &r.words).flat_map(|w| &w.pieces);
+        let natural = looks.map(|(_, l)| natural_height(l)).fold(0.0, f64::max);
+
         let mut props = ParagraphProps {
             style_id: heading.map(|l| format!("Heading{l}")),
             space_before: Some(twips(item.space_before.min(720.0))),
             space_after: Some(twips(item.space_after.min(720.0))),
-            // Fonts ask for some 1.15 times their size. Less than that must be said exactly.
-            line_spacing: Some(if text.line_height < first.size * 1.165 {
+            // Less than what the fonts ask for must be said exactly.
+            line_spacing: Some(if text.line_height < natural + 0.05 {
                 LineSpacing::Exact(twips(text.line_height.max(first.size)))
             } else {
                 LineSpacing::AtLeast(twips(text.line_height))
@@ -1925,6 +2151,7 @@ impl Writer {
             page_break_before: item.page_break.then_some(true),
             bidi: first.right_to_left.then_some(true),
             keep_next: is_heading.then_some(true),
+            widow_control: Some(false),
             ..ParagraphProps::default()
         };
         if item.line_below.is_some() || item.line_above.is_some() {
@@ -1978,7 +2205,7 @@ impl Writer {
                     None,
                     true,
                 );
-                let look = Self::look(&mark.pieces[0].1, is_heading);
+                let look = self.look(&mark.pieces[0].1, is_heading);
                 out.push(InlineKind::Tab, look, None, &mut self.next_link);
                 props.tabs.push(TabStop {
                     position: twips((content_left - left).max(hanging)),
@@ -2030,7 +2257,7 @@ impl Writer {
                     });
                     let look = RunProps {
                         underline: None,
-                        ..Self::look(&a.pieces[0].1, is_heading)
+                        ..self.look(&a.pieces[0].1, is_heading)
                     };
                     out.push(InlineKind::Tab, look, None, &mut self.next_link);
                 }
@@ -2087,7 +2314,7 @@ impl Writer {
             return;
         }
         let (_, look) = &next.pieces[0];
-        let mut props = Self::look(look, heading);
+        let mut props = self.look(look, heading);
         props.vertical_align = None;
         if no_highlight {
             props.highlight = None;
@@ -2109,11 +2336,18 @@ impl Writer {
         );
     }
 
-    fn picture(&self, image: &PlacedImage) -> Option<(String, ObjectTransform)> {
+    fn picture(&self, image: &PlacedImage) -> Option<(String, ObjectTransform, ImageCrop)> {
         let id = self.media.get(image.picture)?.clone()?;
         let mut transform = ObjectTransform::default().with_degrees(image.degrees.round());
         transform.flip_v = image.flipped;
-        Some((id, transform))
+        let [left, top, right, bottom] = image.crop.map(|v| (v * 1000.0).round() as u16);
+        let crop = ImageCrop {
+            left_permille: left,
+            top_permille: top,
+            right_permille: right,
+            bottom_permille: bottom,
+        };
+        Some((id, transform, crop))
     }
 
     fn pictures(&mut self, item: &Item, images: &[PlacedImage]) -> Block {
@@ -2125,7 +2359,7 @@ impl Writer {
         let total: f64 = images.iter().map(|i| i.bounds.width()).sum();
         let shrink = if total > room { room / total } else { 1.0 };
         for (i, image) in images.iter().enumerate() {
-            let Some((media_id, transform)) = self.picture(image) else {
+            let Some((media_id, transform, crop)) = self.picture(image) else {
                 continue;
             };
             if i > 0 {
@@ -2140,12 +2374,17 @@ impl Writer {
                 media_id,
                 width: emu(image.width * shrink),
                 height: emu(image.height * shrink),
-                crop: ImageCrop::default(),
-                alt: String::new(),
+                crop,
+                alt: image.alt.to_string(),
                 transform,
                 format: Box::default(),
             };
-            out.push(content, RunProps::default(), None, &mut self.next_link);
+            // Small letters, so that the line is not higher than the picture.
+            let small = RunProps {
+                size: Some(HalfPt(2)),
+                ..RunProps::default()
+            };
+            out.push(content, small, None, &mut self.next_link);
         }
         let (before, after) = (x0 - left, right - x1);
         let centered = before > 6.0 && (before - after).abs() < 0.03 * room + 4.0;
@@ -2175,7 +2414,7 @@ impl Writer {
         offset: f64,
         area: (f64, f64),
     ) {
-        let Some((media_id, transform)) = self.picture(image) else {
+        let Some((media_id, transform, crop)) = self.picture(image) else {
             return;
         };
         let behind = wrap == WrapMode::BehindText;
@@ -2204,8 +2443,8 @@ impl Writer {
                 },
                 content: FloatContent::Image {
                     media_id,
-                    crop: ImageCrop::default(),
-                    alt: String::new(),
+                    crop,
+                    alt: image.alt.to_string(),
                     transform,
                     format: Box::default(),
                 },
@@ -2269,6 +2508,7 @@ impl Writer {
                 justified: false,
             };
             let (mut items, _) = layout.flow(elements, area, top);
+            lower_lines(&mut items, cell.bounds.height());
             let ends = items
                 .first()
                 .zip(items.last())
@@ -2395,6 +2635,28 @@ fn border(rule: &Rule) -> BorderSpec {
         width: EighthPt((rule.thickness * 8.0).round().clamp(2.0, 48.0) as u16),
         color: ColorValue::Rgb(rule.color),
         space_pt: 0,
+    }
+}
+
+/// How far apart lines are is unknown where there is only one. The usual distance can be more than
+/// the height of the cell, which would make the row higher than it is in the PDF.
+fn lower_lines(items: &mut [Item], room: f64) {
+    let height = |item: &Item| match &item.kind {
+        Kind::Text(text) => item.space_before + text.line_height * text.rows.len() as f64,
+        _ => f64::INFINITY,
+    };
+    let from_second =
+        |(n, i): (usize, &Item)| height(i) - if n == 0 { i.space_before } else { 0.0 };
+    let all: f64 = items.iter().enumerate().map(from_second).sum();
+    if !all.is_finite() || all <= room {
+        return;
+    }
+    for item in items {
+        if let Kind::Text(text) = &mut item.kind
+            && let [only] = text.rows.as_slice()
+        {
+            text.line_height = (text.line_height * room / all).max(only.size);
+        }
     }
 }
 

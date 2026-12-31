@@ -2,8 +2,8 @@
 
 use kata_model::Graphic;
 use kata_model::shape::{
-    ArrowHead, ArtisticEffect, Dash, Effects, Fill, Geometry, Glow, Line, PictureFormat,
-    PictureSource, Recolor, Reflection, Shadow, TextAnchor, Tone, WHOLE,
+    ArrowHead, ArtisticEffect, Bevel, BevelKind, Dash, Effects, Fill, Geometry, Glow, Line,
+    PictureFormat, PictureSource, Recolor, Reflection, Shadow, Solid, TextAnchor, Tone, WHOLE,
 };
 use kata_model::{
     ColorValue, DocOp, FloatContent, FloatingObject, ImageCrop, RunProps, TextEffects,
@@ -82,6 +82,12 @@ pub enum EffectChange {
     Reflection(Option<Reflection>),
     Glow(Option<Glow>),
     SoftEdge(Option<Emu>),
+    Bevel(Option<BevelKind>),
+    /// A view by its name in files.
+    Rotation(Option<&'static str>),
+    Depth(Emu),
+    /// All of that at once
+    Solid(Option<Box<Solid>>),
 }
 
 impl LineChange {
@@ -105,12 +111,32 @@ impl LineChange {
 }
 
 impl EffectChange {
-    fn apply(&self, effects: &mut Effects) {
+    pub(crate) fn apply(&self, effects: &mut Effects) {
         match self {
             Self::Shadow(shadow) => effects.shadow.clone_from(shadow),
             Self::Reflection(reflection) => effects.reflection.clone_from(reflection),
             Self::Glow(glow) => effects.glow.clone_from(glow),
             Self::SoftEdge(soft) => effects.soft_edge = *soft,
+            Self::Solid(solid) => effects.solid.clone_from(solid),
+            Self::Bevel(_) | Self::Rotation(_) | Self::Depth(_) => {
+                let solid = effects.solid.get_or_insert_default();
+                match self {
+                    Self::Bevel(kind) => {
+                        let known = BevelKind::ALL.iter().find(|k| Some(k.0) == *kind);
+                        solid.bevel = known.map(|k| Bevel {
+                            kind: k.0,
+                            width: points(k.3[0]),
+                            height: points(k.3[1]),
+                        });
+                    }
+                    Self::Rotation(view) => solid.look_from(view.unwrap_or("orthographicFront")),
+                    Self::Depth(depth) => solid.depth = *depth,
+                    _ => {}
+                }
+                if **solid == Solid::default() {
+                    effects.solid = None;
+                }
+            }
         }
     }
 }
@@ -611,10 +637,6 @@ impl AppController {
         }
     }
 
-    pub(crate) fn toggle_background(&mut self) {
-        self.remake_picture("Remove Background", |s| s.no_background = !s.no_background);
-    }
-
     /// Takes back all changes to the look of the picture, but not its size.
     pub(crate) fn reset_picture_look(&mut self) {
         self.edit_pictures("Reset Picture", |p| {
@@ -837,6 +859,7 @@ impl AppController {
                 shape.fill = Fill::Picture {
                     media_id: media_id.clone(),
                     opacity: WHOLE,
+                    crop: [0; 4],
                 };
                 ops.push(upsert(float));
             }

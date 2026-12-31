@@ -310,7 +310,7 @@ fn a_chart_moves_and_resizes_but_does_not_turn() {
     assert_eq!(float.wrap_mode, WrapMode::Square);
     assert_eq!(charts(&again).len(), 1);
     // Tools for pixels leave it alone.
-    for title in ["Remove or Restore Background", "Crop by Dragging"] {
+    for title in ["Remove Background", "Crop by Dragging"] {
         let entry = COMMANDS.iter().find(|c| c.title == title).expect("exists");
         word(&mut ctrl, entry.command);
         assert!(!ctrl.cropping);
@@ -408,7 +408,7 @@ fn charts_of_a_kind_kata_does_not_draw_stay() {
     let mut parts = unzip(&write_docx_bytes(&ctrl.doc).expect("written"));
     let path = "word/charts/chart1.xml";
     let xml = String::from_utf8(parts[path].clone()).expect("text");
-    let xml = xml.replace("c:barChart>", "c:surfaceChart>");
+    let xml = xml.replace("c:barChart>", "c:oddChart>");
     parts.insert(path.into(), xml.into_bytes());
     let doc = read_docx_bytes(&zipped(&parts)).expect("read");
     assert_eq!(charts(&doc).len(), 0);
@@ -499,4 +499,146 @@ fn web_pages_and_markdown_show_charts() {
     let size = kata_primitives::Emu(914_400 * 3);
     let svg = kata_io::svg::graphic_svg(&graphic, &ctrl.doc.theme, (size, size));
     assert!(svg.contains(">1st Qtr</text>") && svg.ends_with("</svg>"));
+}
+
+/// Group and place of a type by its name.
+fn place(name: &str) -> (usize, usize) {
+    let mut all = ChartType::ALL.iter().enumerate();
+    let found = all.find_map(|(g, (_, types))| {
+        let n = types.iter().position(|t| t.0 == name)?;
+        Some((g, n))
+    });
+    found.expect("there is one")
+}
+
+#[test]
+fn charts_of_office_2016_are_saved_for_word() {
+    let mut ctrl = blank();
+    for name in ["Waterfall", "Funnel", "Pareto"] {
+        let (g, n) = place(name);
+        insert(&mut ctrl, g, n);
+        press(&mut ctrl, UiKey::Escape);
+        press(&mut ctrl, UiKey::Enter);
+    }
+    let bytes = write_docx_bytes(&ctrl.doc).expect("written");
+    let parts = unzip(&bytes);
+    let text = |path: &str| String::from_utf8(parts[path].clone()).expect("text");
+    let body = text("word/document.xml");
+    assert_eq!(body.matches("<cx:chart ").count(), 3);
+    assert_eq!(body.matches(r#"Requires="cx1""#).count(), 2);
+    assert_eq!(body.matches(r#"Requires="cx2""#).count(), 1);
+    let types = text("[Content_Types].xml");
+    assert_eq!(types.matches("vnd.ms-office.chartex+xml").count(), 3);
+    let rels = text("word/_rels/document.xml.rels");
+    assert_eq!(rels.matches("2014/relationships/chartEx").count(), 3);
+    assert!(text("word/charts/chartEx3.xml").contains(r#"layoutId="paretoLine""#));
+
+    // Not touched, all parts stay as they are.
+    let doc = read_docx_bytes(&bytes).expect("read");
+    let same = unzip(&write_docx_bytes(&doc).expect("written"));
+    for (path, bytes) in parts.iter().filter(|(p, _)| p.contains("charts/")) {
+        assert_eq!(&same[path], bytes, "{path}");
+    }
+
+    // One that floats is a chart as well.
+    let mut ctrl = blank();
+    let (g, n) = place("Treemap");
+    insert(&mut ctrl, g, n);
+    let wrap = Some(kata_model::WrapMode::Square);
+    act(&mut ctrl, WidgetAction::ObjectSetWrap(wrap));
+    let again = read_docx_bytes(&write_docx_bytes(&ctrl.doc).expect("written")).expect("read");
+    let float = again.floats.values().next().expect("it floats");
+    let kept = float.graphic().and_then(|g| g.chart()).expect("a chart");
+    assert_eq!(kept.kind.kind, ChartKind::Treemap);
+    assert_eq!(kept.tree().len(), 3);
+}
+
+#[test]
+fn what_only_some_kinds_have_is_in_their_dialog() {
+    let mut ctrl = blank();
+    let (g, n) = place("Histogram");
+    insert(&mut ctrl, g, n);
+    word(&mut ctrl, WordCommand::Form(FormKind::ChartOptions));
+    form(&mut ctrl, FormAction::Choose("bins", 2));
+    if let Some(f) = &mut ctrl.form {
+        f.set_text("bin_count", "6");
+        f.set_text("overflow", "50");
+    }
+    form(&mut ctrl, FormAction::Ok);
+    let now = chart(&ctrl);
+    assert_eq!(now.more.bins, kata_model::graphic::ChartBins::Count(6));
+    assert_eq!(now.histogram().len(), 7);
+    assert!(draws(&ctrl, "> 50"));
+
+    word(&mut ctrl, WordCommand::Form(FormKind::ChartType));
+    let (g, n) = place("Box and Whisker");
+    form(&mut ctrl, FormAction::Choose("group", g));
+    form(&mut ctrl, FormAction::Choose("type", n));
+    form(&mut ctrl, FormAction::Ok);
+    word(&mut ctrl, WordCommand::Form(FormKind::ChartOptions));
+    form(&mut ctrl, FormAction::Choose("quartiles", 1));
+    form(&mut ctrl, FormAction::Toggle("mean_line"));
+    form(&mut ctrl, FormAction::Ok);
+    let now = chart(&ctrl);
+    assert!(now.more.inclusive && now.more.mean_line);
+
+    word(&mut ctrl, WordCommand::Form(FormKind::ChartType));
+    let (g, n) = place("Waterfall");
+    form(&mut ctrl, FormAction::Choose("group", g));
+    form(&mut ctrl, FormAction::Choose("type", n));
+    form(&mut ctrl, FormAction::Ok);
+    word(&mut ctrl, WordCommand::Form(FormKind::ChartOptions));
+    form(&mut ctrl, FormAction::Choose("total_row", 2));
+    form(&mut ctrl, FormAction::Toggle("total"));
+    form(&mut ctrl, FormAction::Ok);
+    let now = chart(&ctrl);
+    assert_eq!(now.more.totals, [2]);
+    assert_eq!(now.waterfall()[2].map(|p| p.0), Some(0.0));
+
+    word(&mut ctrl, WordCommand::Form(FormKind::ChartType));
+    let (g, n) = place("Bar of Pie");
+    form(&mut ctrl, FormAction::Choose("group", g));
+    form(&mut ctrl, FormAction::Choose("type", n));
+    form(&mut ctrl, FormAction::Ok);
+    assert!(draws(&ctrl, "Other"));
+}
+
+#[test]
+fn odd_numbers_do_no_harm_to_any_kind() {
+    let fonts = kata_layout::FontDatabase::deterministic();
+    let theme = kata_model::Theme::default();
+    for (_, types) in ChartType::ALL {
+        for (_, kind) in types {
+            for values in [
+                &[][..],
+                &["", "", ""],
+                &["0", "0"],
+                &["-5", "-3", "x"],
+                &["1e300", "-1e300", "4"],
+                &["1e99", "-1e99", "4"],
+                &["7"],
+            ] {
+                for size in [(1.0, 1.0), (30.0, 20.0), (300.0, 200.0)] {
+                    let mut chart = Chart::sample(*kind);
+                    chart.labels = Some(kata_model::graphic::ChartLabels::default());
+                    for series in &mut chart.series {
+                        series.values = values.iter().map(|v| (*v).to_string()).collect();
+                    }
+                    let side = |v: f32| kata_primitives::Twip((v * 20.0) as i32);
+                    let rect = kata_primitives::RectTwip::new(
+                        side(0.0),
+                        side(0.0),
+                        side(size.0),
+                        side(size.1),
+                    );
+                    let graphic = Graphic::Chart(chart.clone());
+                    let _ = kata_layout::graphic::graphic_commands(&graphic, &theme, &fonts, rect);
+                    chart.series.clear();
+                    chart.categories.clear();
+                    let graphic = Graphic::Chart(chart);
+                    let _ = kata_layout::graphic::graphic_commands(&graphic, &theme, &fonts, rect);
+                }
+            }
+        }
+    }
 }

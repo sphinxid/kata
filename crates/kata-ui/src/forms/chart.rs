@@ -1,7 +1,7 @@
 //! The dialogs for charts: their type, their data and their parts.
 
 use kata_layout::graphic::graphic_commands;
-use kata_model::graphic::{Chart, ChartLabels, ChartType, LabelPlace};
+use kata_model::graphic::{Chart, ChartBins, ChartKind, ChartLabels, ChartType, LabelPlace};
 use kata_model::shape::Tone;
 use kata_model::{ColorValue, Graphic};
 use kata_primitives::{RectTwip, Twip};
@@ -127,7 +127,7 @@ impl AppController {
         f.note(if chart.kind.is_xy() {
             "The first row has the names, the first column the places to the right."
         } else {
-            "The first row has the names of the series, the first column the labels."
+            "The first row has the names of the series, the columns before the numbers the labels."
         });
         f.grid("data", "", 7, sheet(&chart));
         f.add("sample", "", 5, Input::Preview(290.0));
@@ -135,7 +135,7 @@ impl AppController {
         f.button("remove_row", "Delete Row", 2);
         f.button("add_column", "Add Column", 2);
         f.button("remove_column", "Delete Column", 3);
-        if !chart.kind.is_xy() {
+        if !chart.kind.is_xy() && !chart.kind.kind.is_tree() {
             f.button("switch", "Switch Row/Column", 3);
         }
         f.data = FormData::Chart(Box::new(chart));
@@ -192,7 +192,7 @@ impl AppController {
         let title = chart.title.as_deref().unwrap_or("");
         f.lines("title", "Chart title:", 6, 2, title);
         f.add("sample", "", 6, Input::Preview(190.0));
-        if !chart.kind.is_round() {
+        if chart.kind.has_axes() {
             for (keys, axis, name) in [
                 (AXES[0], &chart.across, "Title of the horizontal axis:"),
                 (AXES[1], &chart.up, "Title of the vertical axis:"),
@@ -210,7 +210,7 @@ impl AppController {
             0.5,
             (4.0, 72.0),
         );
-        if !chart.kind.is_round() {
+        if chart.kind.has_axes() {
             f.tab("Axes");
             for (keys, axis, name) in [
                 (AXES[1], &chart.up, "Values"),
@@ -222,7 +222,9 @@ impl AppController {
                     f.text(keys.2, "Maximum:", 3, axis.max.as_str());
                     f.text(keys.3, "Number format:", 6, axis.format.as_str());
                 }
-                f.check(keys.4, "In reverse order", 12, Some(axis.reversed));
+                if !chart.kind.kind.is_new() {
+                    f.check(keys.4, "In reverse order", 12, Some(axis.reversed));
+                }
             }
             f.note("Empty ends follow the numbers. Formats are such as 0.00, #,##0 or 0%.");
         }
@@ -240,7 +242,15 @@ impl AppController {
         let now = labels.map_or(LabelPlace::Usual, |l| l.place);
         let at = places.iter().position(|p| p.0 == now);
         f.pick("place", "Position:", 6, places.iter().map(|p| p.1), at);
+        Self::chart_kind_options(&mut f, &chart);
         f.tab("Colors");
+        if chart.kind.kind.is_tree() || chart.kind.kind == ChartKind::Waterfall {
+            f.note(
+                "Change Colors in the tab Chart Design has the colours for charts of this kind.",
+            );
+            f.data = FormData::Chart(Box::new(chart));
+            return Some(f);
+        }
         let names: Vec<String> = if chart.kind.is_round() {
             let count = chart.color_count();
             let name = |n| chart.categories.get(n).cloned().unwrap_or_default();
@@ -257,7 +267,7 @@ impl AppController {
         f.list("which", what, 6, 6, names, first);
         let tone = Some(chart.tone(0, 0).color);
         f.color("tone", "Color:", 6, "Automatic", tone);
-        let combines = chart.kind.kind == kata_model::graphic::ChartKind::Column;
+        let combines = chart.kind.kind == ChartKind::Column && !chart.kind.is_solid();
         if combines {
             let series = chart.series.first();
             let is =
@@ -270,10 +280,15 @@ impl AppController {
             );
             f.check("second", "On an axis of its own", 6, is(|s| s.second_axis));
         }
-        if matches!(
+        let bars = matches!(
             chart.kind.kind,
-            kata_model::graphic::ChartKind::Column | kata_model::graphic::ChartKind::Bar
-        ) {
+            ChartKind::Column
+                | ChartKind::Bar
+                | ChartKind::Histogram
+                | ChartKind::BoxWhisker
+                | ChartKind::Funnel
+        );
+        if bars {
             f.number(
                 "gap",
                 "Gap between the columns (%):",
@@ -286,6 +301,129 @@ impl AppController {
         }
         f.data = FormData::Chart(Box::new(chart));
         Some(f)
+    }
+
+    /// What only charts of this kind have.
+    fn chart_kind_options(f: &mut Form, chart: &Chart) {
+        let more = &chart.more;
+        match chart.kind.kind {
+            ChartKind::Histogram => {
+                f.tab("Bins");
+                let (at, width, count) = match &more.bins {
+                    ChartBins::Automatic => (0, "", 0),
+                    ChartBins::Width(width) => (1, width.as_str(), 0),
+                    ChartBins::Count(count) => (2, "", *count),
+                };
+                let kinds = ["Automatic", "Bin width", "Number of bins"];
+                f.pick("bins", "Bins:", 6, kinds, Some(at));
+                f.text("bin_width", "Bin width:", 3, width);
+                let count = (count > 0).then_some(f64::from(count));
+                f.number(
+                    "bin_count",
+                    "Number of bins:",
+                    3,
+                    Unit::Count,
+                    count,
+                    1.0,
+                    (1.0, 1000.0),
+                );
+                f.text(
+                    "overflow",
+                    "All above this together:",
+                    6,
+                    more.overflow.as_str(),
+                );
+                f.text(
+                    "underflow",
+                    "All up to this together:",
+                    6,
+                    more.underflow.as_str(),
+                );
+                f.note(
+                    "Labels in the first column of the data make a column for each label instead.",
+                );
+            }
+            ChartKind::BoxWhisker => {
+                f.tab("Boxes");
+                f.check(
+                    "inner_points",
+                    "Show inner points",
+                    6,
+                    Some(more.inner_points),
+                );
+                f.check("outliers", "Show outlier points", 6, Some(more.outliers));
+                f.check("mean_marks", "Show mean markers", 6, Some(more.mean_marks));
+                f.check("mean_line", "Show mean line", 6, Some(more.mean_line));
+                let ways = ["Exclusive median", "Inclusive median"];
+                let at = usize::from(more.inclusive);
+                f.pick("quartiles", "Quartile calculation:", 6, ways, Some(at));
+            }
+            ChartKind::Waterfall => {
+                f.tab("Totals");
+                let rows = 0..chart.series.first().map_or(0, |s| s.values.len());
+                let name = |n: usize| {
+                    let name = chart.categories.get(n).filter(|c| !c.is_empty());
+                    let name = name.cloned().unwrap_or_else(|| (n + 1).to_string());
+                    let total = more.totals.contains(&(n as u32));
+                    if total {
+                        format!("{name} (total)")
+                    } else {
+                        name
+                    }
+                };
+                let names: Vec<String> = rows.map(name).collect();
+                let first = (!names.is_empty()).then_some(0);
+                f.list("total_row", "Column:", 6, 6, names, first);
+                let on = more.totals.contains(&0);
+                f.check("total", "Set as total", 6, Some(on));
+                f.note("A total starts at the bottom, other columns where the one before ended.");
+            }
+            ChartKind::OfPie => {
+                f.tab("Second Plot");
+                let most = chart
+                    .series
+                    .first()
+                    .map_or(1, |s| s.values.len().max(2) - 1);
+                f.number(
+                    "split",
+                    "Slices in the second plot:",
+                    6,
+                    Unit::Count,
+                    Some(chart.beside_pie() as f64),
+                    1.0,
+                    (1.0, most as f64),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn take_kind_options(f: &Form, chart: &mut Chart) {
+        let more = &mut chart.more;
+        if f.part("bins").is_some() {
+            let width = f.text_of("bin_width").trim().to_string();
+            let count = f.number_of("bin_count").map_or(0, |n| n.round() as u32);
+            more.bins = match f.chosen("bins") {
+                Some(1) if !width.is_empty() => ChartBins::Width(width),
+                Some(2) if count > 0 => ChartBins::Count(count),
+                _ => ChartBins::Automatic,
+            };
+            more.overflow = f.text_of("overflow").trim().to_string();
+            more.underflow = f.text_of("underflow").trim().to_string();
+        }
+        if f.part("quartiles").is_some() {
+            more.inner_points = f.is_on("inner_points");
+            more.outliers = f.is_on("outliers");
+            more.mean_marks = f.is_on("mean_marks");
+            more.mean_line = f.is_on("mean_line");
+            more.inclusive = f.chosen("quartiles") == Some(1);
+        }
+        if let Some(split) = f.number_of("split") {
+            let split = split.round().max(1.0) as u32;
+            if split as usize != chart.beside_pie() {
+                chart.more.split = split;
+            }
+        }
     }
 
     /// What the dialog says about the chart, apart from the colours that are in the chart already.
@@ -321,6 +459,7 @@ impl AppController {
         if let Some(gap) = f.number_of("gap") {
             chart.gap = gap.round() as u16;
         }
+        Self::take_kind_options(f, &mut chart);
         Some(chart)
     }
 
@@ -337,6 +476,35 @@ impl AppController {
                     f.set_check("as_line", series.as_line);
                     f.set_check("second", series.second_axis);
                 }
+            }
+            "total_row" | "total" => {
+                let row = f.chosen("total_row").unwrap_or(0);
+                let at = row as u32;
+                if key == "total_row" {
+                    f.set_check("total", chart.more.totals.contains(&at));
+                    return;
+                }
+                chart.more.totals.retain(|n| *n != at);
+                if f.is_on("total") {
+                    chart.more.totals.push(at);
+                    chart.more.totals.sort_unstable();
+                }
+                let rows = 0..chart.series.first().map_or(0, |s| s.values.len());
+                let names = rows.map(|n| {
+                    let name = chart.categories.get(n).filter(|c| !c.is_empty());
+                    let name = name.cloned().unwrap_or_else(|| (n + 1).to_string());
+                    if chart.more.totals.contains(&(n as u32)) {
+                        format!("{name} (total)")
+                    } else {
+                        name
+                    }
+                });
+                f.set_options("total_row", names.collect(), Some(row));
+            }
+            "bin_width" | "bin_count" => {
+                let kinds = ["Automatic", "Bin width", "Number of bins"];
+                let at = if key == "bin_width" { 1 } else { 2 };
+                f.set_options("bins", kinds.map(str::to_string).to_vec(), Some(at));
             }
             "tone" => {
                 let color = f.color_of("tone");
@@ -359,6 +527,7 @@ impl AppController {
                     chart.series[n].second_axis = false;
                     f.set_check("second", false);
                 }
+                chart.settle_combination();
             }
             "value" | "percent" | "category" | "series_name" | "place" => {
                 f.set_check("labels", true);
@@ -372,11 +541,22 @@ impl AppController {
         let Some(chart) = Self::chart_as_set(f) else {
             return Ok(());
         };
-        for axis in [&chart.across, &chart.up] {
-            for end in [&axis.min, &axis.max] {
-                if !end.is_empty() && kata_model::graphic::chart::number(end).is_none() {
-                    return Err(format!("\u{201C}{end}\u{201D} is not a number."));
-                }
+        let width = match &chart.more.bins {
+            ChartBins::Width(width) => width.as_str(),
+            _ => "",
+        };
+        let more = &chart.more;
+        for end in [
+            &chart.across.min,
+            &chart.across.max,
+            &chart.up.min,
+            &chart.up.max,
+            &more.overflow,
+            &more.underflow,
+            width,
+        ] {
+            if !end.is_empty() && kata_model::graphic::chart::number(end).is_none() {
+                return Err(format!("\u{201C}{end}\u{201D} is not a number."));
             }
         }
         if self.selected_chart() != Some(&chart) {

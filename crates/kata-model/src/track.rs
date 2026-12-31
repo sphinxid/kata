@@ -729,7 +729,7 @@ impl Document {
         if !any {
             return None;
         }
-        let mut doc = self.clone();
+        let mut doc = self.for_layout();
         let mut empty = BTreeSet::new();
         for table in doc.tables.values_mut() {
             table.rows.retain(|r| !hidden(&r.revision));

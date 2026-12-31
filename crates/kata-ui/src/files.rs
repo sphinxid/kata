@@ -337,6 +337,7 @@ impl AppController {
             Some(FilePanelMode::SaveMailData) => self.write_new_list(path),
             Some(FilePanelMode::ExportImages) => self.export_images(path),
             Some(FilePanelMode::SaveObject) => self.save_embedded(path),
+            Some(FilePanelMode::SaveTheme) => self.write_theme_file(path),
             _ => self.write_file(path),
         };
         if !written {
@@ -384,6 +385,13 @@ impl AppController {
                 }
                 Err(e) => self.refuse_file(&path, &e),
             },
+            FilePanelMode::DiagramPicture => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    self.file_browser = None;
+                    self.use_entry_picture(bytes, &short_name(&path));
+                }
+                Err(e) => self.refuse_file(&path, &e),
+            },
             FilePanelMode::WatermarkPicture => match std::fs::read(&path) {
                 Ok(bytes) => {
                     self.file_browser = None;
@@ -407,7 +415,13 @@ impl AppController {
                 self.use_browsed_file(&path);
             }
             FilePanelMode::LoadMailData => self.use_recipient_file(&path),
+            FilePanelMode::LoadTheme => self.use_theme_file(&path),
+            FilePanelMode::Certificate => {
+                self.file_browser = None;
+                self.use_certificate(path);
+            }
             FilePanelMode::SaveDocument
+            | FilePanelMode::SaveTheme
             | FilePanelMode::ExportPdf
             | FilePanelMode::SaveTemplate
             | FilePanelMode::SaveMailData
@@ -417,12 +431,12 @@ impl AppController {
     }
 
     fn refuse_file(&mut self, path: &Path, error: &std::io::Error) {
+        self.refuse_file_because(&format!("read {}", short_name(path)), &reason(error));
+    }
+
+    pub(crate) fn refuse_file_because(&mut self, what: &str, why: &str) {
         if let Some(browser) = &mut self.file_browser {
-            browser.error_msg = Some(format!(
-                "Could not read {}: {}",
-                short_name(path),
-                reason(error)
-            ));
+            browser.error_msg = Some(format!("Could not {what}: {why}"));
         }
     }
 }

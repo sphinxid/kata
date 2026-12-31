@@ -321,15 +321,36 @@ impl AppController {
         let words = found.into_iter().next().map(|m| m.words);
         f.set_options("words", words.unwrap_or_default(), any.then_some(0));
         let word = f.text_of("word").trim();
-        f.error = (!any && !word.is_empty()).then(|| format!("No words like \"{word}\" are known"));
+        let lang = self.active_resolved_run_props().lang;
+        f.error = if word.is_empty() {
+            Some("Type a word to find others with a similar meaning".into())
+        } else if !kata_review::has_thesaurus(&lang) {
+            let what = "The language of the text has no thesaurus here";
+            Some(format!("{what} ({lang}). English is used."))
+        } else {
+            (!any).then(|| format!("No words like \"{word}\" are known"))
+        };
     }
 
     fn meanings(&self, f: &Form) -> Vec<kata_review::Meaning> {
         let lang = self.active_resolved_run_props().lang;
-        kata_review::synonyms(f.text_of("word"), &lang)
+        let lang = if kata_review::has_thesaurus(&lang) {
+            &lang
+        } else {
+            "en-US"
+        };
+        kata_review::synonyms(f.text_of("word"), lang)
     }
 
     pub(super) fn thesaurus_changed(&self, f: &mut Form, key: Key) {
+        if key == "word" {
+            self.look_up_word(f);
+            return;
+        }
+        // From now on "Look Up" and "Insert" are about the chosen word.
+        if let Some(part) = f.part_mut("word") {
+            part.changed = false;
+        }
         if key == "meanings"
             && let Some(n) = f.chosen("meanings")
             && let Some(meaning) = self.meanings(f).into_iter().nth(n)
@@ -352,8 +373,10 @@ impl AppController {
     }
 
     pub(super) fn apply_thesaurus(&mut self, f: &Form) -> Result<(), String> {
-        let Some(word) = f.chosen_text("words").map(str::to_owned) else {
-            return Err("Choose a word".into());
+        let word = f.chosen_text("words").map(str::to_owned);
+        // The Enter key after typing a word is not meant to put another one into the text.
+        let Some(word) = word.filter(|_| !f.was_changed("word")) else {
+            return Err("Choose a word from the list first".into());
         };
         let old = self.marked_words();
         let word = if old.trim().starts_with(char::is_uppercase) {

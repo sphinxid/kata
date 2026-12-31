@@ -26,25 +26,26 @@
 | Windows printing | All options of the Print page |
 | Graphics card | Drawing with the card, as an option |
 | Scaling | As the system says, or as set in the options |
+| The rest of Word | What was there only in part: SmartArt, all charts but maps, signatures, e-mail merge, Excel sheets, vertical pages, themes, icons, effects |
+| Old and foreign files | `.doc` with its formatting, PDF with its drawings |
+| Long documents | Only the changed pages are made again, with tables and objects too |
+| Own icons | All icons drawn for Kata |
 | Packages | `.deb`, `.rpm`, `.msi`, `.zip` and `.tar.gz`, built and tried on GitHub for each tag |
 
-The [comparison with Word](10-word-parity-check.md) counts 498 features of 529 as complete.
+The [comparison with Word](10-word-parity-check.md) counts 513 features of 529 as complete.
 
 ## Releases
 
-0.1.1 is the first one. The steps for a release are in the [release checklist](../packaging/RELEASE-CHECKLIST.md).
+0.1.1 was the first one, 0.1.2 is the newest. The steps for a release are in the [release checklist](../packaging/RELEASE-CHECKLIST.md).
 
 ## Open
 
 In the order of what they would give to people:
 
-1. **Layout and files in the background**, so that the window never waits for a long document.
-2. **Quick layout for documents with tables, objects and headers**, which now put all pages together
-   again after each edit.
-3. **Other languages** for the interface.
-4. **Signed programs** for Windows and macOS, a `.dmg`, Flatpak and AppImage.
-5. **More tests**, see [06](06-testing-and-regression-strategy.md#not-there-yet).
-6. The 16 features that are there in part.
+1. **Files in the background**, so that the window does not wait while a long document is opened or saved.
+2. **Other languages** for the interface.
+3. **Signed programs** for Windows and macOS, a `.dmg`, Flatpak and AppImage.
+4. **More tests**, see [06](06-testing-and-regression-strategy.md#not-there-yet).
 
 ## Not decided
 

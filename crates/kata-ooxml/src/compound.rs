@@ -14,7 +14,8 @@ pub fn is_compound(bytes: &[u8]) -> bool {
     bytes.len() >= 512 && bytes[..8] == MAGIC
 }
 
-/// All streams of a compound file by their name, whatever folder they are in.
+/// All streams of a compound file by their name, whatever folder they are in. If there are several of
+/// a name, it is the one closest to the top: a file can hold others of its own kind.
 pub fn read_streams(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, OoxmlError> {
     if !is_compound(bytes) {
         return Err(OoxmlError::Compound("not a compound file".into()));
@@ -73,9 +74,10 @@ pub fn read_streams(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, OoxmlErro
     let dir_bytes = read_fat_chain(bytes, &fat, dir_first_sect, sector_size, None);
     let mut root_mini_start = ENDOFCHAIN;
     let mut root_mini_size = 0_usize;
-    let mut entries: Vec<(String, u8, u32, usize)> = Vec::new();
+    let mut entries: Vec<(String, usize, u32, usize)> = Vec::new();
+    let depths = depths(dir_bytes.as_chunks::<128>().0);
 
-    for entry in dir_bytes.as_chunks::<128>().0 {
+    for (n, entry) in dir_bytes.as_chunks::<128>().0.iter().enumerate() {
         let obj_type = entry[66];
         if obj_type == 0 {
             continue;
@@ -97,7 +99,7 @@ pub fn read_streams(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, OoxmlErro
             root_mini_size = size;
         } else if obj_type == 2 {
             // Regular Stream
-            entries.push((name, obj_type, start_sect, size));
+            entries.push((name, depths[n], start_sect, size));
         }
     }
 
@@ -127,6 +129,7 @@ pub fn read_streams(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, OoxmlErro
 
     // 5. Extract all named streams
     let mut out = BTreeMap::new();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.1));
     for (name, _, start_sect, size) in entries {
         let data = if size == 0 || start_sect >= DIFSECT {
             Vec::new()
@@ -139,6 +142,25 @@ pub fn read_streams(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, OoxmlErro
     }
 
     Ok(out)
+}
+
+/// In how many folders each entry of the directory is. Entries that no folder names are the deepest.
+fn depths(entries: &[[u8; 128]]) -> Vec<usize> {
+    let mut out = vec![usize::MAX; entries.len()];
+    let mut rest = vec![(0, 0)];
+    while let Some((n, depth)) = rest.pop() {
+        let Some(entry) = entries.get(n).filter(|_| out[n] == usize::MAX) else {
+            continue;
+        };
+        out[n] = depth;
+        // Neighbors before and after, and the first one inside
+        for (at, deeper) in [(68, 0), (72, 0), (76, 1)] {
+            if let Some(next) = read_u32(entry, at) {
+                rest.push((next as usize, depth + deeper));
+            }
+        }
+    }
+    out
 }
 
 fn sector_slice(bytes: &[u8], sect: u32, sector_size: usize) -> Option<&[u8]> {

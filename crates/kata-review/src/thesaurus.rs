@@ -1,9 +1,14 @@
 //! Words with a similar meaning: from the thesaurus files of the computer (as `LibreOffice` and
-//! others install them), or else from a small list for English.
+//! others install them), or else from the lists for English that are part of Kata: a short one with
+//! the most usual words, and `WordNet`. `assets/make_thesaurus.py` says how the second is written.
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use flate2::read::GzDecoder;
 
 /// One meaning of a word.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +21,28 @@ pub struct Meaning {
 /// Words of a line mean the same. `n`, `v`, `a` and `r` are nouns, verbs, adjectives and adverbs.
 const GROUPS: &str = include_str!("thesaurus_en.txt");
 
+/// `WordNet`, unpacked when a word is looked up for the first time.
+fn word_net() -> &'static str {
+    static PACKED: &[u8] = include_bytes!("../assets/thesaurus.txt.gz");
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let mut text = String::new();
+        if let Err(why) = GzDecoder::new(PACKED).read_to_string(&mut text) {
+            tracing::error!("The thesaurus cannot be read: {why}");
+        }
+        text
+    })
+}
+
+/// Whether there is a thesaurus for this language.
+pub fn has_thesaurus(lang: &str) -> bool {
+    is_english(lang) || installed(lang).is_some()
+}
+
+fn is_english(lang: &str) -> bool {
+    lang.split(['-', '_']).next() == Some("en")
+}
+
 /// The meanings of a word, or none if it is not known.
 pub fn synonyms(word: &str, lang: &str) -> Vec<Meaning> {
     let word = word.trim().to_lowercase();
@@ -26,7 +53,7 @@ pub fn synonyms(word: &str, lang: &str) -> Vec<Meaning> {
         let found = installed(lang)
             .and_then(|files| look_up(&files.0, &files.1, &candidate))
             .filter(|m| !m.is_empty())
-            .or_else(|| lang.starts_with("en").then(|| from_list(&candidate)));
+            .or_else(|| is_english(lang).then(|| built_in(&candidate)));
         if let Some(found) = found.filter(|m| !m.is_empty()) {
             return found;
         }
@@ -37,7 +64,15 @@ pub fn synonyms(word: &str, lang: &str) -> Vec<Meaning> {
 /// The word itself, then what it may be derived from.
 fn base_forms(word: &str, lang: &str) -> Vec<String> {
     let mut out = vec![word.to_string()];
-    if lang.starts_with("en") {
+    if is_english(lang) {
+        // "went"
+        let forms = word_net().lines().rev().map_while(|l| l.strip_prefix("x "));
+        for line in forms {
+            let mut words = line.split(',');
+            if words.next() == Some(word) {
+                out.extend(words.map(str::to_owned));
+            }
+        }
         for (end, instead) in [
             ("ies", "y"),
             ("es", ""),
@@ -47,6 +82,12 @@ fn base_forms(word: &str, lang: &str) -> Vec<String> {
             ("ed", "e"),
             ("ing", ""),
             ("ing", "e"),
+            ("ier", "y"),
+            ("iest", "y"),
+            ("er", ""),
+            ("er", "e"),
+            ("est", ""),
+            ("est", "e"),
         ] {
             if let Some(stem) = word.strip_suffix(end).filter(|s| s.len() > 2) {
                 out.push(format!("{stem}{instead}"));
@@ -61,6 +102,62 @@ fn base_forms(word: &str, lang: &str) -> Vec<String> {
     out
 }
 
+/// What the two lists for English say.
+fn built_in(word: &str) -> Vec<Meaning> {
+    let mut out = from_list(word);
+    for meaning in from_word_net(word) {
+        match out.iter_mut().find(|m| m.name == meaning.name) {
+            Some(known) => {
+                for word in meaning.words {
+                    if !known.words.contains(&word) {
+                        known.words.push(word);
+                    }
+                }
+            }
+            None => out.push(meaning),
+        }
+    }
+    out
+}
+
+/// The most usual meaning comes first.
+fn from_word_net(word: &str) -> Vec<Meaning> {
+    let mut found = Vec::new();
+    for line in word_net().lines() {
+        let Some((kind, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let mut groups = rest.split('|');
+        let own = groups.next().unwrap_or("").split(',');
+        let own = own.map(|w| w.split_once(':').unwrap_or((w, "0")));
+        let Some((_, count)) = own.clone().find(|(w, _)| w.eq_ignore_ascii_case(word)) else {
+            continue;
+        };
+        if kind == "x" {
+            continue;
+        }
+        let own = own.map(|(w, _)| w);
+        let words = own.chain(groups.flat_map(|g| g.split(',')));
+        let words = words.filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case(word));
+        let words: Vec<String> = words.map(str::to_owned).collect();
+        if let Some(first) = words.first() {
+            let name = format!("({}) {first}", kind_name(kind));
+            found.push((count.parse::<u32>().unwrap_or(0), Meaning { name, words }));
+        }
+    }
+    found.sort_by_key(|(count, _)| Reverse(*count));
+    found.into_iter().map(|(_, meaning)| meaning).collect()
+}
+
+fn kind_name(kind: &str) -> &'static str {
+    match kind {
+        "n" => "noun",
+        "v" => "verb",
+        "a" => "adj",
+        _ => "adv",
+    }
+}
+
 fn from_list(word: &str) -> Vec<Meaning> {
     let mut out = Vec::new();
     for line in GROUPS.lines() {
@@ -73,14 +170,8 @@ fn from_list(word: &str) -> Vec<Meaning> {
         }
         let others = words.iter().filter(|w| **w != word);
         let others: Vec<String> = others.map(ToString::to_string).collect();
-        let kind = match kind {
-            "n" => "noun",
-            "v" => "verb",
-            "a" => "adj",
-            _ => "adv",
-        };
         out.push(Meaning {
-            name: format!("({kind}) {}", others[0]),
+            name: format!("({}) {}", kind_name(kind), others[0]),
             words: others,
         });
     }
@@ -201,7 +292,37 @@ mod tests {
                 .iter()
                 .any(|m| m.words.contains(&"significant".into()))
         );
-        assert_eq!(base_forms("stopped", "en-US")[2], "stop");
+        assert!(base_forms("stopped", "en-US").contains(&"stop".into()));
+    }
+
+    #[test]
+    fn usual_words_are_known() {
+        let words = "house car water computer run walk write think happy beautiful quickly never \
+                     document letter meeting customer children went better bigger happiest cities";
+        for word in words.split_whitespace() {
+            assert!(!synonyms(word, "en-US").is_empty(), "{word}");
+        }
+        let has = |word: &str, other: &str| {
+            let found = synonyms(word, "en-GB");
+            found.iter().any(|m| m.words.iter().any(|w| w == other))
+        };
+        assert!(has("car", "automobile"));
+        assert!(has("Went", "travel"));
+        assert!(!has("car", "car"));
+        assert_eq!(synonyms("xyzzy", "en-US"), []);
+        assert_eq!(synonyms(",", "en-US"), []);
+    }
+
+    #[test]
+    fn usual_meanings_come_first() {
+        assert_eq!(from_word_net("car")[0].name, "(noun) auto");
+    }
+
+    #[test]
+    fn other_languages_do_not_get_english_words() {
+        assert!(has_thesaurus("en-AU"));
+        assert!(!has_thesaurus("xx-XX"));
+        assert_eq!(synonyms("gift", "xx-XX"), []);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use kata_layout::metafile::{picture_bytes, picture_file};
 use kata_layout::soft::soft_mask;
 use kata_layout::{
     DrawCommand, FontDatabase, FontId, ImageCrop, Paint, PathOp, PathStroke, PictureTint, SoftShape,
@@ -68,7 +69,7 @@ pub struct Frame<'a> {
     pub page_overlays: &'a [UiDrawCmd],
     pub ui_front: &'a [UiDrawCmd],
     pub fonts: &'a FontDatabase,
-    pub media: &'a BTreeMap<String, Vec<u8>>,
+    pub media: &'a kata_primitives::Files,
 }
 
 /// Makes all that is drawn on a canvas larger.
@@ -239,7 +240,8 @@ impl<I: Clone> Painter<I> {
         if self.pictures.len() >= MOST_KEPT {
             self.pictures.clear();
         }
-        let decoded = decode_cropped(raw, crop, tint).map(|(data, w, h)| (C::image(data), w, h));
+        let decoded = picture_bytes(media_id, raw).and_then(|raw| decode_cropped(&raw, crop, tint));
+        let decoded = decoded.map(|(data, w, h)| (C::image(data), w, h));
         self.pictures.insert(key, decoded.clone());
         decoded
     }
@@ -307,7 +309,7 @@ impl<I: Clone> Painter<I> {
         ctx: &mut C,
         cmds: &[UiDrawCmd],
         fonts: &FontDatabase,
-        media: &BTreeMap<String, Vec<u8>>,
+        media: &kata_primitives::Files,
     ) {
         let mut clip_depth = 0_usize;
         for cmd in cmds {
@@ -510,7 +512,7 @@ impl<I: Clone> Painter<I> {
         ctx: &mut C,
         commands: &[DrawCommand],
         fonts: &FontDatabase,
-        media: &BTreeMap<String, Vec<u8>>,
+        media: &kata_primitives::Files,
         offset_x_px: f32,
         offset_y_px: f32,
         dpi: f32,
@@ -634,6 +636,7 @@ impl<I: Clone> Painter<I> {
                     color,
                     glyphs,
                     shaped,
+                    scale,
                     ..
                 } => {
                     if glyphs.is_empty() || color.a == 0 {
@@ -645,9 +648,11 @@ impl<I: Clone> Painter<I> {
                     let font_size_px = font_size.to_pt_f32() * dpi / 72.0;
                     let base_x = offset_x_px + origin_x.to_px_f32(dpi);
                     let base_y = offset_y_px + baseline_y.to_px_f32(dpi);
+                    // Wide and narrow letters are drawn as usual and then stretched.
+                    let wide = f32::from((*scale).max(1)) / 100.0;
                     let place = |id: u32, x: Twip, y: Twip| Glyph {
                         id,
-                        x: base_x + x.to_px_f32(dpi),
+                        x: base_x + x.to_px_f32(dpi) / wide,
                         y: base_y + y.to_px_f32(dpi),
                     };
                     let placed: Vec<Glyph> = if shaped.is_empty() {
@@ -661,9 +666,18 @@ impl<I: Clone> Painter<I> {
                             .map(|g| place(g.glyph_id, g.x_offset, g.y_offset))
                             .collect()
                     };
-                    ctx.set_transform(base);
+                    let stretched = if *scale == 100 {
+                        base
+                    } else {
+                        let start = f64::from(base_x);
+                        base * Affine::translate((start, 0.0))
+                            * Affine::scale_non_uniform(f64::from(wide), 1.0)
+                            * Affine::translate((-start, 0.0))
+                    };
+                    ctx.set_transform(stretched);
                     ctx.set_paint(Brush::Color(*color));
                     ctx.glyphs(&fd, font_size_px.max(1.0), &placed);
+                    ctx.set_transform(base);
                 }
                 DrawCommand::DrawImage {
                     media_id,
@@ -686,7 +700,7 @@ impl<I: Clone> Painter<I> {
                     let frame = Rect::new(x0, y0, x0 + dw, y0 + dh);
                     ctx.set_transform(placed);
                     let decoded = media
-                        .get(media_id)
+                        .get(picture_file(media_id))
                         .and_then(|raw| self.get_image::<C>(media_id, raw, *crop, *tint));
                     if let Some((source, cw, ch)) = decoded {
                         ctx.set_paint_transform(
@@ -712,6 +726,18 @@ impl<I: Clone> Painter<I> {
                     base = base
                         * Affine::new(transform.matrix(x, y, w, h))
                         * Affine::translate((-x, -y));
+                    ctx.set_transform(base);
+                }
+                DrawCommand::PushMatrix(matrix) => {
+                    let to = (f64::from(offset_x_px), f64::from(offset_y_px));
+                    let scale = f64::from(dpi) / 914_400.0;
+                    let [a, b, c, d, e, f] = matrix.map(|v| v as f64);
+                    let own = [a / 1e6, b / 1e6, c / 1e6, d / 1e6, e * scale, f * scale];
+                    transforms.push(base);
+                    base = base
+                        * Affine::translate(to)
+                        * Affine::new(own)
+                        * Affine::translate((-to.0, -to.1));
                     ctx.set_transform(base);
                 }
                 DrawCommand::PopTransform => {

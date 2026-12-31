@@ -224,13 +224,14 @@ fn describe_cell(grid: &Grid, action: &WidgetAction, table: &str, node: &mut Nod
         FormAction::Cell(_, row, col) => {
             let column = grid.columns.get(*col).map_or("", String::as_str);
             node.set_label(format!("{table}: {column}, row {}", row + 1));
-            node.set_value(grid.cell(*row, *col));
-            node.set_selected(grid.at == (*row, *col));
+            node.set_value(grid.spoken(*row, *col));
+            node.set_selected(grid.area().holds(*row, *col));
         }
         FormAction::Head(_, col) => {
             let column = grid.columns.get(*col).map_or("", String::as_str);
             node.set_label(format!("Column {column}"));
         }
+        FormAction::Row(_, row) => node.set_label(format!("Row {}", row + 1)),
         FormAction::Tick(_, row) => {
             let ticks = grid.ticks.as_deref().unwrap_or_default();
             node.set_role(Role::CheckBox);

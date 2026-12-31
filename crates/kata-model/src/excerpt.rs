@@ -299,8 +299,7 @@ impl<'a> Taking<'a> {
             } => {
                 self.media
                     .extend(Some(media_id.clone()).filter(|id| !id.is_empty()));
-                let source = format.look.source.as_ref();
-                self.media.extend(source.map(|s| s.media_id.clone()));
+                self.media.extend(format.other_media().map(str::to_string));
             }
             InlineKind::FootnoteRef(id) => {
                 if let Some(note) = self.from.footnotes.get(id) {

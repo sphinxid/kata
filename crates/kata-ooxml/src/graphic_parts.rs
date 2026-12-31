@@ -10,7 +10,7 @@ use kata_model::graphic::{Chart, Diagram, EmbeddedObject, Ink};
 use kata_model::{Document, Graphic, RawRelationship, Theme};
 
 use crate::stories::rels_path;
-use crate::{chart_xml, diagram_xml, ink_xml, ole};
+use crate::{chart_ex_xml, chart_xml, diagram_xml, ink_xml, ole};
 
 const RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS_START: &str = concat!(
@@ -19,6 +19,10 @@ const RELS_START: &str = concat!(
     r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#
 );
 const CHART_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+const CHART_EX_TYPE: &str = "application/vnd.ms-office.chartex+xml";
+const CHART_EX: &str = "http://schemas.microsoft.com/office/2014/relationships/chartEx";
+const CHART_COLORS_TYPE: &str = "application/vnd.ms-office.chartcolorstyle+xml";
+const CHART_COLORS: &str = "http://schemas.microsoft.com/office/2011/relationships/chartColorStyle";
 const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 const INK_TYPE: &str = "application/inkml+xml";
@@ -63,10 +67,16 @@ pub(crate) struct GraphicParts {
     /// The relationships that the part had when it was read.
     home: Rc<RefCell<Vec<RawRelationship>>>,
     reused: Rc<RefCell<BTreeSet<String>>>,
+    /// The files of the pictures by their names in the document.
+    media: Rc<BTreeMap<String, String>>,
 }
 
 impl GraphicParts {
-    pub fn new(doc: &Document, used_rids: BTreeSet<String>) -> Self {
+    pub fn new(
+        doc: &Document,
+        used_rids: BTreeSet<String>,
+        media: BTreeMap<String, String>,
+    ) -> Self {
         let taken = doc.passthrough.untouched_parts.keys().cloned().collect();
         Self {
             written: Rc::new(RefCell::new(Written {
@@ -74,6 +84,7 @@ impl GraphicParts {
                 ..Written::default()
             })),
             used_rids: Rc::new(used_rids),
+            media: Rc::new(media),
             ..Self::default()
         }
     }
@@ -83,6 +94,7 @@ impl GraphicParts {
         Self {
             written: self.written.clone(),
             used_rids: self.used_rids.clone(),
+            media: self.media.clone(),
             ..Self::default()
         }
     }
@@ -167,21 +179,35 @@ impl GraphicParts {
         }
         match graphic {
             Graphic::Chart(chart) => {
-                let path = self.name("word/charts/chart", ".xml");
-                self.add(
-                    &path,
-                    CHART_TYPE,
-                    chart_xml::write(chart, &doc.theme).into(),
-                );
+                let newer = chart.kind.kind.is_new();
+                let (start, content, xml) = if newer {
+                    let xml = chart_ex_xml::write(chart, &doc.theme);
+                    ("word/charts/chartEx", CHART_EX_TYPE, xml)
+                } else {
+                    let xml = chart_xml::write(chart, &doc.theme);
+                    ("word/charts/chart", CHART_TYPE, xml)
+                };
+                let path = self.name(start, ".xml");
+                self.add(&path, content, xml.into());
+                let mut more = String::new();
+                if newer {
+                    let colors = self.name("word/charts/colors", ".xml");
+                    let xml = chart_ex_xml::write_colors(chart);
+                    self.add(&colors, CHART_COLORS_TYPE, xml.into());
+                    let name = colors.rsplit('/').next().unwrap_or_default();
+                    more = format!(
+                        r#"<Relationship Id="rId2" Type="{CHART_COLORS}" Target="{name}"/>"#
+                    );
+                }
                 let book = self.name("word/embeddings/Microsoft_Excel_Worksheet", ".xlsx");
                 let sheet = crate::sheet::write_workbook(&chart_xml::workbook(chart));
                 self.add(&book, XLSX_TYPE, sheet.unwrap_or_default());
                 let target = book.strip_prefix("word/").unwrap_or(&book);
                 let rels = format!(
-                    r#"{RELS_START}<Relationship Id="rId1" Type="{RELS}/package" Target="../{target}"/></Relationships>"#
+                    r#"{RELS_START}<Relationship Id="rId1" Type="{RELS}/package" Target="../{target}"/>{more}</Relationships>"#
                 );
                 self.add(&rels_path(&path), "", rels.into());
-                self.refer("chart", &path)
+                self.refer(if newer { CHART_EX } else { "chart" }, &path)
             }
             Graphic::Diagram(diagram) => self.write_diagram(doc, diagram, size),
             Graphic::Object(object) => {
@@ -201,23 +227,48 @@ impl GraphicParts {
     }
 
     fn write_diagram(&self, doc: &Document, diagram: &Diagram, size: [i64; 2]) -> String {
+        // The pictures one part shows; their numbers are those of their relationships.
+        let pictures: RefCell<Vec<String>> = RefCell::default();
+        let rid = |media_id: &str| {
+            let file = self.media.get(media_id)?;
+            let mut pictures = pictures.borrow_mut();
+            let known = pictures.iter().position(|p| p == file);
+            let n = known.unwrap_or_else(|| {
+                pictures.push(file.clone());
+                pictures.len() - 1
+            });
+            Some(format!("rId{}", n + 1))
+        };
         let part = |name: &str, kind: &str, content: &'static str, xml: String| {
             let path = self.name(&format!("word/diagrams/{name}"), ".xml");
             self.add(&path, content, xml.into());
+            let shown = pictures.take();
+            if !shown.is_empty() {
+                let mut rels = RELS_START.to_string();
+                for (n, file) in shown.iter().enumerate() {
+                    let _ = write!(
+                        rels,
+                        r#"<Relationship Id="rId{}" Type="{RELS}/image" Target="../media/{}"/>"#,
+                        n + 1,
+                        crate::writer::xml_escape(file)
+                    );
+                }
+                self.add(&rels_path(&path), "", (rels + "</Relationships>").into());
+            }
             self.refer(kind, &path)
         };
         let drawing = part(
             "drawing",
             DIAGRAM_DRAWING,
             "application/vnd.ms-office.drawingml.diagramDrawing+xml",
-            diagram_xml::write_drawing(diagram, &doc.theme, size),
+            diagram_xml::write_drawing(diagram, &doc.theme, size, &rid),
         );
         [
             part(
                 "data",
                 "diagramData",
                 "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
-                diagram_xml::write_data(diagram, &drawing),
+                diagram_xml::write_data(diagram, &drawing, &rid),
             ),
             part(
                 "layout",
@@ -282,6 +333,34 @@ fn resolve(folder: &str, target: &str) -> String {
 /// Finds a relationship of the part an object is in.
 pub(crate) type RelOf<'a> = &'a dyn Fn(&str) -> Option<&'a RawRelationship>;
 
+/// The pictures a part of this path refers to, by their relationships.
+fn media_of_part(doc: &Document, path: &str) -> BTreeMap<String, String> {
+    let Some(rels) = doc.passthrough.untouched_parts.get(&rels_path(path)) else {
+        return BTreeMap::new();
+    };
+    let folder = path.rsplit_once('/').map_or("", |p| p.0);
+    let limits = crate::reader::SecurityLimits::default();
+    let found = crate::reader::parse_relationships(rels, limits).unwrap_or_default();
+    let name = |rel: RawRelationship| {
+        let whole = resolve(folder, &rel.target);
+        let name = whole.strip_prefix("word/media/")?;
+        let there = rel.target_mode.is_none() && doc.media.contains_key(name);
+        there.then(|| (rel.id, name.to_string()))
+    };
+    found.into_iter().filter_map(name).collect()
+}
+
+/// The part with the colours of a chart.
+fn colors_of_chart<'a>(doc: &'a Document, path: &str) -> Option<&'a str> {
+    let parts = &doc.passthrough.untouched_parts;
+    let limits = crate::reader::SecurityLimits::default();
+    let rels = crate::reader::parse_relationships(parts.get(&rels_path(path))?, limits).ok()?;
+    let mut rels = rels.into_iter();
+    let rel = rels.find(|r| r.rel_type.ends_with("/chartColorStyle"))?;
+    let folder = path.rsplit_once('/').map_or("", |p| p.0);
+    std::str::from_utf8(parts.get(&resolve(folder, &rel.target))?).ok()
+}
+
 /// What relationships of the text lead to, if Kata can draw it: one for a chart, four with
 /// spaces between them for a diagram.
 pub(crate) fn read_graphic(doc: &Document, rids: &str, rels: RelOf<'_>) -> Option<Graphic> {
@@ -303,17 +382,37 @@ pub(crate) fn read_graphic(doc: &Document, rids: &str, rels: RelOf<'_>) -> Optio
             Some(Graphic::Ink(Ink { origin, ..ink }))
         }
         [rid] => {
-            let chart = chart_xml::read(part(rid, "/chart")?, theme)?;
+            let chart = if let Some(xml) = part(rid, "/chartEx") {
+                let path = resolve("word", &rels(rid)?.target);
+                chart_ex_xml::read(xml, colors_of_chart(doc, &path), theme)?
+            } else {
+                chart_xml::read(part(rid, "/chart")?, theme)?
+            };
             Some(Graphic::Chart(Chart { origin, ..chart }))
         }
         [data, layout, style, colors] => {
+            let path = |rid: &str| rels(rid).map(|r| resolve("word", &r.target));
+            let media = |rid: Option<&str>| {
+                let path = rid.and_then(path);
+                path.map(|p| media_of_part(doc, &p)).unwrap_or_default()
+            };
+            let own_media = media(Some(data));
             let data = part(data, "/diagramData")?;
+            let drawn = diagram_xml::drawing_rid(data);
+            let drawn_media = media(drawn);
             let parts = diagram_xml::Parts {
+                media: &|rid| own_media.get(rid).cloned(),
+                drawn_media: &|rid| drawn_media.get(rid).cloned(),
+                size: &|id| {
+                    doc.media
+                        .get(id)
+                        .and_then(|b| kata_model::graphic::pixels(b))
+                },
                 data,
                 layout: part(layout, "/diagramLayout")?,
                 style: part(style, "/diagramQuickStyle")?,
                 colors: part(colors, "/diagramColors")?,
-                drawing: diagram_xml::drawing_rid(data).and_then(|r| part(r, "/diagramDrawing")),
+                drawing: drawn.and_then(|r| part(r, "/diagramDrawing")),
             };
             let diagram = diagram_xml::read(&parts, theme)?;
             Some(Graphic::Diagram(Diagram { origin, ..diagram }))

@@ -113,6 +113,9 @@ pub enum DrawCommand {
         baseline_y: Twip,
         color: Color,
         text: String,
+        /// Width of the letters in percent.
+        #[serde(default = "whole")]
+        scale: u16,
         glyphs: Vec<PositionedGlyph>,
         /// What is drawn instead of `glyphs` if letters depend on their neighbours. `glyphs` then
         /// only tell the room of the characters.
@@ -134,9 +137,16 @@ pub enum DrawCommand {
         frame: RectTwip,
         transform: ObjectTransform,
     },
+    /// Moves, turns, scales or slants everything up to the matching `PopTransform`. The first four
+    /// numbers are millionths, the last two EMU: `x' = a x + c y + e` and `y' = b x + d y + f`.
+    PushMatrix([i64; 6]),
     PopTransform,
     PushClip(RectTwip),
     PopClip,
+}
+
+fn whole() -> u16 {
+    100
 }
 
 /// Platform-independent vector display list for one paginated page.

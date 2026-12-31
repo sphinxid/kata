@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use kata_model::{Document, RevisionKind};
+use kata_model::{Document, Paragraph, RevisionKind};
 use kata_primitives::NodeId;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +29,13 @@ pub struct SpellChecker {
     /// Dictionaries installed on this computer, by language, read when first needed. `None`: only
     /// the small built-in lists are used.
     installed: Option<Arc<Mutex<ByLanguage>>>,
+    /// Another number for each set of words.
+    version: u64,
+}
+
+fn new_version() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Default for SpellChecker {
@@ -445,12 +453,19 @@ impl SpellChecker {
             dictionaries,
             custom_words: HashSet::new(),
             installed: None,
+            version: new_version(),
         }
+    }
+
+    /// Tells whether words were added since.
+    pub(crate) fn version(&self) -> u64 {
+        self.version
     }
 
     /// Checks with the dictionaries of this computer. Text in a language without one is then
     /// not checked, because the built-in lists know too few words.
     pub fn use_installed_dictionaries(&mut self) {
+        self.version = new_version();
         self.installed = Some(Arc::default());
     }
 
@@ -469,6 +484,7 @@ impl SpellChecker {
     where
         I: IntoIterator<Item = String>,
     {
+        self.version = new_version();
         let entry = self.dictionaries.entry(lang.to_string()).or_default();
         for w in words {
             let lw = w.trim().to_lowercase();
@@ -479,10 +495,12 @@ impl SpellChecker {
     }
 
     pub fn add_custom_word(&mut self, word: &str) {
+        self.version = new_version();
         self.custom_words.insert(word.trim().to_lowercase());
     }
 
     pub fn add_language_word(&mut self, lang: &str, word: &str) {
+        self.version = new_version();
         self.dictionaries
             .entry(lang.to_string())
             .or_default()
@@ -674,6 +692,53 @@ impl SpellChecker {
         out
     }
 
+    /// Checks the words of one paragraph.
+    pub(crate) fn check_paragraph(
+        &self,
+        doc: &Document,
+        para: &Paragraph,
+        active_caret: Option<(NodeId, usize)>,
+    ) -> Vec<SpellIssue> {
+        let pid = para.id;
+        let mut issues = Vec::new();
+        let mut text = String::new();
+        // Runs in the same language are read as one text, so that a word with a bold letter
+        // stays one word. `starts` says where each run is in the text and the paragraph.
+        let mut starts: Vec<(usize, usize)> = Vec::new();
+        let mut lang = String::new();
+        text.clear();
+        let mut offset = 0_usize;
+        for run in &para.runs {
+            let at = offset;
+            offset += run.logical_len();
+            if run
+                .revision
+                .as_ref()
+                .is_some_and(|r| r.kind == RevisionKind::Delete)
+            {
+                continue;
+            }
+            let Some(part) = run.content.as_text() else {
+                text.push('\u{1}');
+                continue;
+            };
+            let run_lang = doc
+                .resolve_run_props(pid, &run.props)
+                .map_or_else(|| "en-US".to_string(), |r| r.lang);
+            if run_lang != lang {
+                let found = self.check_text(&text, &lang, &starts, pid, active_caret);
+                issues.extend(found);
+                text.clear();
+                starts.clear();
+                lang = run_lang;
+            }
+            starts.push((text.len(), at));
+            text.push_str(part);
+        }
+        issues.extend(self.check_text(&text, &lang, &starts, pid, active_caret));
+        issues
+    }
+
     fn check_document_impl(
         &self,
         doc: &Document,
@@ -681,42 +746,8 @@ impl SpellChecker {
         active_caret: Option<(NodeId, usize)>,
     ) -> Vec<SpellIssue> {
         let mut issues = Vec::new();
-        let mut text = String::new();
-        for (&pid, para) in &doc.paragraphs {
-            // Runs in the same language are read as one text, so that a word with a bold letter
-            // stays one word. `starts` says where each run is in the text and the paragraph.
-            let mut starts: Vec<(usize, usize)> = Vec::new();
-            let mut lang = String::new();
-            text.clear();
-            let mut offset = 0_usize;
-            for run in &para.runs {
-                let at = offset;
-                offset += run.logical_len();
-                if run
-                    .revision
-                    .as_ref()
-                    .is_some_and(|r| r.kind == RevisionKind::Delete)
-                {
-                    continue;
-                }
-                let Some(part) = run.content.as_text() else {
-                    text.push('\u{1}');
-                    continue;
-                };
-                let run_lang = doc
-                    .resolve_run_props(pid, &run.props)
-                    .map_or_else(|| "en-US".to_string(), |r| r.lang);
-                if run_lang != lang {
-                    let found = self.check_text(&text, &lang, &starts, pid, active_caret);
-                    issues.extend(found);
-                    text.clear();
-                    starts.clear();
-                    lang = run_lang;
-                }
-                starts.push((text.len(), at));
-                text.push_str(part);
-            }
-            issues.extend(self.check_text(&text, &lang, &starts, pid, active_caret));
+        for para in doc.paragraphs.values() {
+            issues.extend(self.check_paragraph(doc, para, active_caret));
         }
         if with_suggestions {
             for issue in &mut issues {

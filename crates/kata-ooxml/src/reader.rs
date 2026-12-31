@@ -72,7 +72,7 @@ pub fn read_docx_bytes_with_limits(
         )));
     }
 
-    let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut parts = kata_model::Files::new();
     let mut total_read = 0_usize;
 
     for i in 0..archive.len() {
@@ -118,6 +118,8 @@ pub fn read_docx_bytes_with_limits(
         total_read += buf.len();
         parts.insert(name, buf);
     }
+
+    crate::style_names::use_own_ids(&mut parts);
 
     let document_xml = parts
         .get("word/document.xml")
@@ -208,7 +210,11 @@ pub fn read_docx_bytes_with_limits(
     for (name, data) in &parts {
         if let Some(media_name) = name.strip_prefix("word/media/") {
             doc.media.insert(media_name.to_string(), data.clone());
-        } else if !is_modeled_part(name) && !story_parts.contains(name) {
+        } else if !is_modeled_part(name)
+            && !story_parts.contains(name)
+            // Signatures are about the file as it was.
+            && !name.starts_with("_xmlsignatures/")
+        {
             doc.passthrough
                 .untouched_parts
                 .insert(name.clone(), data.clone());
@@ -270,6 +276,7 @@ pub fn read_docx_bytes_with_limits(
         props.endnotes = props.endnotes.filter(|n| *n != ends);
     }
     doc.list_people();
+    crate::sign::note_signatures(&mut doc, bytes);
     Ok(doc)
 }
 
@@ -402,7 +409,7 @@ fn capture_extra_content_types(
                     && let Some(ext) = attr_val(e, "Extension")
                     && !matches!(
                         ext.to_ascii_lowercase().as_str(),
-                        "rels" | "xml" | "png" | "jpeg" | "jpg" | "bin"
+                        "rels" | "xml" | "png" | "jpeg" | "jpg" | "bin" | "sigs"
                     )
                 {
                     let raw = format!("<{}/>", e.as_ref());
@@ -415,6 +422,7 @@ fn capture_extra_content_types(
                     if !is_modeled_part(trimmed)
                         && !story_parts.iter().any(|p| p == trimmed)
                         && !trimmed.starts_with("word/media/")
+                        && !trimmed.starts_with("_xmlsignatures/")
                     {
                         let raw = format!("<{}/>", e.as_ref());
                         doc.passthrough.extra_content_types.push(raw);
@@ -430,7 +438,11 @@ fn capture_extra_content_types(
     Ok(())
 }
 
-fn parse_theme(bytes: &[u8], doc: &mut Document, limits: SecurityLimits) -> Result<(), OoxmlError> {
+pub(crate) fn parse_theme(
+    bytes: &[u8],
+    doc: &mut Document,
+    limits: SecurityLimits,
+) -> Result<(), OoxmlError> {
     let mut reader = Reader::from_reader(bytes);
     let mut buf = Vec::new();
     let mut depth = 0_usize;
@@ -2901,7 +2913,9 @@ fn apply_sectpr_element(
         "bidi" => sp.right_to_left = parse_bool_attr(e),
         "textDirection" => {
             sp.text_direction = match attr_val(e, "val").as_deref() {
-                Some("tbRl" | "tbRlV" | "tb" | "rl" | "tbV" | "rlV") => PageTextDirection::Vertical,
+                Some("tbRl" | "rl") => PageTextDirection::Vertical,
+                Some("tbRlV" | "rlV") => PageTextDirection::Turned,
+                Some("lrTbV" | "tbV") => PageTextDirection::AsianTurned,
                 Some("btLr" | "lr") => PageTextDirection::Upwards,
                 _ => PageTextDirection::Horizontal,
             };

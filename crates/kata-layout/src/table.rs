@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use kata_model::{
     Block, BorderSpec, BorderStyle, CellBorders, CellDirection, CellMargins, CellVerticalAlign,
     ChangeShown, Document, ListCounterEvaluator, ObjectTransform, RevisionKind, Table, TableAlign,
@@ -8,9 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::display::DrawCommand;
 use crate::fonts::FontDatabase;
+use crate::margins::PageFields;
 use crate::objects::PlacedText;
+use crate::paginator::with_page_texts;
 use crate::paginator::{PlacedLine, emit_placed_line_commands};
-use crate::paragraph::{FieldEvalContext, LineBox, ParagraphLayouter};
+use crate::paragraph::{LineBox, ParagraphLayouter};
 
 /// The margins that apply to a cell.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,13 +42,13 @@ impl Sides {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellLine {
     pub top: Twip,
-    pub line: LineBox,
+    pub line: Arc<LineBox>,
 }
 
 /// Keeps the text of a dark cell readable, also in tables inside it.
 fn stand_out(lines: &mut [CellLine], tables: &mut [LaidOutTable], behind: Color) {
     for line in lines {
-        line.line.stand_out(Some(behind));
+        Arc::make_mut(&mut line.line).stand_out(Some(behind));
     }
     let cells = tables.iter_mut().flat_map(|t| &mut t.rows);
     for cell in cells.flat_map(|r| &mut r.cells) {
@@ -115,7 +119,7 @@ pub struct LaidOutTable {
 }
 
 impl LaidOutTable {
-    fn height(&self) -> Twip {
+    pub(crate) fn height(&self) -> Twip {
         self.rows
             .iter()
             .map(|r| r.height)
@@ -350,7 +354,16 @@ impl TableLayouter {
         depth: usize,
     ) -> LaidOutTable {
         let mut lists = ListCounterEvaluator::new();
-        Self::layout_table_with_lists(doc, table, fonts, available_width, depth, &mut lists)
+        let fields = PageFields::default();
+        Self::layout_table_with_lists(
+            doc,
+            table,
+            fonts,
+            available_width,
+            depth,
+            &mut lists,
+            fields,
+        )
     }
 
     /// Like [`Self::layout_table`], continuing the numbering of the lists before the table.
@@ -361,6 +374,7 @@ impl TableLayouter {
         available_width: Twip,
         depth: usize,
         lists: &mut ListCounterEvaluator,
+        fields: PageFields<'_>,
     ) -> LaidOutTable {
         let avail = available_width.max(Twip(360));
         let col_count = table
@@ -401,7 +415,10 @@ impl TableLayouter {
         for (r_idx, row) in table.rows.iter().enumerate() {
             let mut cursor_col = 0_usize;
             let mut cells = Vec::with_capacity(row.cells.len());
-            let mut max_row_h = row.height.unwrap_or(Twip(260)).max(Twip(180));
+            let mut max_row_h = match row.height {
+                Some(height) if row.exact => height.max(Twip(20)),
+                height => height.unwrap_or(Twip(260)).max(Twip(180)),
+            };
 
             for (index, cell) in row.cells.iter().enumerate() {
                 let span = usize::from(cell.grid_span.max(1));
@@ -453,7 +470,7 @@ impl TableLayouter {
                 let mut contents = if cell.v_merge == VMerge::Continue || cell.spacer {
                     CellContents::default()
                 } else {
-                    Self::layout_cell(doc, cell, fonts, line_w, depth, lists)
+                    Self::layout_cell(doc, cell, fonts, line_w, depth, lists, fields)
                 };
                 if let Some(color) = resolved_shading {
                     stand_out(&mut contents.lines, &mut contents.nested_tables, color);
@@ -564,6 +581,7 @@ impl TableLayouter {
         width: Twip,
         depth: usize,
         lists: &mut ListCounterEvaluator,
+        fields: PageFields<'_>,
     ) -> CellContents {
         let mut out = CellContents::default();
         let mut space_after = Twip::ZERO;
@@ -580,14 +598,14 @@ impl TableLayouter {
                         .and_then(|list| lists.next_marker(&doc.numbering, list));
                     let laid = ParagraphLayouter::layout_paragraph_full(
                         doc,
-                        paragraph,
+                        &with_page_texts(paragraph, fields.texts),
                         fonts,
                         width,
                         doc.settings.default_tab_stop,
                         marker,
                         &[],
                         Twip::ZERO,
-                        FieldEvalContext::default(),
+                        fields.ctx,
                     );
                     let props = &laid.resolved_ppr;
                     let style = &paragraph.props.style_id;
@@ -611,6 +629,7 @@ impl TableLayouter {
                             width,
                             depth + 1,
                             lists,
+                            fields,
                         );
                         out.height += space_after;
                         out.nested_tops.push(out.height);
@@ -635,7 +654,7 @@ impl TableLayouter {
         row_indices: &[usize],
         origin_x: Twip,
         origin_y: Twip,
-        out_lines: &mut Vec<(Twip, Twip, LineBox)>,
+        out_lines: &mut Vec<(Twip, Twip, Arc<LineBox>)>,
         turned: &mut Vec<PlacedText>,
     ) -> Twip {
         let mut cur_y = origin_y;
@@ -649,7 +668,7 @@ impl TableLayouter {
                 let left = room.frame.x;
                 let mut own = Vec::new();
                 for l in &cell.lines {
-                    own.push((left, room.top + l.top, l.line.clone()));
+                    own.push((left, room.top + l.top, Arc::clone(&l.line)));
                 }
                 for (nt, offset) in cell.nested_tables.iter().zip(&cell.nested_tops) {
                     let all_rows: Vec<usize> = (0..nt.rows.len()).collect();
@@ -891,8 +910,16 @@ fn solve_column_widths(
                             // The lines of a turned cell lie next to each other.
                             let mut lists = ListCounterEvaluator::new();
                             let width = own.min(MOST_TURNED).max(Twip(240));
-                            TableLayouter::layout_cell(doc, cell, fonts, width, 1, &mut lists)
-                                .height
+                            TableLayouter::layout_cell(
+                                doc,
+                                cell,
+                                fonts,
+                                width,
+                                1,
+                                &mut lists,
+                                PageFields::default(),
+                            )
+                            .height
                         };
                         let mut cell_max = (own + margins.left + margins.right).max(Twip(240));
                         if let Some(pct) = cell.width_pct {

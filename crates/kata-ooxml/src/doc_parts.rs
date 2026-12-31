@@ -1,7 +1,6 @@
 //! Parts of a file around the text: the sources of citations and the properties of the document.
 //! They stay as they are in the file until something in them changes.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use kata_model::references::ROLES;
@@ -19,7 +18,7 @@ const CUSTOM: &str = "docProps/custom.xml";
 /// The property that says that the author is done.
 const FINAL: &str = "_MarkAsFinal";
 
-type Parts = BTreeMap<String, Vec<u8>>;
+type Parts = kata_model::Files;
 
 fn text_of<'a>(parts: &'a Parts, name: &str) -> Option<&'a str> {
     std::str::from_utf8(parts.get(name)?).ok()

@@ -7,7 +7,7 @@
 use kata_layout::{DrawCommand, LayoutConfig, LayoutEngine, LayoutPage, LayoutSnapshot, Paint};
 use kata_model::{
     AnchorRelH, AnchorRelV, CellBorders, DocPos, Document, InlineKind, LineSpacing, NotePlace,
-    SectionBreakType, SectionProps, Selection, WrapMode,
+    PageTextDirection, SectionBreakType, SectionProps, Selection, WrapMode,
 };
 use kata_primitives::{Color, Emu, Line240, RectTwip, Twip};
 use kata_render::UiDrawCmd;
@@ -158,6 +158,7 @@ fn for_screen(
             gutter: Twip::ZERO,
             header_distance: Twip::ZERO,
             footer_distance: Twip::ZERO,
+            text_direction: PageTextDirection::Horizontal,
             break_type: SectionBreakType::Continuous,
             different_first_page: false,
             different_odd_even: false,
@@ -436,7 +437,9 @@ impl AppController {
         for (n, [_, top, ..]) in shown {
             let from = Twip::from_px_f32((canvas.y - top).max(0.0), dpi);
             let page = &self.layout.pages[*n];
-            if let Some(line) = page.body_lines().find(|l| l.y >= from) {
+            let vertical = || page.vertical_text()?.lines.first();
+            let line = page.body_lines().find(|l| l.y >= from);
+            if let Some(line) = line.or_else(vertical) {
                 return Some(DocPos::body(line.line.para_id, line.line.byte_start));
             }
         }
@@ -475,7 +478,10 @@ impl AppController {
         if self.view_mode != ViewMode::Read {
             let last = view.pages.len().saturating_sub(1);
             for (n, page) in view.pages.iter_mut().enumerate() {
-                cut_page(page, Twip(if n == last { 900 } else { 0 }));
+                cut_page(
+                    std::sync::Arc::make_mut(page),
+                    Twip(if n == last { 900 } else { 0 }),
+                );
             }
         }
         let head = self.doc.selection.head;
@@ -504,7 +510,7 @@ impl AppController {
                 self.print_layout = Some(self.layout.clone());
             }
             for page in &mut self.layout.pages {
-                tint(page, paper);
+                tint(std::sync::Arc::make_mut(page), paper);
             }
         }
     }

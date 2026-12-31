@@ -532,3 +532,368 @@ fn another_window_takes_a_document_over() {
     assert!(second.open_untitled(&own));
     assert!(own.exists());
 }
+
+// ------------------------------------------------------------------------------ e-mail messages
+
+/// A mail server on this computer that keeps what it gets and sends nothing on.
+struct Server {
+    port: u16,
+    got: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+impl Server {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = got.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let mut say = |text: &str| stream.write_all(text.as_bytes()).unwrap();
+                say("220 test\r\n");
+                let mut to = String::new();
+                while let Some(Ok(line)) = lines.next() {
+                    let word = line.split([' ', ':']).next().unwrap().to_uppercase();
+                    match word.as_str() {
+                        "EHLO" => say("250 test\r\n"),
+                        "RCPT" if line.contains("refused") => say("550 no such person\r\n"),
+                        "RCPT" => {
+                            to = line;
+                            say("250 ok\r\n");
+                        }
+                        "DATA" => {
+                            say("354 go on\r\n");
+                            let mut text = String::new();
+                            for line in lines.by_ref().map_while(Result::ok) {
+                                if line == "." {
+                                    break;
+                                }
+                                text += &line;
+                                text += "\n";
+                            }
+                            kept.lock().unwrap().push((to.clone(), text));
+                            say("250 taken\r\n");
+                        }
+                        "QUIT" => {
+                            say("221 bye\r\n");
+                            break;
+                        }
+                        _ => say("250 ok\r\n"),
+                    }
+                }
+            }
+        });
+        Self { port, got }
+    }
+}
+
+/// The parts of a message that are base64, decoded.
+fn decoded(message: &str) -> Vec<Vec<u8>> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    for part in message.split("Content-Transfer-Encoding: base64").skip(1) {
+        let text = part.split_once("\n\n").unwrap().1;
+        let text = text.split("\n--").next().unwrap();
+        let text: String = text.split_whitespace().collect();
+        out.push(
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap(),
+        );
+    }
+    out
+}
+
+fn with_people(folder: &std::path::Path, people: &str) -> AppController {
+    let list = folder.join("people.csv");
+    std::fs::write(&list, people).unwrap();
+    let mut ctrl = AppController::new_blank_deterministic();
+    ctrl.settings_path = Some(folder.join("settings.json"));
+    mail(&mut ctrl, MailCommand::Start(Some(MergeKind::Email)));
+    mail(&mut ctrl, MailCommand::UseList);
+    ctrl.file_browser
+        .as_mut()
+        .unwrap()
+        .set_file_name(&list.display().to_string());
+    act(&mut ctrl, WidgetAction::FileBrowserConfirm);
+    type_text(&mut ctrl, "Dear ");
+    open(&mut ctrl, FormKind::MergeField);
+    pick(&mut ctrl, "fields", "Name");
+    ok(&mut ctrl);
+    type_text(&mut ctrl, ", welcome");
+    ctrl
+}
+
+fn error_of(ctrl: &AppController) -> String {
+    let form = ctrl.form.as_ref().expect("the dialog stays open");
+    form.error.clone().unwrap_or_default()
+}
+
+fn wait_for_mail(ctrl: &mut AppController, done: impl Fn(&AppController) -> bool) {
+    for _ in 0..600 {
+        ctrl.poll_printing();
+        if done(ctrl) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("nothing came of the messages: {:?}", ctrl.status_message);
+}
+
+#[test]
+fn a_merge_is_sent_as_mail_messages() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let people = "Name,E-mail Address\nZoë,zoe@example.org\nNo One,\nBad,not an address\n\
+                  Gone,refused@example.org\nJoe,Joe <joe@example.org>\n";
+    let mut ctrl = with_people(folder.path(), people);
+    ctrl.may_start_programs = true;
+
+    open(&mut ctrl, FormKind::MergeEmail);
+    let form_now = ctrl.form.as_ref().unwrap();
+    let to = form_now.chosen_text("column");
+    assert_eq!(to, Some("E-mail Address"), "found by its name");
+    set(&mut ctrl, "subject", "Grüße");
+    form(&mut ctrl, FormAction::Ok);
+    assert!(
+        error_of(&ctrl).contains("mail account"),
+        "{}",
+        error_of(&ctrl)
+    );
+
+    form(&mut ctrl, FormAction::Press("account"));
+    pick(&mut ctrl, "security", "None (own network only)");
+    assert_eq!(ctrl.form.as_ref().unwrap().text_of("port"), "25");
+    set(&mut ctrl, "name", "Jane \"J\" Doe");
+    set(&mut ctrl, "address", "jane@example.org");
+    set(&mut ctrl, "server", "127.0.0.1");
+    set(&mut ctrl, "port", &server.port.to_string());
+    set(&mut ctrl, "password", "secret");
+    form(&mut ctrl, FormAction::Ok);
+    assert!(
+        error_of(&ctrl).contains("password"),
+        "none without encryption"
+    );
+    set(&mut ctrl, "password", "");
+    ok(&mut ctrl);
+    let form_now = ctrl.form.as_ref().unwrap();
+    assert_eq!(form_now.kind, FormKind::MergeEmail);
+    assert_eq!(
+        form_now.text_of("sender"),
+        "jane@example.org through 127.0.0.1"
+    );
+    ok(&mut ctrl);
+    wait_for_mail(&mut ctrl, |c| {
+        c.form
+            .as_ref()
+            .is_some_and(|f| f.kind == FormKind::MailReport)
+    });
+
+    let got = server.got.lock().unwrap().clone();
+    let to: Vec<&str> = got.iter().map(|m| m.0.as_str()).collect();
+    assert_eq!(to.len(), 2, "{to:?}");
+    assert!(to[0].contains("<zoe@example.org>") && to[1].contains("<joe@example.org>"));
+    let first = &got[0].1;
+    assert!(
+        first.contains("From: \"Jane 'J' Doe\" <jane@example.org>"),
+        "{first}"
+    );
+    assert!(first.contains("Subject: =?UTF-8?B?R3LDvMOfZQ==?="));
+    let parts = decoded(first);
+    assert_eq!(parts.len(), 2, "text and page");
+    let text = String::from_utf8(parts[0].clone()).unwrap();
+    assert_eq!(text.trim(), "Dear Zoë, welcome");
+    let page = String::from_utf8(parts[1].clone()).unwrap();
+    assert!(page.contains("<html") && page.contains("Zoë"));
+
+    let kata_ui::Input::List { options, .. } =
+        &ctrl.form.as_ref().unwrap().part("problems").unwrap().input
+    else {
+        panic!("a list")
+    };
+    assert_eq!(options.len(), 3, "{options:?}");
+    assert!(
+        options
+            .iter()
+            .any(|o| o.starts_with("Record 2: there is no address"))
+    );
+    assert!(
+        options
+            .iter()
+            .any(|o| o.starts_with("refused@example.org: "))
+    );
+
+    // The document remembers what was chosen; the password is nowhere.
+    let bytes = write_docx_bytes(&ctrl.doc).unwrap();
+    let merge = read_docx_bytes(&bytes).unwrap().settings.merge.unwrap();
+    assert_eq!(merge.kind, MergeKind::Email);
+    assert_eq!(merge.mail_column, "E-mail Address");
+    assert_eq!(merge.mail_subject, "Grüße");
+    let kept = std::fs::read_to_string(folder.path().join("settings.json")).unwrap();
+    assert!(kept.contains("127.0.0.1") && !kept.contains("password"));
+}
+
+#[test]
+fn messages_can_be_made_as_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut ctrl = with_people(
+        folder.path(),
+        "Name,Mail\nZoë,zoe@example.org\nJoe,joe@example.org\n",
+    );
+    assert!(ctrl.save_file_path(&folder.path().join("Welcome.docx")));
+    open(&mut ctrl, FormKind::MergeEmail);
+    set(&mut ctrl, "subject", "Hello");
+    pick(&mut ctrl, "body", "Attachment (Word document)");
+    pick(&mut ctrl, "way", "As files for my mail program (.eml)");
+    ok(&mut ctrl);
+    assert!(ctrl.form.is_none());
+    let made = folder.path().join("Welcome - messages");
+    let mut names: Vec<_> = std::fs::read_dir(&made)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["0001 zoe@example.org.eml", "0002 joe@example.org.eml"]
+    );
+    let text = std::fs::read_to_string(made.join(&names[1])).unwrap();
+    let text = text.replace("\r\n", "\n");
+    assert!(text.contains("X-Unsent: 1") && text.contains("filename=\"Welcome.docx\""));
+    let parts = decoded(&text);
+    let doc = read_docx_bytes(&parts[1]).unwrap();
+    assert_eq!(kata_io::export_plain_text(&doc).trim(), "Dear Joe, welcome");
+    assert!(doc.settings.merge.is_none(), "it is no template any more");
+}
+
+#[test]
+fn contacts_that_outlook_writes() {
+    use kata_model::AddressPart as P;
+    let folder = tempfile::tempdir().unwrap();
+    let mut names = vec![
+        "First Name",
+        "Last Name",
+        "Company",
+        "Business Street",
+        "Business City",
+    ];
+    let empty: Vec<String> = (0..60).map(|n| format!("User {n}")).collect();
+    names.extend(empty.iter().map(String::as_str));
+    names.extend(["Business Country/Region", "E-mail Address"]);
+    let row = |first: &str, mail: &str| {
+        format!(
+            "\"{first}\",\"Doe\",\"\",\"1 Main St\nFloor 2\",\"Bonn\",{}\"Germany\",\"{mail}\"\r\n",
+            "\"\",".repeat(60)
+        )
+    };
+    let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    let text = format!(
+        "{}\r\n{}{}",
+        quoted.join(","),
+        row("Jane", "jane@example.org"),
+        row("Joe", "")
+    );
+    let list = folder.path().join("contacts.csv");
+    std::fs::write(&list, text).unwrap();
+
+    let mut ctrl = AppController::new_blank_deterministic();
+    open(&mut ctrl, FormKind::Contacts);
+    ok(&mut ctrl);
+    ctrl.file_browser
+        .as_mut()
+        .expect("asks for the file")
+        .set_file_name(&list.display().to_string());
+    act(&mut ctrl, WidgetAction::FileBrowserConfirm);
+    assert_eq!(
+        ctrl.mail.list.columns,
+        [
+            "First Name",
+            "Last Name",
+            "Business Street",
+            "Business City",
+            "Business Country/Region",
+            "E-mail Address"
+        ],
+        "columns without anything are left out"
+    );
+    let found = ctrl
+        .mail
+        .list
+        .matched(&std::collections::BTreeMap::default());
+    for (part, at) in [
+        (P::First, 0),
+        (P::Street1, 2),
+        (P::City, 3),
+        (P::Country, 4),
+        (P::Email, 5),
+    ] {
+        assert_eq!(found.get(&part), Some(&at), "{part:?}");
+    }
+}
+
+#[test]
+fn the_steps_lead_through_a_merge() {
+    fn press_button(ctrl: &mut AppController, action: &WidgetAction) {
+        let frame = kata_ui::widgets::build_word_ui_frame(ctrl);
+        assert!(
+            frame.hits.iter().any(|h| h.action == *action),
+            "{action:?} is not on the screen in step {}",
+            ctrl.mail.step
+        );
+        act(ctrl, action.clone());
+    }
+    let next = |ctrl: &mut AppController| {
+        let to = ctrl.mail.step + 1;
+        press_button(
+            ctrl,
+            &WidgetAction::Pane(Box::new(kata_ui::side_panes::PaneAction::MergeStep(to))),
+        );
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let list = folder.path().join("people.csv");
+    std::fs::write(
+        &list,
+        "First Name,Last Name,E-mail\nAnn,Lee,a@example.org\nBob,Ray,b@example.org\n",
+    )
+    .unwrap();
+    let mut ctrl = AppController::new_blank_deterministic();
+    (ctrl.viewport_width, ctrl.viewport_height) = (1280, 800);
+    mail(&mut ctrl, MailCommand::Steps);
+    let word = |c| WidgetAction::Word(WordCommand::Mail(c));
+    press_button(
+        &mut ctrl,
+        &word(MailCommand::Start(Some(MergeKind::Letters))),
+    );
+    next(&mut ctrl);
+    next(&mut ctrl);
+    press_button(&mut ctrl, &word(MailCommand::UseList));
+    ctrl.file_browser
+        .as_mut()
+        .unwrap()
+        .set_file_name(&list.display().to_string());
+    act(&mut ctrl, WidgetAction::FileBrowserConfirm);
+    next(&mut ctrl);
+    press_button(
+        &mut ctrl,
+        &WidgetAction::Word(WordCommand::Form(FormKind::Greeting)),
+    );
+    ok(&mut ctrl);
+    next(&mut ctrl);
+    assert!(ctrl.mail.preview, "the preview goes on by itself");
+    press_button(&mut ctrl, &word(MailCommand::Go(Step::Next)));
+    assert_eq!(ctrl.mail.at, 1);
+    press_button(&mut ctrl, &word(MailCommand::Exclude));
+    assert_eq!(ctrl.recipients(), [0], "Bob is left out");
+    next(&mut ctrl);
+    press_button(
+        &mut ctrl,
+        &WidgetAction::Word(WordCommand::Form(FormKind::FinishMerge { print: false })),
+    );
+    ctrl.dirty_since_save = false;
+    ok(&mut ctrl);
+    let text = kata_io::export_plain_text(&ctrl.doc);
+    assert!(text.contains("Lee") && !text.contains("Ray"), "{text}");
+}

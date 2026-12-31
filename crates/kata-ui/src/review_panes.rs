@@ -161,6 +161,10 @@ impl AppController {
     /// What the bar above the document says, and the button on it.
     pub(crate) fn notice_bar(&self) -> Option<(&'static str, &'static str, WidgetAction)> {
         let word = |command| WidgetAction::Word(command);
+        if let Some(text) = self.signature_notice() {
+            let form = WordCommand::Form(FormKind::Signatures);
+            return Some((text, "View Signatures...", word(form)));
+        }
         if self.doc.settings.is_final {
             let text = "Marked as final: the author does not want this document to be changed.";
             return Some((text, "Edit Anyway", word(WordCommand::MarkFinal)));

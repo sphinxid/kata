@@ -8,9 +8,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+encoding_rs.workspace = true
+md-5.workspace = true
+sha1.workspace = true
 arboard.workspace = true
 base64.workspace = true
 fax.workspace = true
+flate2.workspace = true
 image.workspace = true
 kata-layout.workspace = true
 kata-model.workspace = true

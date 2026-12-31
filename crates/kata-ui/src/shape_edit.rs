@@ -37,7 +37,7 @@ pub struct PackedObject {
     float: FloatingObject,
     paragraphs: Vec<Paragraph>,
     tables: Vec<Table>,
-    media: BTreeMap<String, Vec<u8>>,
+    media: kata_model::Files,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -181,7 +181,7 @@ impl AppController {
         if !text.contains(point) {
             return None;
         }
-        let inside = text.from_page(point);
+        let inside = text.off_page(point);
         let on_line = |l: &kata_layout::PlacedLine| {
             let (top, height) = l.text_span();
             let left = l.x + l.line.x_start - Twip(80);
@@ -527,6 +527,15 @@ impl AppController {
     /// The body paragraph that starts on this page closest above a point, and its top.
     pub(crate) fn anchor_near(&self, page: usize, y: Twip) -> Option<(NodeId, Twip)> {
         let page = self.layout.pages.get(page)?;
+        if let Some(text) = page.vertical_text() {
+            // Offsets down the page are counted from the top of the lines.
+            let mut own = text.lines.iter().filter(|l| {
+                l.line.line_index == 0 && self.doc.find_paragraph_location(l.line.para_id).is_some()
+            });
+            let first = own.next()?;
+            let start = RectTwip::new(first.x, first.y, Twip::ZERO, Twip::ZERO);
+            return Some((first.line.para_id, text.to_page(start).y));
+        }
         let starts = page.lines.iter().filter(|l| {
             l.line.line_index == 0 && self.doc.find_paragraph_location(l.line.para_id).is_some()
         });
@@ -1147,7 +1156,7 @@ impl AppController {
         ids.filter_map(|id| {
             let float = self.doc.floats.get(&id)?.clone();
             let mut packed = PackedObject {
-                media: BTreeMap::new(),
+                media: kata_model::Files::new(),
                 paragraphs: Vec::new(),
                 tables: Vec::new(),
                 float,

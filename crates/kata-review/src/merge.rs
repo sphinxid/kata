@@ -404,11 +404,7 @@ pub fn merge_document(
     rows: Vec<usize>,
     answers: &BTreeMap<String, String>,
 ) -> Option<Merged> {
-    let mut template = template.clone();
-    template.undo_stack = UndoStack::default();
-    template.settings.merge = None;
-    template.merge_preview.clear();
-    template.highlight_merge = false;
+    let mut template = template_of(template);
     let media = std::mem::take(&mut template.media);
     let mut merge = Merge::new(list, how, rows, answers);
     let mut out: Option<Document> = None;
@@ -426,11 +422,49 @@ pub fn merge_document(
     }
     let mut document = out?;
     document.media = media;
+    made(&mut document);
+    Some(Merged { document, count })
+}
+
+/// Makes a document of its own for each entry, together with the row that it is for.
+pub fn merge_apart(
+    template: &Document,
+    list: &RecipientList,
+    how: &MergeSettings,
+    rows: Vec<usize>,
+    answers: &BTreeMap<String, String>,
+) -> Vec<(usize, Document)> {
+    let template = template_of(template);
+    let mut merge = Merge::new(list, how, rows, answers);
+    let mut out = Vec::new();
+    while let Some(row) = merge.rows.get(merge.at).copied() {
+        let copy = merge.copy(&template);
+        merge.at += 1;
+        if let Some(mut copy) = copy {
+            merge.made += 1;
+            made(&mut copy);
+            out.push((row, copy));
+        }
+    }
+    out
+}
+
+fn template_of(doc: &Document) -> Document {
+    let mut template = doc.clone();
+    template.undo_stack = UndoStack::default();
+    template.settings.merge = None;
+    template.merge_preview.clear();
+    template.highlight_merge = false;
+    // What is made of a signed document is not signed.
+    template.remove_signatures();
+    template
+}
+
+fn made(document: &mut Document) {
     let first = document.first_paragraph_id();
     document.selection = kata_model::Selection::caret(kata_model::DocPos::body(first, 0));
     document.refresh_cell_text();
     document.mark_all_dirty();
-    Some(Merged { document, count })
 }
 
 /// What the fields of a document show for the entry at this place of `rows`.

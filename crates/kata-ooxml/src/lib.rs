@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod capture;
+mod chart_ex_xml;
 mod chart_xml;
 pub mod compound;
 mod control_xml;
@@ -18,9 +19,13 @@ pub mod parts;
 pub mod reader;
 mod shape_xml;
 pub mod sheet;
+pub mod sign;
 mod stories;
+mod style_names;
 mod tables;
 pub mod template;
+mod theme_xml;
+pub mod workbook;
 pub mod writer;
 mod xml_tree;
 
@@ -38,6 +43,7 @@ pub use encrypt::{
 };
 pub use reader::{SecurityLimits, read_docx_bytes, read_docx_bytes_with_limits};
 pub use template::{is_dotx_package, open_dotx_as_new_document, write_dotx_bytes};
+pub use theme_xml::{read_theme_bytes, write_theme_bytes};
 pub use writer::write_docx_bytes;
 
 #[derive(Debug, Error)]

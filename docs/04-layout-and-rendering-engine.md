@@ -79,13 +79,22 @@ of hanging.
 
 ## Only what changed
 
-- The lines of each paragraph are kept and used again until its text, format or width changes.
-- Each page remembers where it starts. After an edit, the pages before it are used again, and pages are
-  made anew from two pages before the edit on.
-- With tables, objects, headers, notes or columns in the document all pages are put together again; the
-  lines of unchanged paragraphs are still reused.
+- Paragraphs, tables and pictures are shared between the document and its copies until one is changed.
+  So a copy costs little, and a look tells whether a paragraph is still the one that was laid out.
+- The lines of each paragraph, table and footnote are kept (`kept.rs`) and used again until its text, a
+  number in it, its width or a format of the whole document changes.
+- Each page remembers where it starts and how far it looked ahead. After an edit, the pages before it are
+  used again. Pages after it are used again from the first one that starts as before. This holds with
+  tables, objects, headers, notes and columns too.
+- All pages are made again if the page setup, a header or footer or the format of the document changes,
+  or the number of pages if some text says it.
+- New pages are drawn on all processors if there are many.
+- The word count and the spelling keep their results for each paragraph too.
 
-The tests compare the result of this with a complete layout: they have to be equal.
+A key press takes about 15 ms in a text of 375 pages, and 45 ms with 150 tables in 450 pages.
+
+The tests change documents of all kinds at random and compare the result with a complete layout: they
+have to be equal.
 
 ## Drawing
 

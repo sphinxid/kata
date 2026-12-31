@@ -12,7 +12,7 @@ use kata_ooxml::{read_docx_file, write_docx_file};
 use kata_review::compare_documents;
 use kata_review::merge_document;
 use kata_ui::settings::UserSettings;
-use kata_ui::{AppController, run_desktop_app};
+use kata_ui::{AppController, StartSignal, run_desktop_app};
 
 #[derive(Parser)]
 #[command(
@@ -85,6 +85,7 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
+    let start = StartSignal::take();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
@@ -241,7 +242,7 @@ fn main() -> ExitCode {
             }
             ctrl.maybe_auto_download_missing_scripts();
             let keepers = kata_app::default_recovery_dir().map(kata_app::keepers);
-            let done = run_desktop_app(ctrl, keepers);
+            let done = run_desktop_app(ctrl, keepers, start);
             kata_io::close_system_clipboard();
             match done {
                 Ok(()) => ExitCode::SUCCESS,

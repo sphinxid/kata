@@ -89,11 +89,50 @@ pub(crate) fn write_shading(color: &ColorValue, theme: &Theme, out: &mut String)
     let _ = write!(out, r#"<w:shd w:val="clear" w:color="auto"{attrs}/>"#);
 }
 
-pub(crate) fn parse_shading(e: &BytesStart<'_>) -> Option<ColorValue> {
-    match parse_color(e, "fill", "themeFill", "themeFill") {
-        ColorValue::Auto => None,
-        color => Some(color),
+/// How much of a pattern is in the color of its lines or dots.
+fn pattern_share(name: &str) -> f32 {
+    let percent = name.strip_prefix("pct").and_then(|n| n.parse::<f32>().ok());
+    match (name, percent) {
+        (_, Some(12.0)) => 0.125,
+        (_, Some(37.0)) => 0.375,
+        (_, Some(62.0)) => 0.625,
+        (_, Some(87.0)) => 0.875,
+        (_, Some(n)) => (n / 100.0).clamp(0.0, 1.0),
+        ("solid", _) => 1.0,
+        ("" | "clear" | "nil", _) => 0.0,
+        (thin, _) if thin.starts_with("thin") => 0.25,
+        _ => 0.4,
     }
+}
+
+/// The color behind text. Patterns become the color that they look like from afar.
+pub(crate) fn parse_shading(e: &BytesStart<'_>) -> Option<ColorValue> {
+    let fill = parse_color(e, "fill", "themeFill", "themeFill");
+    let share = attr_val(e, "val").map_or(0.0, |v| pattern_share(&v));
+    let lines = parse_color(e, "color", "themeColor", "theme");
+    if share >= 1.0 {
+        return Some(match lines {
+            ColorValue::Auto => ColorValue::Rgb(Color::BLACK),
+            color => color,
+        });
+    }
+    let plain = |color: &ColorValue, usual| match color {
+        ColorValue::Auto => Some(usual),
+        ColorValue::Rgb(color) => Some(*color),
+        ColorValue::Theme { .. } => None,
+    };
+    if share > 0.0
+        && let (Some(front), Some(back)) = (plain(&lines, Color::BLACK), plain(&fill, Color::WHITE))
+    {
+        let mix =
+            |a: u8, b: u8| (f32::from(a) * share + f32::from(b) * (1.0 - share)).round() as u8;
+        return Some(ColorValue::Rgb(Color::rgb(
+            mix(front.r, back.r),
+            mix(front.g, back.g),
+            mix(front.b, back.b),
+        )));
+    }
+    Some(fill).filter(|c| *c != ColorValue::Auto)
 }
 
 pub(crate) fn write_border(side: &str, b: &BorderSpec, theme: &Theme, out: &mut String) {

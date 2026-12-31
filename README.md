@@ -4,7 +4,7 @@
 edits and saves Microsoft Word `.docx` files and looks and works much like Word: the same ribbon, the
 same shortcuts, real pages.
 
-> **Status: early releases (0.1).** Of 529 features of Word, Kata has 498 fully and 16 in
+> **Status: early releases (0.1).** Of 529 features of Word, Kata has 513 fully and one in
 > part; 15 are missing. The [comparison with Word](docs/10-word-parity-check.md) lists every one.
 
 ## What it can do
@@ -12,14 +12,16 @@ same shortcuts, real pages.
 - **Write and format**: fonts, styles, themes, lists, tabs, columns, sections, headers and footers,
   footnotes and endnotes, page borders, watermarks, line numbers, hyphenation.
 - **Tables**: merged and nested cells, table styles, header rows that repeat, formulas, drawing by hand.
-- **Pictures and drawings**: resize, rotate, flip, crop, effects and text wrapping; shapes, text boxes,
-  WordArt, ink, charts, SmartArt and equations.
+- **Pictures and drawings**: resize, rotate, flip, crop, effects, removing the background and text
+  wrapping; shapes, icons, text boxes, WordArt, ink, charts, SmartArt, Excel sheets and equations.
 - **Long documents**: table of contents, captions, cross-references, index, citations, outline view.
 - **Review**: tracked changes, comments with replies, compare and combine, spelling and simple grammar
-  checks, thesaurus, document protection and passwords.
-- **Mail merge**: letters, envelopes, labels and directories from Excel, CSV, Word or web page lists.
+  checks, thesaurus, document protection, passwords and signatures with a certificate.
+- **Mail merge**: letters, e-mail, envelopes, labels and directories from Excel, CSV, Word or web page
+  lists and exported Outlook contacts.
 - **Languages**: right-to-left text and scripts whose letters join or change shape, such as Arabic,
-  Devanagari and Thai; ligatures and kerning; fonts that are embedded in a Word file.
+  Devanagari and Thai; vertical pages and the line rules for Chinese, Japanese and Korean; ligatures
+  and kerning; fonts that are embedded in a Word file.
 - **Screen readers** get every button, dialog and menu and the text with the cursor.
 - **Any screen**: follows the scaling of the system, such as 125 %, or the one set under
   File > Options > Scaling.
@@ -29,8 +31,8 @@ same shortcuts, real pages.
 
 | | Open | Save or export |
 | --- | --- | --- |
-| Word | `.docx`, `.dotx`, `.doc` (text only) | `.docx`, `.dotx` |
-| PDF | `.pdf`, as editable text | `.pdf` |
+| Word | `.docx`, `.dotx`, `.doc` | `.docx`, `.dotx` |
+| PDF | `.pdf`, as an editable document | `.pdf` |
 | Others | `.odt`, `.rtf`, `.txt`, `.html`, `.md` | `.odt`, `.rtf`, `.txt`, `.html`, `.md`, `.tex` |
 | Pictures of the pages | | `.png`, `.jpg` |
 
@@ -63,9 +65,10 @@ The Windows and macOS files are not signed, so the system warns when they are st
 Kata uses the fonts installed on the computer. The Liberation fonts are built in and stand in for
 Times New Roman, Arial and Courier New.
 
-Kata has no accounts and sends no data about its use. It goes online for one thing: if a text needs a
+Kata has no accounts and sends no data about its use. It goes online for two things: if a text needs a
 script that no installed font has, it downloads a free font (from `cdn.jsdelivr.net` or
-`raw.githubusercontent.com`). `kata download-fonts` gets the usual ones in advance.
+`raw.githubusercontent.com`; `kata download-fonts` gets the usual ones in advance). And if you merge to
+e-mail, it sends the messages through the mail server that you enter; this needs the program `curl`.
 
 ## Command line
 
@@ -110,6 +113,6 @@ Either of these, as you choose:
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT License ([LICENSE-MIT](LICENSE-MIT))
 
-The icons are from [WordCraft](https://github.com/storytold/wordcraft); see
-[their note](crates/kata-ui/assets/icons/README.md). The Liberation fonts are under the SIL Open Font
-License.
+The icons were drawn for Kata and are under the same licenses. The Liberation fonts are under the SIL Open Font
+License. The words of the thesaurus are from WordNet 3.0 of Princeton University, under
+[its own license](crates/kata-review/assets/LICENSE-WORDNET).

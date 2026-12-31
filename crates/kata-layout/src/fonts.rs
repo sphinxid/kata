@@ -554,6 +554,16 @@ impl FontDatabase {
         }
     }
 
+    /// Whether the text needs the signs of Unicode, because the symbol font `family` is missing.
+    pub(crate) fn lacks_signs(&self, family: &str) -> bool {
+        crate::symbols::has_signs(family) && {
+            let name = family.trim().to_lowercase();
+            !self.has_family(&name)
+                && self.installed(&name, false, false).is_none()
+                && self.document_font(&name, false, false).is_none()
+        }
+    }
+
     pub fn resolve_font(&self, family: &str, bold: bool, italic: bool) -> FontId {
         let name = family.trim().to_lowercase();
         let known = |bold, italic| {

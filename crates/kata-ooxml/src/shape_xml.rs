@@ -3,9 +3,10 @@
 use std::fmt::Write as _;
 
 use kata_model::shape::{
-    ArrowHead, ArtisticEffect, CustomGeometry, CustomPath, Dash, Effects, Fill, Geometry, Glow,
-    Gradient, GradientKind, GradientStop, Line, LineEnd, PathStep, PictureLook, PictureSource,
-    Recolor, Reflection, Shadow, TextAnchor, TextBody, TextEffects, TextTurn, Tone, WHOLE,
+    ArrowHead, ArtisticEffect, BackgroundMark, Bevel, BevelKind, CustomGeometry, CustomPath, Dash,
+    Effects, Fill, Geometry, Glow, Gradient, GradientKind, GradientStop, Line, LineEnd, PathStep,
+    PictureLook, PictureSource, Recolor, Reflection, Shadow, Solid, TextAnchor, TextBody,
+    TextEffects, TextTurn, Tone, WHOLE,
 };
 use kata_model::{ColorValue, Theme, ThemeColorSlot};
 use kata_primitives::{Color, Emu, hsl_to_rgb, rgb_to_hsl};
@@ -276,6 +277,28 @@ const FILLS: [&str; 6] = [
 /// Turns the relationship of a picture into its name in the document.
 pub(crate) type MediaOf<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// What a fill cuts off its picture, in 100000ths of it.
+fn read_crop(fill: &Node<'_>) -> [i32; 4] {
+    const ALL: i64 = 100_000;
+    let sides = |node: Option<&Node<'_>>| {
+        ["l", "t", "r", "b"].map(|name| {
+            let own = node.and_then(|n| n.int(name)).unwrap_or(0);
+            own.clamp(-10 * ALL, 10 * ALL)
+        })
+    };
+    let own = sides(fill.child("srcRect"));
+    // A picture larger than its shape is cut as well.
+    let place = sides(fill.child("stretch").and_then(|s| s.child("fillRect")));
+    let mut out = [0; 4];
+    for n in 0..4 {
+        let other = (n + 2) % 4;
+        let shown = (ALL - own[n] - own[other]).max(1);
+        let size = (ALL - place[n] - place[other]).max(1);
+        out[n] = (own[n] - place[n] * shown / size).clamp(-10 * ALL, ALL) as i32;
+    }
+    out
+}
+
 /// The fill given in `parent`, or `None` if it says nothing about it.
 pub(crate) fn read_fill(
     parent: &Node<'_>,
@@ -299,6 +322,7 @@ pub(crate) fn read_fill(
             Fill::Picture {
                 media_id,
                 opacity: opacity.map_or(WHOLE, |v| share(v).min(WHOLE)),
+                crop: read_crop(node),
             }
         }
         "pattFill" => {
@@ -383,7 +407,11 @@ pub(crate) fn write_fill(
             }
             out.push_str("</a:gradFill>");
         }
-        Fill::Picture { media_id, opacity } => {
+        Fill::Picture {
+            media_id,
+            opacity,
+            crop,
+        } => {
             let Some(rid) = rid(media_id) else {
                 out.push_str("<a:noFill/>");
                 return;
@@ -391,11 +419,17 @@ pub(crate) fn write_fill(
             let _ = write!(
                 out,
                 concat!(
-                    r#"<a:blipFill><a:blip r:embed="{}"><a:alphaModFix amt="{}"/></a:blip>"#,
+                    r#"<a:blipFill><a:blip r:embed="{}"><a:alphaModFix amt="{}"/></a:blip>{}"#,
                     "<a:stretch><a:fillRect/></a:stretch></a:blipFill>"
                 ),
                 xml_escape(&rid),
-                u32::from(*opacity) * 100
+                u32::from(*opacity) * 100,
+                if *crop == [0; 4] {
+                    String::new()
+                } else {
+                    let [l, t, r, b] = crop;
+                    format!(r#"<a:srcRect l="{l}" t="{t}" r="{r}" b="{b}"/>"#)
+                }
             );
         }
         Fill::Other { xml, .. } => out.push_str(xml),
@@ -525,11 +559,107 @@ pub(crate) fn read_effects(properties: &Node<'_>, colors: Colors<'_>) -> Effects
     for node in &properties.children {
         match node.name.as_str() {
             "effectLst" => read_effect_list(node, colors, &mut effects),
-            "effectDag" | "scene3d" | "sp3d" | "extLst" => effects.other_xml.push_str(node.outer),
+            "scene3d" | "sp3d" => {
+                read_solid(node, colors, effects.solid.get_or_insert_default());
+            }
+            "effectDag" | "extLst" => effects.other_xml.push_str(node.outer),
             _ => {}
         }
     }
     effects
+}
+
+const USUAL_LIGHTS: &str = r#"<a:lightRig rig="threePt" dir="t"/>"#;
+
+fn read_solid(node: &Node<'_>, colors: Colors<'_>, solid: &mut Solid) {
+    let size = |node: &Node<'_>, name, usual| length(node.int(name).unwrap_or(usual));
+    if node.name == "scene3d" {
+        if let Some(camera) = node.child("camera") {
+            solid.look_from(camera.attr("prst").unwrap_or("orthographicFront"));
+            if let Some(turn) = camera.child("rot") {
+                solid.turn = ["lon", "lat", "rev"].map(|n| angle(turn.int(n).unwrap_or(0)));
+            }
+            if let Some(view) = camera.int("fov").filter(|_| solid.view > 0) {
+                solid.view = (view / 60_000).clamp(1, 170) as u16;
+            }
+        }
+        let lights = node.child("lightRig").map(|l| l.outer);
+        let lights = lights.filter(|l| *l != USUAL_LIGHTS);
+        solid.lights_xml = lights.unwrap_or("").to_string();
+        return;
+    }
+    solid.depth = size(node, "extrusionH", 0);
+    solid.contour = size(node, "contourW", 0);
+    solid.material = node.attr("prstMaterial").unwrap_or("").to_string();
+    for child in &node.children {
+        match child.name.as_str() {
+            "bevelT" => {
+                let name = child.attr("prst").unwrap_or("circle");
+                let kind = BevelKind::ALL.iter().find(|k| k.2 == name);
+                solid.bevel = Some(Bevel {
+                    kind: kind.map_or(BevelKind::Circle, |k| k.0),
+                    width: size(child, "w", 76_200),
+                    height: size(child, "h", 76_200),
+                })
+                .filter(|b| b.width.0 > 0);
+            }
+            "bevelB" => solid.back_xml = child.outer.to_string(),
+            "extrusionClr" => solid.depth_tone = colors.tone(child),
+            "contourClr" => solid.contour_tone = colors.tone(child),
+            _ => {}
+        }
+    }
+}
+
+fn write_solid(solid: &Solid, theme: &Theme, out: &mut String) {
+    let camera = xml_escape(&solid.camera);
+    let _ = write!(out, r#"<a:scene3d><a:camera prst="{camera}""#);
+    if solid.view > 0 {
+        let _ = write!(out, r#" fov="{}""#, u32::from(solid.view) * 60_000);
+    }
+    let [lon, lat, rev] = solid.turn;
+    let _ = write!(
+        out,
+        r#"><a:rot lat="{lat}" lon="{lon}" rev="{rev}"/></a:camera>"#
+    );
+    out.push_str(if solid.lights_xml.is_empty() {
+        USUAL_LIGHTS
+    } else {
+        &solid.lights_xml
+    });
+    out.push_str("</a:scene3d><a:sp3d");
+    for (name, v) in [("extrusionH", solid.depth), ("contourW", solid.contour)] {
+        if v.0 > 0 {
+            let _ = write!(out, r#" {name}="{}""#, v.0);
+        }
+    }
+    if !solid.material.is_empty() {
+        let _ = write!(out, r#" prstMaterial="{}""#, xml_escape(&solid.material));
+    }
+    out.push('>');
+    if let Some(bevel) = &solid.bevel {
+        let kind = BevelKind::ALL.iter().find(|k| k.0 == bevel.kind);
+        let _ = write!(
+            out,
+            r#"<a:bevelT w="{}" h="{}" prst="{}"/>"#,
+            bevel.width.0,
+            bevel.height.0,
+            kind.map_or("circle", |k| k.2)
+        );
+    }
+    out.push_str(&solid.back_xml);
+    let tones = [
+        ("extrusionClr", &solid.depth_tone),
+        ("contourClr", &solid.contour_tone),
+    ];
+    for (name, tone) in tones {
+        if let Some(tone) = tone {
+            let _ = write!(out, "<a:{name}>");
+            write_tone(tone, theme, out);
+            let _ = write!(out, "</a:{name}>");
+        }
+    }
+    out.push_str("</a:sp3d>");
 }
 
 fn read_effect_list(list: &Node<'_>, colors: Colors<'_>, effects: &mut Effects) {
@@ -571,6 +701,7 @@ pub(crate) fn write_effects(effects: &Effects, theme: &Theme, out: &mut String) 
         glow,
         reflection,
         soft_edge,
+        solid,
         other_xml,
     } = effects;
     if shadow.is_some() || glow.is_some() || reflection.is_some() || soft_edge.is_some() {
@@ -619,6 +750,9 @@ pub(crate) fn write_effects(effects: &Effects, theme: &Theme, out: &mut String) 
             let _ = write!(out, r#"<a:softEdge rad="{}"/>"#, radius.0);
         }
         out.push_str("</a:effectLst>");
+    }
+    if let Some(solid) = solid {
+        write_solid(solid, theme, out);
     }
     out.push_str(other_xml);
 }
@@ -908,6 +1042,7 @@ pub(crate) fn write_text_effects(effects: &TextEffects, theme: &Theme, out: &mut
     let mut xml = String::new();
     let kept = Effects {
         soft_edge: None,
+        solid: None,
         other_xml: String::new(),
         ..effects.effects
     };
@@ -994,10 +1129,39 @@ fn read_source(node: &Node<'_>, media: MediaOf<'_>) -> Option<PictureSource> {
     source.sharpness = number("sharpness", 0, -1000, 1000) as i16;
     source.no_background = node.flag("noBackground");
     let effect = node.int("effect").and_then(|n| usize::try_from(n).ok());
-    source.effect = effect
-        .and_then(|n| ArtisticEffect::ALL.get(n))
-        .map(|(e, _)| *e);
+    let same = |(e, _): &(ArtisticEffect, _)| Some(*e as usize) == effect;
+    source.effect = ArtisticEffect::ALL.into_iter().find(same).map(|(e, _)| e);
+    source.marks = read_marks(node.attr("marks").unwrap_or(""));
     Some(source)
+}
+
+/// Lines like `k10,20 30,40;r5,6`: `k` for what stays and `r` for what is removed.
+fn read_marks(text: &str) -> Vec<BackgroundMark> {
+    let point = |text: &str| {
+        let (x, y) = text.split_once(',')?;
+        let place = |v: &str| v.parse::<u16>().ok().map(|v| v.min(10_000));
+        Some([place(x)?, place(y)?])
+    };
+    let mark = |text: &str| {
+        let keep = text.starts_with('k');
+        let rest = text.strip_prefix(['k', 'r'])?;
+        let points: Vec<_> = rest.split(' ').filter_map(point).take(10_000).collect();
+        (!points.is_empty()).then_some(BackgroundMark { keep, points })
+    };
+    text.split(';').filter_map(mark).take(1_000).collect()
+}
+
+fn write_marks(marks: &[BackgroundMark], out: &mut String) {
+    out.push_str(r#" marks=""#);
+    for (n, mark) in marks.iter().enumerate() {
+        out.push_str(if n > 0 { ";" } else { "" });
+        out.push(if mark.keep { 'k' } else { 'r' });
+        for (n, [x, y]) in mark.points.iter().enumerate() {
+            out.push_str(if n > 0 { " " } else { "" });
+            let _ = write!(out, "{x},{y}");
+        }
+    }
+    out.push('"');
 }
 
 pub(crate) fn write_look(
@@ -1053,8 +1217,10 @@ pub(crate) fn write_look(
             u8::from(source.no_background)
         );
         if let Some(effect) = source.effect {
-            let n = ArtisticEffect::ALL.iter().position(|(e, _)| *e == effect);
-            let _ = write!(out, r#" effect="{}""#, n.unwrap_or(0));
+            let _ = write!(out, r#" effect="{}""#, effect as usize);
+        }
+        if !source.marks.is_empty() {
+            write_marks(&source.marks, out);
         }
         out.push_str("/></a:ext></a:extLst>");
     }
@@ -1063,6 +1229,56 @@ pub(crate) fn write_look(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn things_in_space_are_read_as_written() {
+        let theme = Theme::default();
+        for (_, camera, ..) in Solid::VIEWS {
+            for (kind, _, _, [w, h]) in BevelKind::ALL {
+                let mut solid = Solid::default();
+                solid.look_from(camera);
+                solid.turn[2] += 60_000;
+                solid.depth = length(127_000);
+                solid.bevel = Some(Bevel {
+                    kind,
+                    width: length((w * 12_700.0) as i64),
+                    height: length((h * 12_700.0) as i64),
+                });
+                solid.depth_tone = Some(Tone::theme(kata_model::ThemeColorSlot::Accent2));
+                solid.contour = length(12_700);
+                solid.contour_tone = Some(Tone::solid(ColorValue::Rgb(Color::rgb(1, 2, 3))));
+                solid.material = "matte".into();
+                let effects = Effects {
+                    solid: Some(Box::new(solid)),
+                    ..Effects::default()
+                };
+                let mut xml = String::from(r#"<a:spPr xmlns:a="x">"#);
+                write_effects(&effects, &theme, &mut xml);
+                xml.push_str("</a:spPr>");
+                let node = Node::parse(&xml, "spPr", &[]).unwrap();
+                assert_eq!(read_effects(&node, Colors::new(&theme)), effects);
+            }
+        }
+    }
+
+    #[test]
+    fn marks_of_the_background_are_read_as_written() {
+        let marks = vec![
+            BackgroundMark {
+                keep: true,
+                points: vec![[0, 1], [10_000, 500]],
+            },
+            BackgroundMark {
+                keep: false,
+                points: vec![[7, 8]],
+            },
+        ];
+        let mut out = String::new();
+        write_marks(&marks, &mut out);
+        assert_eq!(out, r#" marks="k0,1 10000,500;r7,8""#);
+        assert_eq!(read_marks("k0,1 10000,500;r7,8"), marks);
+        assert!(read_marks("").is_empty() && read_marks(";k;x1,2;r-1,3").is_empty());
+    }
 
     #[test]
     fn colors_with_changes_are_read_like_word_shows_them() {

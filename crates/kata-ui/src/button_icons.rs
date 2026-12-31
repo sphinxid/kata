@@ -26,6 +26,7 @@ struct Part {
     ink: Ink,
     /// `None` fills it.
     stroke: Option<f32>,
+    round_ends: bool,
     opacity: f32,
 }
 
@@ -79,7 +80,7 @@ pub(crate) fn draw_svg_icon(
             stroke: part.stroke.map(|w| PathStroke {
                 width: (w * UNIT) as i32,
                 dash: Vec::new(),
-                ..PathStroke::default()
+                round: part.round_ends,
             }),
         }
     });
@@ -153,6 +154,7 @@ fn read_svg(svg: &str) -> Vec<Part> {
                 path: pen.path.clone(),
                 ink,
                 stroke: None,
+                round_ends: false,
                 opacity: opacity("fill-opacity"),
             });
         }
@@ -162,6 +164,7 @@ fn read_svg(svg: &str) -> Vec<Part> {
                 path: pen.path,
                 ink,
                 stroke: Some(width.unwrap_or(1.0)),
+                round_ends: attribute(tag, "stroke-linecap") == Some("round"),
                 opacity: opacity("stroke-opacity"),
             });
         }

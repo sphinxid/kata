@@ -555,6 +555,7 @@ impl Setter<'_> {
         style: Style,
     ) -> DrawCommand {
         DrawCommand::DrawGlyphRun {
+            scale: 100,
             font_id,
             font_size: style.size,
             color: self.color,
@@ -1292,7 +1293,9 @@ pub fn translate_commands(src: &[DrawCommand], dx: Twip, dy: Twip, dst: &mut Vec
                 text,
                 glyphs,
                 shaped,
+                scale,
             } => dst.push(DrawCommand::DrawGlyphRun {
+                scale: *scale,
                 font_id: *font_id,
                 font_size: *font_size,
                 color: *color,

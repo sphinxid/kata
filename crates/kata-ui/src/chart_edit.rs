@@ -69,8 +69,8 @@ pub(crate) fn apply_style(chart: &mut Chart, n: u8) {
     chart.background = Fill::Solid(Tone::theme(S::Light1));
     chart.border = None;
     chart.light_text = false;
-    chart.up.gridlines = true;
-    chart.up.hidden = false;
+    chart.up.gridlines = kind.kind != ChartKind::Funnel;
+    chart.up.hidden = kind.kind == ChartKind::Funnel;
     // As wide as they are at first
     let mut usual = Chart {
         kind,
@@ -81,7 +81,7 @@ pub(crate) fn apply_style(chart: &mut Chart, n: u8) {
     match n {
         1 => {
             chart.up.gridlines = false;
-            chart.up.hidden = !kind.is_xy();
+            chart.up.hidden = !kind.is_xy() && kind.kind != ChartKind::Stock;
             chart.labels = Some(chart.labels.unwrap_or_default());
         }
         2 => {
@@ -125,7 +125,7 @@ pub(crate) fn apply_layout(chart: &mut Chart, n: u8) {
     };
     let labels = chart.labels.unwrap_or_default();
     chart.labels = (n == 1 || n == 3).then_some(labels);
-    if !chart.kind.is_round() {
+    if chart.kind.has_axes() {
         for (axis, name) in [
             (&mut chart.across, "Axis Title"),
             (&mut chart.up, "Axis Title"),
@@ -249,7 +249,7 @@ impl AppController {
             ChartCommand::Layout(_) => "Chart Layout",
             ChartCommand::SwitchTable => "Switch Row/Column",
         };
-        let round = self.selected_chart().is_some_and(|c| c.kind.is_round());
+        let round = self.selected_chart().is_some_and(|c| !c.kind.has_axes());
         let of_axis = matches!(
             command,
             ChartCommand::AxisTitle { .. }
@@ -323,7 +323,7 @@ impl AppController {
                 true
             }
             Some(Graphic::Signature(_)) => {
-                self.run_word_command(WordCommand::Form(FormKind::Signature));
+                self.run_word_command(WordCommand::Form(FormKind::Sign));
                 true
             }
             Some(Graphic::Ink(_)) | None => false,
@@ -335,18 +335,19 @@ impl AppController {
 pub(crate) fn label_places(kind: ChartType) -> &'static [(LabelPlace, &'static str)] {
     use LabelPlace as P;
     match kind.kind {
+        _ if kind.is_solid() => &[(P::Usual, "Show")],
         ChartKind::Column | ChartKind::Bar if kind.stacking != Stacking::None => &[
             (P::Center, "Center"),
             (P::InsideEnd, "Inside End"),
             (P::InsideBase, "Inside Base"),
         ],
-        ChartKind::Column | ChartKind::Bar => &[
+        ChartKind::Column | ChartKind::Bar | ChartKind::Histogram => &[
             (P::Center, "Center"),
             (P::InsideEnd, "Inside End"),
             (P::InsideBase, "Inside Base"),
             (P::OutsideEnd, "Outside End"),
         ],
-        ChartKind::Pie => &[
+        ChartKind::Waterfall | ChartKind::Pie => &[
             (P::Center, "Center"),
             (P::InsideEnd, "Inside End"),
             (P::OutsideEnd, "Outside End"),

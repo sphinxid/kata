@@ -3,9 +3,19 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::layouts::DiagramLayout;
 use crate::shape::{Fill, Geometry, Line, Tone};
 use crate::style::{ColorValue, Theme, ThemeColorSlot};
 use kata_primitives::Color;
+
+/// The picture of an entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DiagramPicture {
+    /// Its name among the pictures of the document.
+    pub media_id: String,
+    /// Across and down in pixels, or nothing if that is not known.
+    pub size: [u32; 2],
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiagramNode {
@@ -15,145 +25,9 @@ pub struct DiagramNode {
     /// Stands beside the line from its boss to the others of an organization chart.
     #[serde(default)]
     pub assistant: bool,
-}
-
-#[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-)]
-pub enum DiagramLayout {
-    #[default]
-    BlockList,
-    BulletList,
-    ColumnList,
-    Process,
-    DownProcess,
-    ArrowProcess,
-    Chevrons,
-    Equation,
-    Cycle,
-    Radial,
-    OrgChart,
-    Hierarchy,
-    SideHierarchy,
-    Venn,
-    Target,
-    Matrix,
-    Pyramid,
-    InvertedPyramid,
-}
-
-/// One entry of [`DiagramLayout::ALL`]: layout, name, name in files, category in files.
-pub type LayoutEntry = (DiagramLayout, &'static str, &'static str, &'static str);
-
-impl DiagramLayout {
-    pub const ALL: [(&'static str, &'static [LayoutEntry]); 7] = [
-        (
-            "List",
-            &[
-                (Self::BlockList, "Basic Block List", "default", "list"),
-                (Self::BulletList, "Vertical Bullet List", "vList2", "list"),
-                (Self::ColumnList, "Horizontal Bullet List", "hList1", "list"),
-            ],
-        ),
-        (
-            "Process",
-            &[
-                (Self::Process, "Basic Process", "process1", "process"),
-                (Self::DownProcess, "Vertical Process", "process2", "process"),
-                (
-                    Self::ArrowProcess,
-                    "Continuous Block Process",
-                    "hProcess9",
-                    "process",
-                ),
-                (
-                    Self::Chevrons,
-                    "Basic Chevron Process",
-                    "chevron1",
-                    "process",
-                ),
-                (Self::Equation, "Equation", "equation1", "process"),
-            ],
-        ),
-        (
-            "Cycle",
-            &[
-                (Self::Cycle, "Basic Cycle", "cycle2", "cycle"),
-                (Self::Radial, "Basic Radial", "radial1", "cycle"),
-            ],
-        ),
-        (
-            "Hierarchy",
-            &[
-                (
-                    Self::OrgChart,
-                    "Organization Chart",
-                    "orgChart1",
-                    "hierarchy",
-                ),
-                (Self::Hierarchy, "Hierarchy", "hierarchy1", "hierarchy"),
-                (
-                    Self::SideHierarchy,
-                    "Horizontal Hierarchy",
-                    "hierarchy2",
-                    "hierarchy",
-                ),
-            ],
-        ),
-        (
-            "Relationship",
-            &[
-                (Self::Venn, "Basic Venn", "venn1", "relationship"),
-                (Self::Target, "Basic Target", "target1", "relationship"),
-            ],
-        ),
-        (
-            "Matrix",
-            &[(Self::Matrix, "Basic Matrix", "matrix3", "matrix")],
-        ),
-        (
-            "Pyramid",
-            &[
-                (Self::Pyramid, "Basic Pyramid", "pyramid1", "pyramid"),
-                (
-                    Self::InvertedPyramid,
-                    "Inverted Pyramid",
-                    "pyramid3",
-                    "pyramid",
-                ),
-            ],
-        ),
-    ];
-
-    pub fn all() -> impl Iterator<Item = &'static LayoutEntry> {
-        Self::ALL.iter().flat_map(|g| g.1)
-    }
-
-    pub fn entry(self) -> &'static LayoutEntry {
-        Self::all()
-            .find(|e| e.0 == self)
-            .unwrap_or(&Self::ALL[0].1[0])
-    }
-
-    pub fn name(self) -> &'static str {
-        self.entry().1
-    }
-
-    /// Whether entries below others have a shape of their own.
-    pub fn is_tree(self) -> bool {
-        matches!(
-            self,
-            Self::OrgChart | Self::Hierarchy | Self::SideHierarchy | Self::Radial
-        )
-    }
-
-    /// The most outermost entries it can show.
-    pub fn room(self) -> usize {
-        match self {
-            Self::Matrix => 4,
-            _ => usize::MAX,
-        }
-    }
+    /// Shown by layouts with places for pictures, and kept by the others.
+    #[serde(default)]
+    pub picture: Option<DiagramPicture>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -310,6 +184,10 @@ pub struct DiagramShape {
     pub room: Option<[i64; 4]>,
     /// The text starts at the top left instead of being in the middle.
     pub from_top: bool,
+    /// How far the text is turned about the middle of its room, in 60000ths of a degree. The
+    /// turn of the shape does not matter for it.
+    #[serde(default)]
+    pub text_turn: i32,
 }
 
 /// The drawing another program saved with a diagram.
@@ -367,24 +245,52 @@ impl Diagram {
             level,
             ..DiagramNode::default()
         };
-        let levels: &[u8] = match layout {
-            DiagramLayout::BlockList | DiagramLayout::Cycle => &[0, 0, 0, 0, 0],
-            DiagramLayout::ColumnList => &[0, 1, 1, 0, 1, 1, 0, 1, 1],
-            DiagramLayout::BulletList => &[0, 1, 0, 1],
-            DiagramLayout::Radial | DiagramLayout::OrgChart => &[0, 1, 1, 1, 1],
-            DiagramLayout::Hierarchy | DiagramLayout::SideHierarchy => &[0, 1, 2, 2, 1, 2],
-            DiagramLayout::Matrix => &[0, 0, 0, 0],
-            _ => &[0, 0, 0],
-        };
-        let mut nodes: Vec<DiagramNode> = levels.iter().map(|level| node(*level)).collect();
-        if layout == DiagramLayout::OrgChart {
-            nodes[1].assistant = true;
+        let nodes = layout.info().sample.bytes().map(|b| match b {
+            b'a' => DiagramNode {
+                assistant: true,
+                ..node(1)
+            },
+            level => node(level.saturating_sub(b'0')),
+        });
+        let nodes = nodes.collect();
+        Self {
+            nodes,
+            layout,
+            ..Self::default()
+        }
+    }
+
+    /// A graphic made from pictures.
+    pub fn of_pictures(layout: DiagramLayout, mut nodes: Vec<DiagramNode>) -> Self {
+        // Some layouts have one main picture, or a title, with others beside it.
+        let recipe = &layout.info().recipe;
+        if recipe.of_first {
+            let mut once = recipe
+                .titles
+                .iter()
+                .chain(&recipe.behind)
+                .chain(&recipe.over);
+            if !once.any(|part| part.what == super::layouts::What::Picture) {
+                nodes.insert(0, DiagramNode::default());
+            }
+            nodes.iter_mut().skip(1).for_each(|n| n.level = 1);
         }
         Self {
             nodes,
             layout,
             ..Self::default()
         }
+    }
+
+    /// Whether the picture of an entry can be seen in the drawing.
+    pub fn shows_picture_of(&self, n: usize, theme: &Theme) -> bool {
+        let Some(picture) = self.nodes.get(n).and_then(|node| node.picture.as_ref()) else {
+            return false;
+        };
+        let shapes = self.shapes(theme, [5_486_400, 3_200_400]);
+        shapes.iter().any(
+            |s| matches!(&s.fill, Fill::Picture { media_id, .. } if *media_id == picture.media_id),
+        )
     }
 
     /// Forgets the drawing that came with the file, as it is no longer right.
@@ -420,6 +326,46 @@ impl Diagram {
         self.set_colors(DiagramColors::default());
         self.set_style(0);
         self.reversed = false;
+    }
+
+    /// How many shapes the layout has room for, if some entries are not shown because of that.
+    pub fn too_few_places(&self) -> Option<usize> {
+        let info = self.layout.info();
+        let level = u8::from(info.recipe.of_first);
+        let shown = self.nodes.iter().filter(|n| n.level == level).count();
+        (shown > info.most).then_some(info.most)
+    }
+
+    /// The names of all pictures it shows.
+    pub fn media(&self) -> impl Iterator<Item = &str> {
+        let own = self.nodes.iter().filter_map(|n| n.picture.as_ref());
+        let own = own.map(|p| p.media_id.as_str());
+        let drawn = self.drawn.iter().flat_map(|d| &d.shapes);
+        own.chain(drawn.filter_map(|s| match &s.fill {
+            Fill::Picture { media_id, .. } => Some(media_id.as_str()),
+            _ => None,
+        }))
+    }
+
+    /// Uses the picture `new` wherever `old` was used.
+    pub fn rename_media(&mut self, old: &str, new: &str) {
+        let own = self.nodes.iter_mut().filter_map(|n| n.picture.as_mut());
+        let own = own.map(|p| &mut p.media_id);
+        let drawn = self.drawn.iter_mut().flat_map(|d| &mut d.shapes);
+        let drawn = drawn.filter_map(|s| match &mut s.fill {
+            Fill::Picture { media_id, .. } => Some(media_id),
+            _ => None,
+        });
+        for name in own.chain(drawn).filter(|n| *n == old) {
+            *name = new.to_string();
+        }
+    }
+
+    pub fn set_picture(&mut self, n: usize, picture: Option<DiagramPicture>) {
+        if let Some(node) = self.nodes.get_mut(n) {
+            node.picture = picture;
+            self.changed();
+        }
     }
 
     /// The entry after the last one below this.
@@ -539,6 +485,8 @@ impl Diagram {
     /// Takes the entries from lines of text; spaces or tabs at the start make a level.
     pub fn set_outline(&mut self, text: &str) {
         let old = std::mem::take(&mut self.nodes);
+        let written: Vec<&str> = text.split('\n').map(str::trim).collect();
+        let mut taken = vec![false; old.len()];
         let mut deepest = 0;
         for (n, line) in text.split('\n').enumerate() {
             let text = line.trim_start();
@@ -547,10 +495,21 @@ impl Diagram {
             let level = (spaces.div_ceil(4) as u8).min(deepest);
             deepest = (level + 1).min(DEEPEST);
             let before = old.get(n).filter(|o| o.level == level);
+            let text = text.trim_end();
+            // A picture stays with its words, or else in its line.
+            let same = |i: &usize| !text.is_empty() && old[*i].text == text && !taken[*i];
+            let here = Some(n).filter(|i| *i < old.len());
+            let from = here.filter(same).or_else(|| (0..old.len()).find(same));
+            let moved = |o: &DiagramNode| !o.text.is_empty() && written.contains(&o.text.trim());
+            let from = from.or(here.filter(|i| !taken[*i] && !moved(&old[*i])));
+            if let Some(i) = from {
+                taken[i] = true;
+            }
             self.nodes.push(DiagramNode {
-                text: text.trim_end().to_string(),
+                text: text.to_string(),
                 level,
                 assistant: before.is_some_and(|o| o.assistant),
+                picture: from.and_then(|i| old[i].picture.clone()),
             });
         }
         if self.nodes != old {

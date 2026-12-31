@@ -3,7 +3,10 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
+use kata_primitives::Twip;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::workbook::SheetView;
 
 /// Bytes that are copied and compared without being gone through each time.
 #[derive(Clone, Debug, Default)]
@@ -65,9 +68,12 @@ pub struct EmbeddedObject {
     pub data: Blob,
     /// Shown as a symbol with its name instead of what is in it.
     pub as_icon: bool,
-    /// The values of the first sheet of a workbook.
+    /// What shows of the chosen sheet of a workbook.
     #[serde(default)]
     pub cells: Vec<Vec<String>>,
+    /// How those look
+    #[serde(default)]
+    pub view: SheetView,
     /// The picture that came with it can be shown.
     #[serde(default)]
     pub has_picture: bool,
@@ -99,6 +105,11 @@ impl EmbeddedObject {
 
     /// Width of the columns and number of rows that are shown, in points.
     pub fn sheet_size(&self) -> (Vec<f64>, f64) {
+        if self.view.places.len() == self.cells.len() && !self.view.widths.is_empty() {
+            let points = |t: &Twip| f64::from(t.0) / 20.0;
+            let high = self.view.heights.iter().map(points).sum();
+            return (self.view.widths.iter().map(points).collect(), high);
+        }
         let wide = self.cells.iter().map(Vec::len).max().unwrap_or(0);
         let letters = |col: usize| {
             let cells = self.cells.iter().filter_map(|row| row.get(col));
@@ -129,6 +140,18 @@ pub struct SignatureLine {
     pub show_date: bool,
     /// Tells lines apart, as `{…}`.
     pub id: String,
+    /// Who signed on it. This belongs to the file and not to the text.
+    #[serde(skip)]
+    pub signed: Option<SignedLine>,
+}
+
+/// What a line shows after somebody signed on it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SignedLine {
+    pub text: String,
+    /// As `2026-12-31T10:00:00Z`
+    pub time: String,
+    pub is_valid: bool,
 }
 
 impl Default for SignatureLine {
@@ -141,6 +164,7 @@ impl Default for SignatureLine {
             allow_comments: false,
             show_date: true,
             id: String::new(),
+            signed: None,
         }
     }
 }

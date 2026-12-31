@@ -76,6 +76,9 @@ pub enum Fill {
     Picture {
         media_id: String,
         opacity: u16,
+        /// What is cut off at the left, top, right and bottom, in 100000ths of the picture.
+        #[serde(default)]
+        crop: [i32; 4],
     },
     /// A fill Kata shows as one colour, such as a pattern. The original XML is saved again.
     Other {
@@ -258,9 +261,248 @@ pub struct Effects {
     pub glow: Option<Glow>,
     pub reflection: Option<Reflection>,
     pub soft_edge: Option<Emu>,
-    /// Elements that are kept but not shown, such as bevels and other 3-D settings.
+    /// Turned in space, with depth or a bevelled edge.
+    #[serde(default)]
+    pub solid: Option<Box<Solid>>,
+    /// Elements that are kept but not shown.
     #[serde(default)]
     pub other_xml: String,
+}
+
+/// How an object looks as a thing in space (`a:scene3d` and `a:sp3d`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Solid {
+    /// The name that files have for the view, such as `isometricLeftDown`.
+    pub camera: String,
+    /// Turned about the upright axis, tipped, and turned on the page, in 60000ths of a degree.
+    pub turn: [i32; 3],
+    /// The angle that is seen, in degrees. 0 has no perspective.
+    pub view: u16,
+    pub bevel: Option<Bevel>,
+    pub depth: Emu,
+    /// Instead of the colour of the object.
+    pub depth_tone: Option<Tone>,
+    pub contour: Emu,
+    pub contour_tone: Option<Tone>,
+    /// Kept for other programs: the material, the lights and the bevel at the back.
+    #[serde(default)]
+    pub material: String,
+    #[serde(default)]
+    pub lights_xml: String,
+    #[serde(default)]
+    pub back_xml: String,
+}
+
+impl Default for Solid {
+    fn default() -> Self {
+        Self {
+            camera: "orthographicFront".into(),
+            turn: [0; 3],
+            view: 0,
+            bevel: None,
+            depth: Emu(0),
+            depth_tone: None,
+            contour: Emu(0),
+            contour_tone: None,
+            material: String::new(),
+            lights_xml: String::new(),
+            back_xml: String::new(),
+        }
+    }
+}
+
+impl Solid {
+    /// Name, name in files, the three angles in tenths of a degree, and what is seen in degrees.
+    pub const VIEWS: [(&'static str, &'static str, [i32; 3], u16); 25] = [
+        (
+            "Isometric: Left Down",
+            "isometricLeftDown",
+            [450, 353, 0],
+            0,
+        ),
+        ("Isometric: Right Up", "isometricRightUp", [3150, 353, 0], 0),
+        ("Isometric: Top Up", "isometricTopUp", [3147, 3246, 602], 0),
+        (
+            "Isometric: Bottom Down",
+            "isometricBottomDown",
+            [3147, 354, 2998],
+            0,
+        ),
+        (
+            "Off Axis 1: Left",
+            "isometricOffAxis1Left",
+            [640, 180, 0],
+            0,
+        ),
+        (
+            "Off Axis 1: Right",
+            "isometricOffAxis1Right",
+            [3340, 180, 0],
+            0,
+        ),
+        (
+            "Off Axis 1: Top",
+            "isometricOffAxis1Top",
+            [3065, 3013, 576],
+            0,
+        ),
+        (
+            "Off Axis 2: Left",
+            "isometricOffAxis2Left",
+            [260, 180, 0],
+            0,
+        ),
+        (
+            "Off Axis 2: Right",
+            "isometricOffAxis2Right",
+            [2960, 180, 0],
+            0,
+        ),
+        (
+            "Off Axis 2: Top",
+            "isometricOffAxis2Top",
+            [535, 3013, 3024],
+            0,
+        ),
+        ("Perspective: Front", "perspectiveFront", [0, 0, 0], 45),
+        ("Perspective: Left", "perspectiveLeft", [200, 0, 0], 45),
+        ("Perspective: Right", "perspectiveRight", [3400, 0, 0], 45),
+        ("Perspective: Below", "perspectiveBelow", [0, 200, 0], 45),
+        ("Perspective: Above", "perspectiveAbove", [0, 3400, 0], 45),
+        (
+            "Perspective: Relaxed Moderately",
+            "perspectiveRelaxedModerately",
+            [0, 3248, 0],
+            45,
+        ),
+        (
+            "Perspective: Relaxed",
+            "perspectiveRelaxed",
+            [0, 3096, 0],
+            45,
+        ),
+        (
+            "Perspective: Contrasting Left",
+            "perspectiveContrastingLeftFacing",
+            [439, 104, 3564],
+            45,
+        ),
+        (
+            "Perspective: Contrasting Right",
+            "perspectiveContrastingRightFacing",
+            [3161, 104, 36],
+            45,
+        ),
+        (
+            "Perspective: Heroic Extreme Left",
+            "perspectiveHeroicExtremeLeftFacing",
+            [345, 81, 3571],
+            80,
+        ),
+        (
+            "Perspective: Heroic Extreme Right",
+            "perspectiveHeroicExtremeRightFacing",
+            [3255, 81, 29],
+            80,
+        ),
+        ("Oblique: Top Left", "obliqueTopLeft", [0, 0, 0], 0),
+        ("Oblique: Top Right", "obliqueTopRight", [0, 0, 0], 0),
+        ("Oblique: Bottom Left", "obliqueBottomLeft", [0, 0, 0], 0),
+        ("Oblique: Bottom Right", "obliqueBottomRight", [0, 0, 0], 0),
+    ];
+
+    /// Uses one of the views by its name in files. Others are left as they are.
+    pub fn look_from(&mut self, camera: &str) {
+        self.camera = camera.into();
+        (self.turn, self.view) = Self::view_of(camera);
+    }
+
+    /// The usual angles of a view.
+    pub fn view_of(camera: &str) -> ([i32; 3], u16) {
+        let known = Self::VIEWS.iter().find(|v| v.1 == camera);
+        let usual = if camera.to_lowercase().contains("perspective") {
+            45
+        } else {
+            0
+        };
+        known.map_or(([0; 3], usual), |v| (v.2.map(|t| t * 6_000), v.3))
+    }
+
+    /// Whether it looks the same as without all this.
+    pub fn is_flat(&self) -> bool {
+        self.turn == [0; 3] && self.depth.0 == 0 && self.contour.0 == 0 && self.bevel.is_none()
+    }
+}
+
+/// The edge of an object that is cut or rounded.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Bevel {
+    pub kind: BevelKind,
+    pub width: Emu,
+    pub height: Emu,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BevelKind {
+    #[default]
+    Circle,
+    RelaxedInset,
+    Cross,
+    CoolSlant,
+    Angle,
+    SoftRound,
+    Convex,
+    Slope,
+    Divot,
+    Riblet,
+    HardEdge,
+    ArtDeco,
+}
+
+impl BevelKind {
+    /// Name, name in files, and the usual width and height in points.
+    pub const ALL: [(Self, &'static str, &'static str, [f64; 2]); 12] = [
+        (Self::Circle, "Round", "circle", [6.0, 6.0]),
+        (
+            Self::RelaxedInset,
+            "Relaxed Inset",
+            "relaxedInset",
+            [15.0, 3.0],
+        ),
+        (Self::Cross, "Cross", "cross", [11.0, 6.0]),
+        (Self::CoolSlant, "Cool Slant", "coolSlant", [13.0, 9.0]),
+        (Self::Angle, "Angle", "angle", [6.0, 6.0]),
+        (Self::SoftRound, "Soft Round", "softRound", [10.0, 6.0]),
+        (Self::Convex, "Convex", "convex", [15.0, 5.0]),
+        (Self::Slope, "Slope", "slope", [11.0, 3.0]),
+        (Self::Divot, "Divot", "divot", [11.0, 11.0]),
+        (Self::Riblet, "Riblet", "riblet", [22.0, 11.0]),
+        (Self::HardEdge, "Hard Edge", "hardEdge", [12.0, 12.0]),
+        (Self::ArtDeco, "Art Deco", "artDeco", [14.0, 9.0]),
+    ];
+
+    /// How high the edge is after a part `t` of its width, from the outside.
+    pub fn height(self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        let round = |t: f64| (1.0 - (1.0 - t) * (1.0 - t)).max(0.0).sqrt();
+        match self {
+            Self::Circle | Self::SoftRound => round(t),
+            Self::Convex => (t * std::f64::consts::FRAC_PI_2).sin(),
+            Self::Angle => t,
+            Self::Slope => t * t * (3.0 - 2.0 * t),
+            // Up quickly, then level, and up again
+            Self::CoolSlant => (t * 3.0).min(0.6 + t * 0.4),
+            Self::HardEdge => (t * 4.0).min(0.85 + t * 0.15),
+            Self::RelaxedInset if t < 0.5 => round(t * 2.0),
+            Self::RelaxedInset => 1.0 - (t - 0.5) * 0.7,
+            Self::Cross if t < 0.5 => t,
+            Self::Cross => 0.5 + round(t * 2.0 - 1.0) * 0.5,
+            Self::Divot if t < 0.35 => round(t / 0.35),
+            Self::Divot => 1.0 - ((t - 0.35) / 0.65 * std::f64::consts::PI).sin() * 0.6,
+            Self::Riblet => (t * std::f64::consts::PI * 2.5).sin().abs(),
+            Self::ArtDeco => ((t * 3.0).floor() + round((t * 3.0).fract())).min(3.0) / 3.0,
+        }
+    }
 }
 
 impl Effects {
@@ -476,6 +718,17 @@ pub struct PictureSource {
     pub sharpness: i16,
     pub effect: Option<ArtisticEffect>,
     pub no_background: bool,
+    /// Lines that correct what counts as background, in the order they were drawn.
+    #[serde(default)]
+    pub marks: Vec<BackgroundMark>,
+}
+
+/// A line drawn over what belongs to the background, or over what does not.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BackgroundMark {
+    pub keep: bool,
+    /// Places in the original, in ten-thousandths of its width and height.
+    pub points: Vec<[u16; 2]>,
 }
 
 impl PictureSource {
@@ -487,6 +740,7 @@ impl PictureSource {
             sharpness: 0,
             effect: None,
             no_background: false,
+            marks: Vec::new(),
         }
     }
 
@@ -497,6 +751,7 @@ impl PictureSource {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Files have the number of an effect: new ones come last.
 pub enum ArtisticEffect {
     PencilSketch,
     LineDrawing,
@@ -511,20 +766,38 @@ pub enum ArtisticEffect {
     Cutout,
     Photocopy,
     GlowEdges,
+    Marker,
+    PencilGrayscale,
+    PaintBrush,
+    GlowDiffused,
+    Cement,
+    Texturizer,
+    CrisscrossEtching,
+    PastelsSmooth,
+    PlasticWrap,
 }
 
 impl ArtisticEffect {
-    pub const ALL: [(Self, &'static str); 13] = [
+    pub const ALL: [(Self, &'static str); 22] = [
+        (Self::Marker, "Marker"),
+        (Self::PencilGrayscale, "Pencil Grayscale"),
         (Self::PencilSketch, "Pencil Sketch"),
         (Self::LineDrawing, "Line Drawing"),
         (Self::Chalkboard, "Chalk Sketch"),
         (Self::PaintStrokes, "Paint Strokes"),
-        (Self::Watercolor, "Watercolor Sponge"),
+        (Self::PaintBrush, "Paint Brush"),
+        (Self::GlowDiffused, "Glow Diffused"),
         (Self::Blur, "Blur"),
         (Self::LightScreen, "Light Screen"),
-        (Self::Mosaic, "Mosaic Bubbles"),
+        (Self::Watercolor, "Watercolor Sponge"),
         (Self::FilmGrain, "Film Grain"),
+        (Self::Mosaic, "Mosaic Bubbles"),
         (Self::Glass, "Glass"),
+        (Self::Cement, "Cement"),
+        (Self::Texturizer, "Texturizer"),
+        (Self::CrisscrossEtching, "Crisscross Etching"),
+        (Self::PastelsSmooth, "Pastels Smooth"),
+        (Self::PlasticWrap, "Plastic Wrap"),
         (Self::Cutout, "Cutout"),
         (Self::Photocopy, "Photocopy"),
         (Self::GlowEdges, "Glow Edges"),
@@ -544,6 +817,24 @@ pub struct PictureFormat {
 }
 
 impl PictureFormat {
+    /// Pictures it needs besides the one that is shown.
+    pub fn other_media(&self) -> impl Iterator<Item = &str> {
+        let source = self.look.source.iter().map(|s| s.media_id.as_str());
+        source.chain(self.graphic.iter().flat_map(|g| g.media()))
+    }
+
+    /// Uses the picture `new` wherever `old` was used.
+    pub fn rename_media(&mut self, old: &str, new: &str) {
+        if let Some(source) = &mut self.look.source
+            && source.media_id == old
+        {
+            source.media_id = new.to_string();
+        }
+        if let Some(graphic) = &mut self.graphic {
+            graphic.rename_media(old, new);
+        }
+    }
+
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
     }

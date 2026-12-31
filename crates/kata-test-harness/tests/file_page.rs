@@ -5,8 +5,8 @@ use std::path::Path;
 use kata_model::{DocPos, Document, InlineKind, Numerals, Selection};
 use kata_ui::widgets::{BackstageSection, WidgetAction, build_word_ui_frame};
 use kata_ui::{
-    AppController, FormAction, FormKind as F, LostRequest, LostWork, Modifiers, UiEvent, UiKey,
-    WordCommand as C,
+    AppController, FormAction, FormKind as F, LostRequest, LostWork, Modifiers, Prompt, UiEvent,
+    UiKey, WordCommand as C,
 };
 
 fn blank(lines: &[&str]) -> AppController {
@@ -407,6 +407,43 @@ fn a_better_word() {
     fill(&mut c, "word", "xyzzy");
     form(&mut c, FormAction::Press("look"));
     assert!(c.form.as_ref().unwrap().error.is_some());
+}
+
+#[test]
+fn the_thesaurus_finds_a_word_while_it_is_typed() {
+    let mut c = blank(&[""]);
+    run(&mut c, C::Form(F::Thesaurus));
+    let error = |c: &AppController| c.form.as_ref().unwrap().error.clone();
+    assert!(error(&c).is_some_and(|e| e.starts_with("Type a word")));
+    fill(&mut c, "word", "computer");
+    let first = |c: &AppController| {
+        c.form
+            .as_ref()
+            .unwrap()
+            .chosen_text("words")
+            .map(str::to_owned)
+    };
+    assert!(first(&c).is_some(), "{:?}", error(&c));
+    assert_eq!(error(&c), None);
+    // Enter after typing does not put another word into the text.
+    key(&mut c, UiKey::Enter, Modifiers::default());
+    assert!(c.form.is_some());
+    assert_eq!(texts(&c.doc), [""]);
+    form(&mut c, FormAction::Choose("words", 0));
+    let word = first(&c).unwrap();
+    ok(&mut c);
+    assert_eq!(texts(&c.doc), [word]);
+}
+
+#[test]
+fn the_thesaurus_says_that_it_uses_english() {
+    let mut c = blank(&["computer"]);
+    select(&mut c, 0, 0, 8);
+    c.answer_word_prompt(Prompt::Language, "id-ID");
+    run(&mut c, C::Form(F::Thesaurus));
+    let form = c.form.as_ref().unwrap();
+    assert!(form.chosen_text("words").is_some());
+    assert!(form.error.as_ref().is_some_and(|e| e.contains("id-ID")));
 }
 
 #[test]

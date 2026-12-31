@@ -188,3 +188,61 @@ fn damaged_files_never_crash() {
     }
     assert!(import_pdf_bytes(b"%PDF-1.7", None).is_err());
 }
+
+/// Paragraphs with several lines and tables whose rows have one line, on many pages.
+fn long_report(parts: usize) -> Document {
+    let words =
+        "The quick brown fox jumps over the lazy dog while the committee reads the report. ";
+    let mut doc = Document::new_empty();
+    let ops = (0..parts * 10).map(|n| {
+        let id = doc.alloc_node_id();
+        let text = format!("Paragraph {n}: {}", words.repeat(1 + n % 5));
+        DocOp::InsertParagraph {
+            section_idx: 0,
+            block_idx: n,
+            paragraph: Paragraph::with_text(id, text.trim(), ParagraphProps::default()),
+        }
+    });
+    let ops: Vec<DocOp> = ops.collect();
+    doc.apply(Transaction::new("Build", ops)).unwrap();
+    for n in (0..parts).rev() {
+        let table = doc
+            .insert_table_grid(0, n * 10 + 5, 12, 5, Vec::new())
+            .unwrap();
+        let cells = doc.tables[&table].rows.iter().flat_map(|r| &r.cells);
+        let first = cells.filter_map(|c| match c.blocks.first() {
+            Some(Block::Paragraph(id)) => Some(*id),
+            _ => None,
+        });
+        for (i, id) in first.collect::<Vec<_>>().into_iter().enumerate() {
+            let new = Paragraph::with_text(id, format!("Cell {i}"), ParagraphProps::default());
+            doc.paragraphs.insert(id, new);
+        }
+    }
+    doc
+}
+
+fn there_and_back(doc: &Document) -> (LayoutSnapshot, Document) {
+    let engine = LayoutEngine::deterministic();
+    let before = layout(doc);
+    let pdf = export_pdf_bytes(doc, &before, engine.fonts()).expect("PDF");
+    (before, import_pdf_bytes(&pdf, None).expect("opens").doc)
+}
+
+#[test]
+fn rows_with_one_line_keep_their_height() {
+    let (before, doc) = there_and_back(&long_report(1));
+    let height = |l: &LayoutSnapshot| -> i32 {
+        let tables = l.pages.iter().flat_map(|p| &p.tables);
+        tables.map(|t| t.height.0).sum()
+    };
+    let (before, after) = (height(&before), height(&layout(&doc)));
+    assert!((before - after).abs() < 60, "{before} became {after}");
+}
+
+#[test]
+fn a_long_document_keeps_its_pages() {
+    let (before, doc) = there_and_back(&long_report(40));
+    assert!(before.pages.len() > 40);
+    assert_eq!(layout(&doc).pages.len(), before.pages.len());
+}

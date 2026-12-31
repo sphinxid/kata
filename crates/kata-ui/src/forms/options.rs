@@ -398,7 +398,7 @@ impl AppController {
         f.button("group", "New Group", 3);
         f.button("show", "Show/Hide Tab", 3);
         f.button("reset", "Reset All", 3);
-        f.note("Commands go into groups of your own tabs.");
+        f.note("Commands go into your own groups. On the usual tabs these come after the others.");
         Self::sync_ribbon(&mut f, Some(Row::Tab(0)));
         f.set_options("commands", titles(""), Some(0));
         f
@@ -417,7 +417,7 @@ impl AppController {
         let row = rows[place].0;
         let own = |t: usize| tabs[t].own;
         let (name, renames, removes, adds) = match row {
-            Row::Tab(t) => (tabs[t].name.clone(), own(t), own(t), own(t)),
+            Row::Tab(t) => (tabs[t].name.clone(), own(t), own(t), true),
             Row::Group(t, g) => (tabs[t].groups[g].name.clone(), true, true, true),
             Row::Command(..) => (String::new(), false, true, true),
         };

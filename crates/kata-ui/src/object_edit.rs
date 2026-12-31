@@ -4,6 +4,7 @@
 //! is put back and the result committed as one transaction, giving a single Undo step.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use kata_model::{
     AnchorRelH, AnchorRelV, DocOp, DocPos, Document, FloatContent, FloatingObject, Graphic, Holder,
@@ -285,6 +286,7 @@ impl AppController {
         self.selected_float = None;
         self.also_selected.clear();
         self.cropping = false;
+        self.background = None;
         self.pending_run_props = None;
         self.leave_text_of_other_objects();
         self.leave_picture_tab();
@@ -294,6 +296,7 @@ impl AppController {
         if matches!(
             self.active_tab,
             RibbonTab::PictureFormat
+                | RibbonTab::BackgroundRemoval
                 | RibbonTab::ShapeFormat
                 | RibbonTab::ChartDesign
                 | RibbonTab::SmartArtDesign
@@ -512,13 +515,19 @@ impl AppController {
         &self,
         page: &kata_layout::LayoutPage,
     ) -> Vec<(ObjectRef, RectTwip, ObjectTransform)> {
-        let inline = page.editable_lines().flat_map(|pl| {
+        let own = page.editable_lines().map(|l| (l, None));
+        let vertical = page.vertical_text().into_iter();
+        let vertical = vertical.flat_map(|t| t.lines.iter().map(move |l| (l, Some(t))));
+        let inline = own.chain(vertical).flat_map(|(pl, text)| {
             pl.line.images.iter().map(move |img| {
                 let object = ObjectRef::Inline {
                     para: pl.line.para_id,
                     offset: img.byte_start,
                 };
-                (object, pl.image_frame(img), img.transform)
+                let frame = pl.image_frame(img);
+                let (frame, transform) =
+                    text.map_or((frame, img.transform), |t| t.turned(frame, img.transform));
+                (object, frame, transform)
             })
         });
         let floats = page.floats.iter().filter_map(|pf| {
@@ -600,7 +609,7 @@ impl AppController {
             .pages
             .iter()
             .filter(|page| page.floats.iter().any(|f| f.float_id == id))
-            .flat_map(kata_layout::LayoutPage::editable_lines)
+            .flat_map(|page| page.editable_lines())
             .any(|pl| {
                 let left = pl.x + pl.line.x_start;
                 (left.0..=left.0 + pl.line.content_width.0).contains(&tx.0)
@@ -1296,7 +1305,10 @@ impl AppController {
                 .page_objects(page)
                 .into_iter()
                 .find(|(o, ..)| *o == object)?;
-            let top = page.lines.iter().find(|l| l.line.para_id == para)?.y;
+            let mut lines = page.all_lines();
+            let (line, text) = lines.find(|(l, _)| l.line.para_id == para)?;
+            let start = RectTwip::new(line.x, line.y, Twip::ZERO, Twip::ZERO);
+            let top = text.map_or(start, |t| t.to_page(start)).y;
             Some((frame.x - page.body_rect.x, frame.y - top))
         });
         let (Some((x_offset, y_offset)), Some(parts), Some(state)) = (
@@ -1438,11 +1450,11 @@ impl AppController {
             }
             return;
         };
-        let media: BTreeMap<_, _> = self
+        let media: kata_model::Files = self
             .doc
             .media
-            .get_key_value(&parts.media_id)
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .shared(&parts.media_id)
+            .map(|bytes| (parts.media_id.clone(), Arc::clone(bytes)))
             .into_iter()
             .collect();
         let item = parts.inline(&state);
@@ -1461,11 +1473,11 @@ impl AppController {
             .layout
             .pages
             .iter()
-            .find(|p| p.editable_lines().any(|l| l.line.para_id == para))
+            .find(|p| p.own_lines().any(|l| l.line.para_id == para))
             .or_else(|| self.layout.pages.first());
         let Some(page) = page else { return 1.0 };
         let max_w = page
-            .editable_lines()
+            .own_lines()
             .find(|l| l.line.para_id == para)
             .map_or(page.body_rect.width, |l| l.line.width);
         let (w, h) = state.transform.bounds(state.width, state.height);

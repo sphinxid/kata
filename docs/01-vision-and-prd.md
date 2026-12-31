@@ -8,7 +8,7 @@ Kata is a free word processor for the desktop that people can use in place of Mi
 2. **Real pages.** The screen, the printer and the PDF get their pages from the same layout.
 3. **Careful with Word files.** What Kata does not know in a `.docx` file is kept and saved again.
 4. **Private.** No account, no data about its use. Kata only goes online to fetch a font for a script
-   that no installed font has.
+   that no installed font has, and to send the e-mail of a mail merge.
 5. **Tested.** Each part has automatic tests, and each fixed bug gets one.
 
 ## Who it is for
@@ -23,19 +23,19 @@ Kata is a free word processor for the desktop that people can use in place of Mi
 
 ## What it has
 
-The [comparison with Word](10-word-parity-check.md) lists 529 features: 498 are there, 16 partly, 15
+The [comparison with Word](10-word-parity-check.md) lists 529 features: 513 are there, one partly, 15
 not. In short:
 
 | Area | In Kata | Not, or not fully |
 |---|---|---|
 | Text and paragraphs | All 17 underlines of Word, text and paragraph colors and borders, WordArt effects, tabs with leaders, lists with levels, drop caps, hyphenation, styles, themes, kerning, ligatures, number forms | |
-| Languages | Right-to-left text, scripts whose letters join or change (Arabic, Devanagari, Thai and others), Chinese, Japanese, Korean, input methods | Vertical lines only in table cells |
+| Languages | Right-to-left text, scripts whose letters join or change (Arabic, Devanagari, Thai and others), Chinese, Japanese, Korean, input methods, vertical pages, the line rules for Asian text | |
 | Pages | Sections, columns with balancing, headers and footers, notes, borders, watermarks, line numbers | |
 | Tables | Merged, split and nested cells, styles, repeated header rows, rows across pages, AutoFit, formulas, sorting, floating tables | |
-| Objects | Pictures, shapes, text boxes, charts, SmartArt, ink, equations, embedded files | 3D models, online pictures and videos; some chart kinds are kept but not shown |
+| Objects | Pictures, shapes, icons, text boxes, charts, SmartArt, ink, equations, Excel sheets, embedded files | 3D models, online pictures and videos, maps |
 | References | Contents, captions, cross-references, index, citations, table of authorities | |
-| Mail merge | Letters, envelopes, labels, directory, rules, preview | E-mail messages |
-| Review | Tracked changes, comments, compare, combine, spelling, grammar rules, thesaurus, protection | Translation |
+| Mail merge | Letters, e-mail, envelopes, labels, directory, rules, preview | |
+| Review | Tracked changes, comments, compare, combine, spelling, grammar rules, thesaurus, protection, signatures | Translation |
 | Files | See the table in the [README](../README.md#files) | |
 | Automation | Command line, `kata-mcp` | Macros are kept but never run |
 
@@ -55,7 +55,7 @@ shared computers, so their limits are loose.
 
 ## Not planned
 
-- **Writing `.doc` files** (Word 97 to 2003). Kata reads their text.
+- **Writing `.doc` files** (Word 97 to 2003). Kata opens them and saves them as `.docx`.
 - **Running VBA macros.** They stay in the file.
 - **Accounts and tracking.** Never.
 - **Working on one document with several people** needs a server; it is not planned for 1.0.

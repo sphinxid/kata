@@ -29,6 +29,8 @@ pub enum FilePanelMode {
     ControlPicture,
     /// A picture to fill a shape with.
     ShapeFill,
+    /// A picture for an entry of a `SmartArt` graphic.
+    DiagramPicture,
     /// The picture of the watermark dialog.
     WatermarkPicture,
     /// A document whose styles are taken over.
@@ -38,6 +40,11 @@ pub enum FilePanelMode {
     /// An embedded file as one of its own.
     SaveObject,
     SaveTemplate,
+    /// Colours and fonts for the document.
+    LoadTheme,
+    /// To sign with
+    Certificate,
+    SaveTheme,
     /// The pages as pictures.
     ExportImages,
 }
@@ -97,6 +104,20 @@ const DATA: &[FileType] = &[
 const LISTS: &[FileType] = &[("csv", "Comma-Separated Values (*.csv)")];
 const TEMPLATES: &[FileType] = &[("dotx", "Word Template (*.dotx)")];
 const PAGE_IMAGES: &[FileType] = &[("png", "PNG (*.png)"), ("jpg", "JPEG (*.jpg)")];
+const THEMES: &[FileType] = &[
+    ("all", "Themes and Documents"),
+    ("thmx", "Office Theme (*.thmx)"),
+    ("docx", "Word Document (*.docx)"),
+    ("dotx", "Word Template (*.dotx)"),
+    ("pptx", "PowerPoint Presentation (*.pptx)"),
+];
+const THEME_FILES: &[FileType] = &[("thmx", "Office Theme (*.thmx)")];
+const CERTIFICATES: &[FileType] = &[
+    ("all", "Certificates with a Key"),
+    ("pfx", "Personal Information Exchange (*.pfx)"),
+    ("p12", "PKCS #12 (*.p12)"),
+    ("pem", "PEM (*.pem)"),
+];
 const PDF: &[FileType] = &[("pdf", "PDF (*.pdf)")];
 
 impl FilePanelMode {
@@ -107,6 +128,7 @@ impl FilePanelMode {
             Self::SaveDocument
                 | Self::ExportPdf
                 | Self::SaveTemplate
+                | Self::SaveTheme
                 | Self::ExportImages
                 | Self::SaveMailData
                 | Self::SaveObject
@@ -119,8 +141,11 @@ impl FilePanelMode {
             Self::SaveDocument => "Save As",
             Self::ExportPdf => "Export to PDF",
             Self::SaveTemplate => "Save as Template",
+            Self::Certificate => "Open Certificate File",
+            Self::LoadTheme => "Choose Theme or Themed Document",
+            Self::SaveTheme => "Save Current Theme",
             Self::ExportImages => "Export Pages as Pictures",
-            Self::InsertPicture | Self::ControlPicture => "Insert Picture",
+            Self::InsertPicture | Self::ControlPicture | Self::DiagramPicture => "Insert Picture",
             Self::InsertText => "Insert Text from File",
             Self::InsertObject => "Insert Object",
             Self::SaveObject => "Save Object As",
@@ -136,10 +161,16 @@ impl FilePanelMode {
 
     fn confirm_label(self) -> &'static str {
         match self {
-            Self::OpenDocument | Self::LoadMailData | Self::ImportStyles => "Open",
-            Self::SaveDocument | Self::SaveTemplate | Self::SaveMailData | Self::SaveObject => {
-                "Save"
-            }
+            Self::OpenDocument
+            | Self::LoadMailData
+            | Self::ImportStyles
+            | Self::Certificate
+            | Self::LoadTheme => "Open",
+            Self::SaveTheme
+            | Self::SaveDocument
+            | Self::SaveTemplate
+            | Self::SaveMailData
+            | Self::SaveObject => "Save",
             Self::ExportPdf | Self::ExportImages => "Export",
             Self::InsertPicture
             | Self::InsertText
@@ -147,6 +178,7 @@ impl FilePanelMode {
             | Self::ChangePicture
             | Self::ControlPicture
             | Self::ShapeFill
+            | Self::DiagramPicture
             | Self::WatermarkPicture => "Insert",
             Self::Compare => "Select",
         }
@@ -158,11 +190,15 @@ impl FilePanelMode {
             Self::SaveDocument => SAVE_TYPES,
             Self::ExportPdf => PDF,
             Self::SaveTemplate => TEMPLATES,
+            Self::LoadTheme => THEMES,
+            Self::Certificate => CERTIFICATES,
+            Self::SaveTheme => THEME_FILES,
             Self::ExportImages => PAGE_IMAGES,
             Self::InsertPicture
             | Self::ChangePicture
             | Self::ControlPicture
             | Self::ShapeFill
+            | Self::DiagramPicture
             | Self::WatermarkPicture => PICTURES,
             Self::InsertObject => OBJECTS,
             Self::SaveObject => ANYTHING,
@@ -186,7 +222,7 @@ fn main_extension(ext: &str) -> &str {
 
 fn kind_name(ext: &str) -> String {
     let main = main_extension(ext);
-    let known = [DOCUMENTS, SAVE_TYPES, PICTURES, DATA].concat();
+    let known = [DOCUMENTS, SAVE_TYPES, PICTURES, DATA, THEMES, CERTIFICATES].concat();
     match known.iter().find(|(e, _)| *e == main && *e != "all") {
         Some((_, name)) => name.split(" (").next().unwrap_or(name).to_string(),
         None => format!("{} File", ext.to_uppercase()),

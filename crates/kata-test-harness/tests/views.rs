@@ -432,7 +432,7 @@ fn a_dark_page_is_dark_only_on_the_screen() {
         &mut ctrl,
         WidgetAction::SetTheme(kata_ui::UiTheme::DarkPage),
     );
-    let dark = |page: &kata_layout::LayoutPage| matches!(&page.display_list.commands[0], DrawCommand::FillRect { color, .. } if color.r < 60);
+    let dark = |page: &std::sync::Arc<kata_layout::LayoutPage>| matches!(&page.display_list.commands[0], DrawCommand::FillRect { color, .. } if color.r < 60);
     assert!(dark(&ctrl.layout.pages[0]));
     type_text(&mut ctrl, "more");
     assert!(ctrl.layout.pages.iter().all(dark));

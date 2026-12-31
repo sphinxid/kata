@@ -380,36 +380,7 @@ impl AppController {
                     InlineModalKind::Word(_) => {}
                 }
             }
-            WidgetAction::ApplyDesignTheme(name) => {
-                let mut theme = self.doc.theme.clone();
-                match name {
-                    "Office" => {
-                        theme.colors.accent1 = Color::rgb(0x18, 0x5A, 0xBD);
-                        theme.fonts.major_latin = "Liberation Sans".into();
-                        theme.fonts.minor_latin = "Liberation Sans".into();
-                    }
-                    "Classic" => {
-                        theme.colors.accent1 = Color::rgb(0x2F, 0x54, 0x96);
-                        theme.fonts.major_latin = "Liberation Serif".into();
-                        theme.fonts.minor_latin = "Liberation Serif".into();
-                    }
-                    "Slate" => {
-                        theme.colors.accent1 = Color::rgb(0x33, 0x4E, 0x68);
-                        theme.fonts.major_latin = "Liberation Sans".into();
-                        theme.fonts.minor_latin = "Liberation Serif".into();
-                    }
-                    _ => {
-                        theme.colors.accent1 = Color::rgb(0x8C, 0x3B, 0x2B);
-                        theme.fonts.major_latin = "Liberation Serif".into();
-                        theme.fonts.minor_latin = "Liberation Sans".into();
-                    }
-                }
-                self.commit_tx(Transaction::new(
-                    "Apply Design Theme",
-                    vec![DocOp::SetTheme { theme }],
-                ));
-                self.status_message = Some(format!("Applied {name} theme"));
-            }
+            WidgetAction::ApplyDesignTheme(name) => self.use_ready_theme(name),
             WidgetAction::SetWatermark(wm) => {
                 self.edit_all_sections("Set Watermark", |props| {
                     props.watermark.clone_from(&wm);
@@ -919,12 +890,13 @@ impl AppController {
             // GROUP 2: GO TO, TABS, BOOKMARK, SYMBOL, MODIFY STYLE, WATERMARK, SAVE CHANGES
             // =========================================================================
             WidgetAction::GoToSubmitPage => {
-                if let Ok(page_num) = self.dialog_text_input.trim().parse::<usize>()
-                    && page_num >= 1
-                    && let Some(page) = self.print_pages().pages.get(page_num - 1)
-                    && let Some(first_line) = page.lines.first()
-                {
-                    self.doc.selection = Selection::caret(DocPos::body(first_line.line.para_id, 0));
+                let number = self.dialog_text_input.trim().parse::<usize>().ok();
+                let first = number.filter(|n| *n > 0).and_then(|n| {
+                    let page = self.print_pages().pages.get(n - 1)?;
+                    page.own_lines().next().map(|l| l.line.para_id)
+                });
+                if let (Some(page_num), Some(first)) = (number, first) {
+                    self.doc.selection = Selection::caret(DocPos::body(first, 0));
                     self.modal_dialog = None;
                     self.ensure_caret_visible();
                     self.status_message = Some(format!("Jumped to Page {page_num}"));
@@ -1204,7 +1176,7 @@ impl AppController {
             self.doc.selection.head.paragraph,
             self.doc.selection.head.byte_offset,
         ));
-        self.spell_issues = self.spell_checker.check_document_fast(&self.doc, caret);
+        self.spell_issues = self.known_text.check(&self.spell_checker, &self.doc, caret);
     }
 
     pub(crate) fn toggle_list_by_id(&mut self, num_id: u32) {
@@ -1229,6 +1201,14 @@ impl AppController {
     }
 
     pub fn request_close_window(&mut self) -> bool {
+        if self.is_sending() {
+            self.report_problem(
+                "Messages are still being sent. Wait for them, or choose Mailings > Finish & Merge > \
+                 Stop Sending first."
+                    .into(),
+            );
+            return false;
+        }
         if self.dirty_since_save {
             self.ask_to_save(PendingConfirmAction::CloseWindow);
             false

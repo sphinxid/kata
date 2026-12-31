@@ -11,7 +11,7 @@ use kata_render::UiDrawCmd;
 use crate::controller::{AppController, Modifiers, UiKey};
 use crate::forms::{FormData, FormKind};
 use crate::grid::{CELL, Grid, LINE, Pressed, draw_lines};
-use crate::object_geometry::parse_length;
+use crate::object_geometry::read_length;
 use crate::paint::{Choice, Paint, TEXT};
 use crate::popups::{PopupList, draw_scroll_mark};
 use crate::text_field::{FieldId, TextField};
@@ -56,6 +56,8 @@ pub enum FormAction {
     Tick(Key, Option<usize>),
     /// A click on the name of a column.
     Head(Key, usize),
+    /// A click on the number of a row.
+    Row(Key, usize),
     /// Shows other columns of a table.
     Across(Key, i32),
     Ok,
@@ -181,7 +183,7 @@ impl Unit {
                     Some(rest) => (-1.0, rest),
                     None => (1.0, text.as_str()),
                 };
-                parse_length(rest).map(|v| sign * f64::from(v.0))
+                read_length(rest).map(|v| sign * v)
             }
             Self::Percent => plain(text.trim_end_matches('%')),
             Self::Degrees => plain(text.trim_end_matches('°')),
@@ -675,15 +677,30 @@ impl Form {
 
     /// Places of the fields of the open tab, from the top left corner of the content.
     fn places(&self) -> (Vec<(usize, UiRect)>, f32) {
+        self.places_on(self.tab)
+    }
+
+    fn places_on(&self, tab: usize) -> (Vec<(usize, UiRect)>, f32) {
         let room = self.width - 36.0;
         let column = (room + GAP) / 12.0;
         let (mut x, mut y, mut high) = (0_u8, 0.0, 0.0_f32);
-        let mut out = Vec::new();
+        let mut out: Vec<(usize, UiRect)> = Vec::new();
+        let mut line = 0;
+        // Buttons stand beside fields, not beside the labels above those.
+        let align = |line: &mut [(usize, UiRect)], high: f32| {
+            for (n, r) in line {
+                if matches!(self.parts[*n].input, Input::Button) && high == ROW + 17.0 {
+                    r.y += high - r.h;
+                }
+            }
+        };
         for (n, part) in self.parts.iter().enumerate() {
-            if part.tab != self.tab {
+            if part.tab != tab {
                 continue;
             }
             if x + part.span > 12 {
+                align(&mut out[line..], high);
+                line = out.len();
                 y += high + GAP;
                 (x, high) = (0, 0.0);
             }
@@ -693,6 +710,7 @@ impl Form {
             x += part.span;
             high = high.max(part.height(w));
         }
+        align(&mut out[line..], high);
         (out, y + high)
     }
 
@@ -715,15 +733,9 @@ impl Form {
     /// The window, the part of it with the fields, and how far that can scroll.
     fn frame(&self, view: (f32, f32)) -> (UiRect, UiRect, f32) {
         // All tabs are as high as the highest one.
-        let mut probe = Self {
-            parts: self.parts.clone(),
-            tabs: self.tabs.clone(),
-            ..Self::new(self.kind, "", self.width)
-        };
         let mut content = 0.0_f32;
         for tab in 0..self.tabs.len().max(1) {
-            probe.tab = tab;
-            content = content.max(probe.places().1);
+            content = content.max(self.places_on(tab).1);
         }
         let head = TOP + if self.tabs.is_empty() { 0.0 } else { TABS };
         let error = if self.error.is_some() { 20.0 } else { 0.0 };
@@ -1142,10 +1154,14 @@ impl AppController {
     }
 
     pub(crate) fn form_action(&mut self, action: FormAction) {
+        if self.click_in_sheet(&action) {
+            return;
+        }
         let Some(form) = &mut self.form else {
             return;
         };
         match action {
+            FormAction::Row(key, _) => form.focus = Some(key),
             FormAction::Tab(tab) => {
                 form.tab = tab.min(form.tabs.len().saturating_sub(1));
                 form.scroll = 0.0;
@@ -1280,7 +1296,7 @@ impl AppController {
         if self.catch_shortcut(key, mods) {
             return;
         }
-        if self.key_in_outline(key, mods) {
+        if self.key_in_outline(key, mods) || self.key_in_formula(key, mods) {
             return;
         }
         let view = self.form_view();
@@ -1291,7 +1307,10 @@ impl AppController {
         let input = form.part(focus).map(|p| p.input.clone());
         if let Some(grid) = form.grid_mut(focus) {
             match grid.press(key, mods) {
-                Pressed::Moved => return,
+                Pressed::Moved => {
+                    self.sheet_cell_changed();
+                    return;
+                }
                 Pressed::Typed => {
                     self.form_typed(focus);
                     return;
@@ -1410,6 +1429,28 @@ impl AppController {
         let (view, at) = (self.form_view(), self.hover_pos);
         if let Some(form) = &mut self.form {
             form.wheel(view, at, steps);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unit;
+
+    #[test]
+    fn every_number_can_be_read_as_it_is_shown() {
+        for unit in [
+            Unit::Inches,
+            Unit::Points,
+            Unit::Percent,
+            Unit::Degrees,
+            Unit::Count,
+        ] {
+            for value in [0.0, 20.0, -20.0, 1440.0, 5.0] {
+                let read = unit.read(&unit.show(value)).expect("can be read");
+                // Inches have two digits after the point.
+                assert!((read - value).abs() < 7.3, "{unit:?} {value} {read}");
+            }
         }
     }
 }

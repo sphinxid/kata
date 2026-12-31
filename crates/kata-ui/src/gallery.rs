@@ -7,8 +7,9 @@ use kata_layout::word_art::WARPS;
 use kata_layout::{DrawCommand, Paint as PagePaint, PathOp, PathStroke};
 use kata_model::graphic::{Ink, InkPen, InkPoint, InkStroke, PenTip};
 use kata_model::shape::{
-    ArrowHead, ArtisticEffect, Dash, Effects, Fill, Geometry, Glow, Gradient, GradientKind,
-    GradientStop, Line, PictureFormat, Recolor, Reflection, Shadow, Shape, Tone,
+    ArrowHead, ArtisticEffect, BevelKind, Dash, Effects, Fill, Geometry, Glow, Gradient,
+    GradientKind, GradientStop, Line, PictureFormat, Recolor, Reflection, Shadow, Shape, Solid,
+    Tone,
 };
 use kata_model::typography as names;
 use kata_model::{ColorValue, ImageCrop, TextEffects, ThemeColorSlot};
@@ -71,6 +72,7 @@ pub enum Gallery {
     Multilevel,
     Styles,
     StyleSets,
+    Themes,
     ThemeColors,
     ThemeFonts,
     Spacing,
@@ -136,6 +138,8 @@ pub enum Gallery {
     DiagramLayouts,
     DiagramColors,
     DiagramStyles,
+    /// Turns pictures into `SmartArt`.
+    PictureLayouts,
 }
 
 /// A line of text in a look of its own.
@@ -1210,6 +1214,79 @@ fn line_sections(change: &dyn Fn(LineChange) -> Change, arrows: bool) -> Vec<Sec
 }
 
 /// Shadows, reflections, glows and soft edges, each shown on a square or a letter.
+/// Bevels, views and depths.
+fn solid_sections(ctrl: &AppController, change: &dyn Fn(EffectChange) -> Change) -> Vec<Section> {
+    let cell = (56.0, 50.0);
+    let look = |effect: &EffectChange, edge: f32| {
+        let mut effects = Effects::default();
+        effect.apply(&mut effects);
+        let shape = Shape {
+            fill: Fill::Solid(Tone::theme(ThemeColorSlot::Accent1)),
+            line: None,
+            effects,
+            ..Shape::default()
+        };
+        Look::Drawing(shape_commands(&ctrl.doc, &shape, frame(cell, edge)))
+    };
+    let section = |title, items: Vec<(String, EffectChange)>, edge: f32| Section {
+        title,
+        cell,
+        per_row: 6,
+        items: items
+            .into_iter()
+            .map(|(name, effect)| {
+                let look = look(&effect, edge);
+                item(name, look, change(effect))
+            })
+            .collect(),
+    };
+    let none = |name: &str, effect| (name.to_string(), effect);
+    let mut bevels = vec![none("No Bevel", EffectChange::Bevel(None))];
+    bevels.extend(BevelKind::ALL.iter().map(|(kind, name, ..)| {
+        let effect = EffectChange::Bevel(Some(*kind));
+        (format!("Bevel: {name}"), effect)
+    }));
+    let mut views = vec![none("No Rotation", EffectChange::Rotation(None))];
+    views.extend(Solid::VIEWS.iter().map(|(name, camera, ..)| {
+        let effect = EffectChange::Rotation(Some(camera));
+        ((*name).to_string(), effect)
+    }));
+    let mut views = section("3-D Rotation", views, 12.0);
+    let oblique = views
+        .items
+        .iter_mut()
+        .zip(std::iter::once("").chain(Solid::VIEWS.map(|v| v.1)));
+    for (item, camera) in oblique.filter(|(_, camera)| camera.starts_with("oblique")) {
+        // It shows with depth only.
+        let mut solid = Solid {
+            depth: points(12.0),
+            ..Solid::default()
+        };
+        solid.look_from(camera);
+        item.look = look(&EffectChange::Solid(Some(Box::new(solid))), 12.0);
+    }
+    let mut depths = vec![none("No Depth", EffectChange::Depth(Emu(0)))];
+    depths.extend([6.0_f64, 12.0, 24.0, 36.0, 72.0].into_iter().map(|depth| {
+        let effect = EffectChange::Depth(points(depth));
+        (format!("Depth: {depth} Point"), effect)
+    }));
+    let mut depths = section("Depth", depths, 14.0);
+    // Depth cannot be seen from the front.
+    for (item, depth) in depths
+        .items
+        .iter_mut()
+        .zip([0.0, 2.0, 4.0, 8.0, 12.0, 18.0])
+    {
+        let mut solid = Solid {
+            depth: points(depth),
+            ..Solid::default()
+        };
+        solid.look_from("isometricOffAxis1Right");
+        item.look = look(&EffectChange::Solid(Some(Box::new(solid))), 14.0);
+    }
+    vec![section("Bevel", bevels, 8.0), views, depths]
+}
+
 fn effect_sections(
     ctrl: &AppController,
     change: &dyn Fn(EffectChange) -> Change,
@@ -1324,6 +1401,7 @@ fn effect_sections(
             soft.collect(),
             EffectChange::SoftEdge(None),
         ));
+        out.extend(solid_sections(ctrl, change));
     }
     out
 }
@@ -1358,6 +1436,7 @@ fn picture_look(
     let crop: ImageCrop = picture.crop;
     Look::Drawing(picture_commands(
         (&ctrl.doc.theme, ctrl.layout_engine.fonts()),
+        &ctrl.doc.media,
         &picture.media_id,
         rect,
         crop,
@@ -1480,7 +1559,7 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
         },
         Gallery::Icons => {
             let cell = (44.0, 40.0);
-            let sections = crate::icons::GROUPS.iter().map(|(title, icons)| Section {
+            let sections = crate::icons::groups().iter().map(|(title, icons)| Section {
                 title,
                 cell,
                 per_row: 8,
@@ -1496,10 +1575,13 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
                     })
                     .collect(),
             });
+            let search = WordCommand::Form(crate::forms::FormKind::Icons);
+            let mut all = vec![list("", vec![word("Search Icons...", search)])];
+            all.extend(sections);
             Content {
                 title: "Icons",
                 width: 372.0,
-                sections: sections.collect(),
+                sections: all,
             }
         }
         Gallery::WordArt => {
@@ -1553,6 +1635,10 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
             sections.push(list(
                 "More",
                 vec![
+                    command(
+                        "More Gradients...",
+                        WordCommand::Form(crate::forms::FormKind::GradientFill),
+                    ),
                     command("Picture...", WordCommand::FillWithPicture),
                     dialog("Format Shape..."),
                 ],
@@ -1574,7 +1660,9 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
         }
         Gallery::Effects => {
             let mut sections = effect_sections(ctrl, &Change::Effect, false);
-            sections.push(list("More", vec![dialog("Format Object...")]));
+            let options = WordCommand::Form(crate::forms::FormKind::ThreeD);
+            let more = vec![word("3-D Options...", options), dialog("Format Object...")];
+            sections.push(list("More", more));
             Content {
                 title: "Effects",
                 width: 356.0,
@@ -1716,6 +1804,7 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
         | Gallery::Multilevel
         | Gallery::Styles
         | Gallery::StyleSets
+        | Gallery::Themes
         | Gallery::ThemeColors
         | Gallery::ThemeFonts
         | Gallery::Spacing
@@ -1850,7 +1939,8 @@ fn content(ctrl: &AppController, gallery: Gallery) -> Content {
         Gallery::DiagramAdd
         | Gallery::DiagramLayouts
         | Gallery::DiagramColors
-        | Gallery::DiagramStyles => diagram_gallery(ctrl, gallery),
+        | Gallery::DiagramStyles
+        | Gallery::PictureLayouts => diagram_gallery(ctrl, gallery),
         Gallery::ShowMarkup
         | Gallery::Accept
         | Gallery::Reject
@@ -2544,7 +2634,7 @@ fn diagram_gallery(ctrl: &AppController, gallery: Gallery) -> Content {
     use kata_model::graphic::{AddPlace, DIAGRAM_STYLES, Diagram, DiagramColors, DiagramLayout};
 
     let own = ctrl.selected_diagram().cloned();
-    let own = own.unwrap_or_else(|| Diagram::sample(DiagramLayout::BlockList));
+    let own = own.unwrap_or_else(|| Diagram::sample(DiagramLayout::BLOCK_LIST));
     let cell = (108.0, 78.0);
     let item = |name: &str, diagram: Diagram, command: Command| {
         let mut commands = kata_layout::graphic::graphic_commands(
@@ -2576,24 +2666,40 @@ fn diagram_gallery(ctrl: &AppController, gallery: Gallery) -> Content {
                 entry("Add Shape Above", AddPlace::Above),
                 entry("Add Shape Below", AddPlace::Below),
             ];
-            if own.layout == DiagramLayout::OrgChart {
+            if own.layout == DiagramLayout::ORG_CHART {
                 items.push(entry("Add Assistant", AddPlace::Assistant));
             }
             return menu_of("Add Shape", items);
         }
         Gallery::DiagramLayouts => {
-            let groups = DiagramLayout::ALL.iter().map(|(group, entries)| {
-                let items = entries.iter().map(|(layout, name, ..)| {
+            let groups = DiagramLayout::groups().iter().map(|(group, layouts)| {
+                let items = layouts.iter().map(|layout| {
                     let sample = Diagram {
                         colors: own.colors,
                         style: own.style,
                         ..Diagram::sample(*layout)
                     };
-                    item(name, sample, Command::Layout(*layout))
+                    item(layout.name(), sample, Command::Layout(*layout))
                 });
                 section(group, items.collect())
             });
             ("Layouts", groups.collect())
+        }
+        Gallery::PictureLayouts => {
+            let nodes = ctrl.selected_picture_nodes();
+            let several = nodes.len() > 1;
+            let items = DiagramLayout::for_pictures().iter().map(|layout| {
+                let mut shown = Diagram::of_pictures(*layout, nodes.clone());
+                if !several {
+                    // One picture does not show how a layout goes on.
+                    shown.nodes = Diagram::sample(*layout).nodes;
+                    for node in &mut shown.nodes {
+                        node.picture = nodes.first().and_then(|n| n.picture.clone());
+                    }
+                }
+                item(layout.name(), shown, Command::FromPictures(*layout))
+            });
+            ("Picture Layout", vec![section("", items.collect())])
         }
         Gallery::DiagramColors => {
             let look = |name: &str, colors: DiagramColors| {
@@ -2827,6 +2933,7 @@ fn mail_gallery(ctrl: &AppController, gallery: Gallery) -> Content {
             let now = ctrl.doc.settings.merge.as_ref().map(|m| m.kind);
             let kinds = [
                 (Some(MergeKind::Letters), "Letters"),
+                (Some(MergeKind::Email), "E-mail Messages"),
                 (Some(MergeKind::Envelopes), "Envelopes..."),
                 (Some(MergeKind::Labels), "Labels..."),
                 (Some(MergeKind::Directory), "Directory"),
@@ -2836,13 +2943,22 @@ fn mail_gallery(ctrl: &AppController, gallery: Gallery) -> Content {
                 let sign = if kind == now { "\u{2713} " } else { "" };
                 word(format!("{sign}{name}"), C::Mail(Mail::Start(kind)))
             });
-            menu_of("Start Mail Merge", items.into())
+            let mut items = Vec::from(items);
+            items.push(word(
+                "Step-by-Step Mail Merge Wizard...",
+                C::Mail(Mail::Steps),
+            ));
+            menu_of("Start Mail Merge", items)
         }
         Gallery::Recipients => menu_of(
             "Select Recipients",
             vec![
                 word("Type a New List...", C::Form(FormKind::NewList)),
                 word("Use an Existing List...", C::Mail(Mail::UseList)),
+                word(
+                    "Choose from Outlook Contacts...",
+                    C::Form(FormKind::Contacts),
+                ),
             ],
         ),
         Gallery::MergeFields => {
@@ -2889,6 +3005,8 @@ fn mail_gallery(ctrl: &AppController, gallery: Gallery) -> Content {
                     "Print Documents...",
                     C::Form(FormKind::FinishMerge { print: true }),
                 ),
+                word("Send E-mail Messages...", C::Form(FormKind::MergeEmail)),
+                word("Stop Sending", C::Mail(Mail::StopSending)),
             ],
         ),
     }
@@ -3630,6 +3748,35 @@ fn text_gallery(ctrl: &AppController, gallery: Gallery) -> Content {
                 list("More", vec![more]),
             ];
             content("Style Sets", 412.0, sections)
+        }
+        Gallery::Themes => {
+            let items = crate::themes::THEMES.iter().map(|ready| {
+                let [dark, light, colors @ .., _, _] = crate::design::colors_in(ready.colors);
+                let mut bars = vec![(UiRect::new(6.0, 6.0, 82.0, 34.0), light)];
+                bars.extend(colors.into_iter().enumerate().map(|(k, color)| {
+                    let x = 6.0 + 82.0 / 6.0 * k as f32;
+                    (UiRect::new(x, 40.0, 82.0 / 6.0, 7.0), color)
+                }));
+                let text = vec![
+                    writing(12.0, 32.0, 22.0, (ready.headings, false), dark, "A"),
+                    writing(29.0, 32.0, 22.0, (ready.text, false), dark, "a"),
+                    writing(6.0, 61.0, 9.5, (sans, false), ink, ready.name),
+                ];
+                Item {
+                    label: ready.name.into(),
+                    look: Look::Page(text, bars),
+                    action: WidgetAction::ApplyDesignTheme(ready.name),
+                }
+            });
+            let more = vec![
+                word("Browse for Themes...", C::BrowseThemes),
+                word("Save Current Theme...", C::SaveTheme),
+            ];
+            let sections = vec![
+                grid("", (94.0, 70.0), 4, items.collect()),
+                list("More", more),
+            ];
+            content("Themes", 412.0, sections)
         }
         Gallery::ThemeColors => {
             let items = COLOR_SCHEMES.iter().enumerate().map(|(n, (name, _))| {

@@ -127,6 +127,15 @@ pub fn graphic_svg(graphic: &Graphic, theme: &Theme, (w, h): (Emu, Emu)) -> Stri
                     middle(frame.y, frame.height)
                 );
             }
+            DrawCommand::PushMatrix(matrix) => {
+                let [a, b, c, d, e, f] = matrix.map(|v| v as f64);
+                let [e, f] = [e, f].map(|v| v / 9_525.0);
+                let [a, b, c, d] = [a, b, c, d].map(|v| v / 1e6);
+                let _ = write!(
+                    out,
+                    r#"<g transform="matrix({a:.4} {b:.4} {c:.4} {d:.4} {e:.2} {f:.2})">"#
+                );
+            }
             DrawCommand::PopTransform => out.push_str("</g>"),
             _ => {}
         }

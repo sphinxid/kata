@@ -685,6 +685,8 @@ impl AppController {
             }
             FormKind::Find => Self::show_find_formats(&mut form),
             FormKind::Caption => self.sync_labels(&mut form),
+            FormKind::Sign => self.sync_certificates(&mut form),
+            FormKind::MergeEmail => self.sync_sender(&mut form),
             FormKind::ManageSources => self.sync_manager(&mut form),
             FormKind::Organizer => self.sync_organizer(&mut form, None),
             _ => {}

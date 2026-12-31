@@ -27,9 +27,9 @@ pub enum Menu {
     Footer,
     PageNumber,
     TextBox,
-    Themes,
     Margins,
     Orientation,
+    PageText,
     Columns,
     Breaks,
     LineNumbers,
@@ -44,14 +44,6 @@ pub enum Menu {
     Group,
     ResetPicture,
 }
-
-/// The looks for documents that Kata brings along.
-pub(crate) const THEMES: [(&str, &str, [u8; 3]); 4] = [
-    ("Office", "Office Blue", [0x18, 0x5A, 0xBD]),
-    ("Classic", "Classic Serif", [0x2F, 0x54, 0x96]),
-    ("Slate", "Modern Slate", [0x33, 0x4E, 0x68]),
-    ("Warm", "Warm Editorial", [0x8C, 0x3B, 0x2B]),
-];
 
 fn entry(icon: &'static str, label: &str, action: WidgetAction) -> Item {
     Item {
@@ -252,12 +244,6 @@ pub(super) fn content(ctrl: &AppController, menu: Menu) -> Content {
             ];
             ("Text Box", items)
         }
-        Menu::Themes => {
-            let items = THEMES.map(|(name, label, _)| {
-                entry("themes", label, WidgetAction::ApplyDesignTheme(name))
-            });
-            ("Themes", items.into())
-        }
         Menu::Margins => {
             let now = props.map(|p| [p.margin_top, p.margin_bottom, p.margin_left, p.margin_right]);
             let sizes = [
@@ -294,6 +280,22 @@ pub(super) fn content(ctrl: &AppController, menu: Menu) -> Content {
                 choice(wide, "Landscape", action(wide)),
             ];
             ("Orientation", items)
+        }
+        Menu::PageText => {
+            use kata_model::PageTextDirection as D;
+            let now = props.map(|p| p.text_direction);
+            let ways = [
+                ("Horizontal", D::Horizontal),
+                ("Vertical", D::Vertical),
+                ("Rotate all text 90°", D::Turned),
+                ("Rotate all text 270°", D::Upwards),
+                ("Rotate Asian characters 270°", D::AsianTurned),
+            ];
+            let items = ways.map(|(label, way)| {
+                let action = WidgetAction::Word(C::PageText(way));
+                choice(now == Some(way), label, action)
+            });
+            ("Text Direction", items.into())
         }
         Menu::Columns => {
             let now = props.map_or(1, |p| p.columns.max(1));

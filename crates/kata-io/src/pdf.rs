@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use kata_layout::metafile::{picture_bytes, picture_file};
 use kata_layout::soft::soft_mask;
 use kata_layout::{
     DrawCommand, FontDatabase, FontId, LayoutSnapshot, Paint, PathOp, PathStroke, PictureTint,
@@ -23,6 +24,15 @@ use krilla::surface::Surface;
 use krilla::text::{Font, GlyphId, KrillaGlyph, TextDirection};
 
 use crate::IoError;
+
+fn load_picture(doc: &Document, media_id: &str, tint: PictureTint, careful: bool) -> Option<Image> {
+    let file = doc.media.get(picture_file(media_id))?;
+    let bytes = picture_bytes(media_id, file)?;
+    if careful && image::load_from_memory(&bytes).is_err() {
+        return None;
+    }
+    load_image(&bytes, tint)
+}
 
 fn load_image(raw: &[u8], tint: PictureTint) -> Option<Image> {
     if !tint.is_none() {
@@ -186,6 +196,16 @@ pub fn export_pdf_bytes(
     layout: &LayoutSnapshot,
     fonts: &FontDatabase,
 ) -> Result<Vec<u8>, IoError> {
+    // Damaged pictures show up only at the end. The second time each is tried first.
+    export(doc, layout, fonts, false).or_else(|_| export(doc, layout, fonts, true))
+}
+
+fn export(
+    doc: &Document,
+    layout: &LayoutSnapshot,
+    fonts: &FontDatabase,
+    careful: bool,
+) -> Result<Vec<u8>, IoError> {
     let mut pdf_doc = krilla::Document::new();
     let mut font_cache: BTreeMap<FontId, Font> = BTreeMap::new();
     let mut image_cache: HashMap<(String, PictureTint), Option<Image>> = HashMap::new();
@@ -202,7 +222,16 @@ pub fn export_pdf_bytes(
         let mut pdf_page = pdf_doc.start_page_with(settings);
 
         // Register clickable hyperlink annotations & heading bookmarks for lines on this page
-        for pl in &page.lines {
+        let vertical = page.vertical_text();
+        let own = page
+            .lines
+            .iter()
+            .chain(vertical.into_iter().flat_map(|t| &t.lines));
+        for pl in own {
+            let on_page = |x, y, w, h| {
+                let rect = RectTwip::new(x, y, w, h);
+                vertical.map_or(rect, |t| t.to_page(rect))
+            };
             if let Some(para) = doc.paragraph(pl.line.para_id) {
                 if seen_headings.insert(para.id)
                     && let Some(resolved_ppr) = doc.resolve_paragraph_props(para.id)
@@ -210,23 +239,26 @@ pub fn export_pdf_bytes(
                 {
                     let title = para.plain_text();
                     if !title.trim().is_empty() {
+                        let at = on_page(pl.x, pl.y, pl.line.width, pl.line.height);
                         let dest = XyzDestination::new(
                             page.page_index,
-                            Point::from_xy(pl.x.to_pt_f32(), pl.y.to_pt_f32()),
+                            Point::from_xy(at.x.to_pt_f32(), at.y.to_pt_f32()),
                         );
                         outline.push_child(OutlineNode::new(title, dest));
                     }
                 }
 
+                let left = pl.x + pl.line.x_start;
+                let room = on_page(left, pl.y, pl.line.content_width, pl.line.height);
                 for link in &para.hyperlinks {
                     if !link.target.starts_with('#')
                         && pl.line.byte_start < link.end_offset
                         && pl.line.byte_end > link.start_offset
                         && let Some(rect) = Rect::from_xywh(
-                            (pl.x + pl.line.x_start).to_pt_f32(),
-                            pl.y.to_pt_f32(),
-                            pl.line.content_width.to_pt_f32().max(10.0),
-                            pl.line.height.to_pt_f32().max(6.0),
+                            room.x.to_pt_f32(),
+                            room.y.to_pt_f32(),
+                            room.width.to_pt_f32().max(10.0),
+                            room.height.to_pt_f32().max(6.0),
                         )
                     {
                         let ann = Annotation::new_link(
@@ -263,7 +295,7 @@ pub fn export_pdf_bytes(
                     {
                         let image = image_cache
                             .entry((media_id.clone(), *tint))
-                            .or_insert_with(|| load_image(doc.media.get(media_id)?, *tint));
+                            .or_insert_with(|| load_picture(doc, media_id, *tint, careful));
                         if let Some(image) = image.clone() {
                             surface.push_clip_path(&path, &FillRule::NonZero);
                             let frame = [frame.x, frame.y, frame.width, frame.height];
@@ -297,7 +329,13 @@ pub fn export_pdf_bytes(
                     }
                 }
                 DrawCommand::PushClipPath(path) => {
-                    if let Some(path) = pdf_path(path) {
+                    // Behind an empty path nothing shows.
+                    let nothing = || {
+                        let mut empty = PathBuilder::new();
+                        empty.push_rect(Rect::from_xywh(-2.0, -2.0, 1.0, 1.0)?);
+                        empty.finish()
+                    };
+                    if let Some(path) = pdf_path(path).or_else(nothing) {
                         surface.push_clip_path(&path, &FillRule::NonZero);
                         clip_depth += 1;
                     }
@@ -379,6 +417,7 @@ pub fn export_pdf_bytes(
                     text,
                     glyphs,
                     shaped,
+                    scale,
                 } => {
                     // Text that cannot be seen is there to be found and copied.
                     if text.is_empty() {
@@ -404,14 +443,31 @@ pub fn export_pdf_bytes(
                     }));
                     let start = Point::from_xy(origin_x.to_pt_f32(), baseline_y.to_pt_f32());
                     let size = font_size.to_pt_f32().max(1.0);
+                    let wide = f32::from((*scale).max(1)) / 100.0;
+                    let stretched = *scale != 100;
+                    if stretched {
+                        surface.push_transform(&krilla::geom::Transform::from_row(
+                            wide,
+                            0.0,
+                            0.0,
+                            1.0,
+                            start.x * (1.0 - wide),
+                            0.0,
+                        ));
+                    }
+                    // The places of the letters are counted in stretched letters.
+                    let across = size * wide;
                     if !shaped.is_empty() {
-                        let (text, placed) = shaped_glyphs(shaped, size);
+                        let (text, placed) = shaped_glyphs(shaped, size, across);
                         surface.draw_glyphs(start, &placed, krilla_font, &text, size, false);
-                    } else if let Some(placed) = placed_glyphs(text, glyphs, size) {
+                    } else if let Some(placed) = placed_glyphs(text, glyphs, size, across) {
                         surface.draw_glyphs(start, &placed, krilla_font, text, size, false);
                     } else {
                         let direction = TextDirection::Auto;
                         surface.draw_text(start, krilla_font, size, text, false, direction);
+                    }
+                    if stretched {
+                        surface.pop();
                     }
                 }
                 DrawCommand::DrawImage {
@@ -431,7 +487,7 @@ pub fn export_pdf_bytes(
                     let full_h = h / (1.0 - top - side(crop.bottom_permille)).max(0.001);
                     let image = image_cache
                         .entry((media_id.clone(), *tint))
-                        .or_insert_with(|| load_image(doc.media.get(media_id)?, *tint));
+                        .or_insert_with(|| load_picture(doc, media_id, *tint, careful));
                     if let (Some(image), Some(size), Some(frame)) = (
                         image.clone(),
                         krilla::geom::Size::from_wh(full_w, full_h),
@@ -464,6 +520,20 @@ pub fn export_pdf_bytes(
                     );
                     surface.push_transform(&pdf_transform(*frame, *transform));
                     surface.push_transform(&origin);
+                }
+                DrawCommand::PushMatrix(matrix) => {
+                    let [a, b, c, d, e, f] = matrix.map(|v| v as f32);
+                    let points = kata_primitives::Emu::PER_PT as f32;
+                    let own = krilla::geom::Transform::from_row(
+                        a / 1e6,
+                        b / 1e6,
+                        c / 1e6,
+                        d / 1e6,
+                        e / points,
+                        f / points,
+                    );
+                    surface.push_transform(&own);
+                    surface.push_transform(&krilla::geom::Transform::identity());
                 }
                 DrawCommand::PopTransform => {
                     surface.pop();
@@ -520,7 +590,11 @@ pub fn export_pdf_file(
 }
 
 /// Glyphs of letters that depend on their neighbours, and the text that they stand for.
-fn shaped_glyphs(shaped: &[kata_layout::ShapedGlyph], size: f32) -> (String, Vec<KrillaGlyph>) {
+fn shaped_glyphs(
+    shaped: &[kata_layout::ShapedGlyph],
+    size: f32,
+    across: f32,
+) -> (String, Vec<KrillaGlyph>) {
     let mut text = String::new();
     let mut range = 0..0;
     let next = shaped.iter().skip(1).map(|g| g.x_offset);
@@ -535,7 +609,7 @@ fn shaped_glyphs(shaped: &[kata_layout::ShapedGlyph], size: f32) -> (String, Vec
             KrillaGlyph {
                 glyph_id: GlyphId::new(glyph.glyph_id),
                 text_range: range.clone(),
-                x_advance: (next - glyph.x_offset).to_pt_f32() / size,
+                x_advance: (next - glyph.x_offset).to_pt_f32() / across,
                 x_offset: 0.0,
                 y_offset: -glyph.y_offset.to_pt_f32() / size,
                 y_advance: 0.0,
@@ -552,6 +626,7 @@ fn placed_glyphs(
     text: &str,
     glyphs: &[kata_layout::PositionedGlyph],
     size: f32,
+    across: f32,
 ) -> Option<Vec<KrillaGlyph>> {
     let joining = |c: char| matches!(c as u32, 0x0300..=0x036F | 0x0590..=0x109F | 0x1780..=0x17FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE);
     if text.chars().count() != glyphs.len() || text.chars().any(joining) {
@@ -562,8 +637,8 @@ fn placed_glyphs(
         .char_indices()
         .zip(glyphs)
         .map(|((at, c), glyph)| {
-            let advance = glyph.advance.to_pt_f32() / size;
-            let offset = glyph.x_offset.to_pt_f32() / size - pen;
+            let advance = glyph.advance.to_pt_f32() / across;
+            let offset = glyph.x_offset.to_pt_f32() / across - pen;
             pen += advance;
             KrillaGlyph {
                 glyph_id: GlyphId::new(glyph.glyph_id),

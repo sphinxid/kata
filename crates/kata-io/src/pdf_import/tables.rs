@@ -245,7 +245,7 @@ fn build(
 }
 
 /// Moves text and pictures into the cells they are in, unless hardly any cell has text.
-fn fill_cells(items: &mut PageItems, cells: &mut [FoundCell]) -> bool {
+pub(super) fn fill_cells(items: &mut PageItems, cells: &mut [FoundCell]) -> bool {
     let cell_at = |x: f64, y: f64| cells.iter().position(|c| c.bounds.contains(x, y));
     let owner: Vec<Option<usize>> = items
         .chars
@@ -607,7 +607,7 @@ fn ruled_table(
 }
 
 /// The least space at the left and right of the text in cells.
-fn padding(cells: &[FoundCell]) -> (f64, f64) {
+pub(super) fn padding(cells: &[FoundCell]) -> (f64, f64) {
     let texts = || {
         cells
             .iter()

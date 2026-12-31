@@ -1,9 +1,11 @@
 //! Draws the shapes of a diagram.
 
+use kata_model::ObjectTransform;
 use kata_model::graphic::{Diagram, DiagramShape};
 use kata_primitives::{RectTwip, Twip};
 
 use super::sketch::{EMU, Hold, Ink, Sketch};
+use crate::display::DrawCommand;
 use crate::geometry::{Step, outline};
 use crate::objects::paint_of;
 
@@ -56,7 +58,17 @@ fn draw_shape(s: &mut Sketch<'_>, shape: &DiagramShape, (left, top): (f64, f64))
             [left + a, top + b, w, h]
         },
     );
+    if shape.text_turn == 0 {
+        write(s, shape, room);
+        return;
+    }
+    let [x, y, w, h] = room.map(|v| Twip((v * 20.0).round() as i32));
+    s.out.push(DrawCommand::PushTransform {
+        frame: RectTwip::new(x, y, w, h),
+        transform: ObjectTransform::default().with_degrees(f64::from(shape.text_turn) / 60_000.0),
+    });
     write(s, shape, room);
+    s.out.push(DrawCommand::PopTransform);
 }
 
 struct Row {

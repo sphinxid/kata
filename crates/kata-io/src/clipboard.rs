@@ -47,25 +47,34 @@ pub struct ClipboardBundle {
     pub plain_text: String,
     /// Bytes of the pictures in `internal_runs`, so they can be pasted into another document.
     #[serde(default)]
-    pub media: BTreeMap<String, Vec<u8>>,
+    pub media: kata_model::Files,
     /// What was copied as a document of its own, with paragraphs, tables, lists and notes.
     #[serde(default)]
     pub blocks: Option<Box<Document>>,
 }
 
-fn media_of(doc: &Document, runs: &[Run]) -> BTreeMap<String, Vec<u8>> {
+fn media_of(doc: &Document, runs: &[Run]) -> kata_model::Files {
     runs.iter()
-        .filter_map(|run| match &run.content {
-            InlineKind::InlineImage { media_id, .. } => doc.media.get_key_value(media_id),
-            _ => None,
-        })
-        .map(|(id, bytes)| (id.clone(), bytes.clone()))
+        .flat_map(media_names)
+        .filter_map(|id| Some((id.to_string(), doc.media.shared(id)?.clone())))
         .collect()
+}
+
+/// The pictures a run needs.
+fn media_names(run: &Run) -> Vec<&str> {
+    match &run.content {
+        InlineKind::InlineImage {
+            media_id, format, ..
+        } => std::iter::once(media_id.as_str())
+            .chain(format.other_media())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 impl ClipboardBundle {
     /// Bundle holding a single picture.
-    pub fn from_picture(item: InlineKind, media: BTreeMap<String, Vec<u8>>) -> Self {
+    pub fn from_picture(item: InlineKind, media: kata_model::Files) -> Self {
         Self {
             internal_runs: vec![Run {
                 props: RunProps::default(),
@@ -135,7 +144,7 @@ impl ClipboardBundle {
             internal_runs: vec![Run::text(normalized.clone(), RunProps::default())],
             html: String::new(),
             plain_text: normalized,
-            media: BTreeMap::new(),
+            media: kata_model::Files::new(),
             blocks: None,
         }
     }
@@ -192,9 +201,15 @@ impl ClipboardBundle {
                         } if !media_ids.contains_key(media_id) && format.graphic.is_none() => {}
                         _ => {
                             let mut item = run.content.clone();
-                            if let InlineKind::InlineImage { media_id, .. } = &mut item {
+                            if let InlineKind::InlineImage {
+                                media_id, format, ..
+                            } = &mut item
+                            {
                                 // Drawings may come without a picture of them.
                                 *media_id = media_ids.get(media_id).cloned().unwrap_or_default();
+                                for (old, new) in &media_ids {
+                                    format.rename_media(old, new);
+                                }
                             }
                             cur_offset += item.logical_len();
                             ops.push(DocOp::InsertInline {
@@ -217,20 +232,17 @@ impl ClipboardBundle {
     /// A different picture that already has the name forces a new one.
     fn media_ops(&self, doc: &Document, ops: &mut Vec<DocOp>) -> BTreeMap<String, String> {
         let mut ids = BTreeMap::new();
-        for run in &self.internal_runs {
-            let InlineKind::InlineImage { media_id, .. } = &run.content else {
-                continue;
-            };
+        for media_id in self.internal_runs.iter().flat_map(media_names) {
             if ids.contains_key(media_id) {
                 continue;
             }
             let Some(bytes) = self.media.get(media_id) else {
                 if doc.media.contains_key(media_id) {
-                    ids.insert(media_id.clone(), media_id.clone());
+                    ids.insert(media_id.to_string(), media_id.to_string());
                 }
                 continue;
             };
-            let mut target = media_id.clone();
+            let mut target = media_id.to_string();
             let mut n = 2;
             while doc.media.get(&target).is_some_and(|have| have != bytes) {
                 target = format!("copy{n}_{media_id}");
@@ -242,7 +254,7 @@ impl ClipboardBundle {
                     bytes: bytes.clone(),
                 });
             }
-            ids.insert(media_id.clone(), target);
+            ids.insert(media_id.to_string(), target);
         }
         ids
     }

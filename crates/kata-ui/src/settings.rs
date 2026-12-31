@@ -95,6 +95,10 @@ pub struct UserSettings {
     /// Tabs of the ribbon in their order; empty for the usual ones.
     pub ribbon: Vec<crate::forms::TabSetting>,
     pub keys: Vec<crate::forms::OwnKey>,
+    /// For sending messages. The password is never kept.
+    pub mail_account: kata_io::MailAccount,
+    /// Files with certificates to sign with, the last used first.
+    pub certificates: Vec<PathBuf>,
     /// The digits that numbers are shown with.
     pub numerals: kata_model::Numerals,
 }

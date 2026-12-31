@@ -8,7 +8,9 @@ use kata_primitives::Color;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document as Pdf, Object, ObjectId, Stream};
 
+use super::drawings::{Outline, Painted, Step};
 use super::fonts::{Face, PdfFont};
+use super::functions::Function;
 use super::images::{Picture, Space, convert};
 use super::{MAX_STREAM, number};
 
@@ -59,7 +61,7 @@ pub(super) struct Rect {
 }
 
 impl Rect {
-    fn around(points: &[(f64, f64)]) -> Self {
+    pub fn around(points: &[(f64, f64)]) -> Self {
         let mut r = Self {
             x0: f64::INFINITY,
             y0: f64::INFINITY,
@@ -135,6 +137,13 @@ pub(super) struct PlacedImage {
     pub height: f64,
     pub degrees: f64,
     pub flipped: bool,
+    /// Shares that are cut off at the left, top, right and bottom
+    pub crop: [f64; 4],
+    /// Stays in its place behind the text.
+    pub behind: bool,
+    pub alt: Rc<str>,
+    /// How many other things were painted before it.
+    pub order: usize,
 }
 
 #[derive(Default)]
@@ -151,12 +160,16 @@ pub(super) struct PageItems {
     pub images: Vec<PlacedImage>,
     pub links: Vec<(Rect, Rc<str>)>,
     pub unknown_chars: usize,
+    /// Everything painted that is no text and no picture.
+    pub painted: Vec<Painted>,
+    /// Drawings that could not be brought in.
     pub drawings: usize,
     /// Small round shapes, which may be the bullets of a list.
     dots: Vec<(Rect, Color, &'static str)>,
     pub lost_images: usize,
-    /// Invisible text, usually from text recognition on a scan.
+    /// The text is invisible, usually because it comes from text recognition on a scan.
     pub hidden_text: bool,
+    hidden_chars: usize,
 }
 
 #[derive(Clone)]
@@ -180,6 +193,8 @@ struct State<'a> {
     mode: i64,
     /// Box around the area that can be painted on. Its exact shape is not kept.
     clip: Option<Rect>,
+    /// Exact shapes that limit the area further, if they are not boxes.
+    outlines: Vec<Outline>,
 }
 
 impl State<'_> {
@@ -187,13 +202,23 @@ impl State<'_> {
         seen_through(self.fill, self.fill_opacity, area, items)
     }
 
-    fn cut(&mut self, clipping: &mut bool, path: Option<Rect>) {
-        if !std::mem::take(clipping) {
-            return;
-        }
-        let Some(path) = path else {
+    /// `clipping` tells whether the path limits what is painted from now on, and how.
+    fn cut(&mut self, clipping: &mut Option<bool>, path: &Path) {
+        const MOST: usize = 6;
+        let Some(even_odd) = clipping.take() else {
             return;
         };
+        let Some(bounds) = path.bounds() else {
+            return;
+        };
+        let is_box = matches!(path.parts.as_slice(), [one] if !one.curved && one.is_box(&bounds));
+        if !is_box && self.outlines.len() < MOST && path.steps.len() < 20_000 {
+            self.outlines.push(Rc::new((path.steps.clone(), even_odd)));
+        }
+        self.cut_to(bounds);
+    }
+
+    fn cut_to(&mut self, path: Rect) {
         let Some(clip) = self.clip else {
             self.clip = Some(path);
             return;
@@ -316,6 +341,7 @@ impl<'a> Interpreter<'a> {
             rise: 0.0,
             mode: 0,
             clip: None,
+            outlines: Vec::new(),
         };
         if let Ok(content) = self.pdf.get_page_content_with_limit(id, MAX_STREAM) {
             self.run(&content, resources, state, &mut items, 0);
@@ -381,7 +407,7 @@ impl<'a> Interpreter<'a> {
         };
         let mut path = Path::default();
         // The current path becomes the clipping path after it is painted.
-        let mut clipping = false;
+        let mut clipping: Option<bool> = None;
         // Replacement text of marked content, and how deeply nested we are inside it.
         let mut actual: Option<(Option<Rc<str>>, usize)> = None;
         let mut marked = 0_usize;
@@ -530,8 +556,18 @@ impl<'a> Interpreter<'a> {
 
                 "m" => path.move_to(s.ctm.apply(n(0), n(1))),
                 "l" => path.line_to(s.ctm.apply(n(0), n(1))),
-                "c" => path.curve_to(s.ctm.apply(n(4), n(5))),
-                "v" | "y" => path.curve_to(s.ctm.apply(n(2), n(3))),
+                "c" => {
+                    path.curve_to([(0, 1), (2, 3), (4, 5)].map(|(x, y)| s.ctm.apply(n(x), n(y))));
+                }
+                "v" => {
+                    let first = path.last_point().unwrap_or(s.ctm.apply(n(0), n(1)));
+                    let (a, b) = (s.ctm.apply(n(0), n(1)), s.ctm.apply(n(2), n(3)));
+                    path.curve_to([first, a, b]);
+                }
+                "y" => {
+                    let (a, b) = (s.ctm.apply(n(0), n(1)), s.ctm.apply(n(2), n(3)));
+                    path.curve_to([a, b, b]);
+                }
                 "h" => path.close(),
                 "re" => {
                     let (x, y, w, h) = (n(0), n(1), n(2), n(3));
@@ -541,7 +577,7 @@ impl<'a> Interpreter<'a> {
                     path.line_to(s.ctm.apply(x, y + h));
                     path.close();
                 }
-                "W" | "W*" => clipping = true,
+                "W" | "W*" => clipping = Some(op.operator.ends_with('*')),
                 "f" | "F" | "f*" => {
                     let bounds = path.bounds();
                     let paint = Paint {
@@ -549,9 +585,11 @@ impl<'a> Interpreter<'a> {
                         even_odd: op.operator.ends_with('*'),
                         stroke: None,
                         clip: s.clip,
+                        outlines: &s.outlines,
                     };
                     path.paint(&paint, items);
-                    s.cut(&mut clipping, bounds);
+                    s.cut(&mut clipping, &path);
+                    path = Path::default();
                 }
                 "S" | "s" | "B" | "B*" | "b" | "b*" => {
                     if op.operator.starts_with(['s', 'b']) {
@@ -567,15 +605,25 @@ impl<'a> Interpreter<'a> {
                         stroke: seen_through(s.stroke, s.stroke_opacity, bounds, items)
                             .map(|color| (color, s.line_width * a.hypot(b))),
                         clip: s.clip,
+                        outlines: &s.outlines,
                     };
                     path.paint(&paint, items);
-                    s.cut(&mut clipping, bounds);
+                    s.cut(&mut clipping, &path);
+                    path = Path::default();
                 }
                 "n" => {
-                    let bounds = std::mem::take(&mut path).bounds();
-                    s.cut(&mut clipping, bounds);
+                    s.cut(&mut clipping, &path);
+                    path = Path::default();
                 }
-                "sh" => items.drawings += 1,
+                "sh" => {
+                    let name = args.first().and_then(|o| o.as_name().ok());
+                    if name
+                        .and_then(|name| self.shade(resources?, name, &s, items))
+                        .is_none()
+                    {
+                        items.drawings += 1;
+                    }
+                }
 
                 "Do" => {
                     let object = args
@@ -599,7 +647,7 @@ impl<'a> Interpreter<'a> {
                     if let Some(Object::Stream(stream)) = args.first() {
                         let picture = convert(self.pdf, stream, resources, s.fill);
                         let index = picture.map(|p| self.keep(p));
-                        place(index, s.ctm, items);
+                        place(index, s.ctm, s.clip, items);
                     }
                 }
                 _ => {}
@@ -631,6 +679,149 @@ impl<'a> Interpreter<'a> {
         let looks = resources.get_deref(b"ExtGState", self.pdf).ok()?;
         let look = looks.as_dict().ok()?.get_deref(name, self.pdf).ok()?;
         look.as_dict().ok()
+    }
+
+    /// Paints a gradient as bands of one color each. `None` if its kind is not known.
+    fn shade(
+        &self,
+        resources: &'a Dictionary,
+        name: &[u8],
+        s: &State<'a>,
+        items: &mut PageItems,
+    ) -> Option<()> {
+        const BANDS: usize = 96;
+        let pdf = self.pdf;
+        let all = resources.get_deref(b"Shading", pdf).ok()?.as_dict().ok()?;
+        let object = all.get_deref(name, pdf).ok()?;
+        let dict = match object.as_stream() {
+            Ok(stream) => &stream.dict,
+            Err(_) => object.as_dict().ok()?,
+        };
+        let list = |key: &[u8]| -> Option<Vec<f64>> {
+            let list = dict.get_deref(key, pdf).ok()?.as_array().ok()?;
+            let value = |o| number(pdf.dereference(o).ok()?.1).filter(|v| v.is_finite());
+            Some(list.iter().filter_map(value).collect())
+        };
+        let kind = dict.get_deref(b"ShadingType", pdf).ok().and_then(number)? as i64;
+        let space = dict.get_deref(b"ColorSpace", pdf).ok()?;
+        let space = Space::resolve(pdf, space, Some(resources), 0)?;
+        let function = Function::read(pdf, dict.get_deref(b"Function", pdf).ok()?, 0)?;
+        let domain = list(b"Domain").filter(|d| d.len() == 2);
+        let domain = domain.unwrap_or_else(|| vec![0.0, 1.0]);
+        let color = |share: f64, items: &PageItems| {
+            let at = domain[0] + share * (domain[1] - domain[0]);
+            let [r, g, b] = space.to_rgb(&function.call(&[at]));
+            seen_through(Color::rgb(r, g, b), s.fill_opacity, s.clip, items)
+        };
+        let whole = Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: items.width,
+            y1: items.height,
+        };
+        let area = s.clip.map_or(Some(whole), |c| c.common(&whole))?;
+        let extend = dict.get_deref(b"Extend", pdf).ok();
+        let extend = extend.and_then(|o| o.as_array().ok());
+        let goes_on = |n: usize| {
+            let flag = extend.and_then(|list| list.get(n)?.as_bool().ok());
+            flag.unwrap_or(false)
+        };
+        let coords = list(b"Coords")?;
+        let mut bands: Vec<(Vec<Step>, f64)> = Vec::new();
+        let ring = |points: &[(f64, f64)]| {
+            let mut steps: Vec<Step> = points.iter().map(|p| Step::Line(*p)).collect();
+            if let Some(Step::Line(p)) = steps.first().copied() {
+                steps[0] = Step::Move(p);
+            }
+            steps.push(Step::Close);
+            steps
+        };
+        match (kind, coords.as_slice()) {
+            (2, [x0, y0, x1, y1]) => {
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let length = dx.hypot(dy).max(1e-9);
+                // Far enough to both sides to cover the page, whatever its scale
+                let scale = s.ctm.0[0].hypot(s.ctm.0[1]).max(1e-6);
+                let far = (items.width + items.height) * 2.0 / scale;
+                let (nx, ny) = (-dy / length * far, dx / length * far);
+                let band = |a: f64, b: f64| {
+                    let at = |t: f64| (x0 + dx * t, y0 + dy * t);
+                    let (p, q) = (at(a), at(b));
+                    let corners = [
+                        (p.0 + nx, p.1 + ny),
+                        (q.0 + nx, q.1 + ny),
+                        (q.0 - nx, q.1 - ny),
+                        (p.0 - nx, p.1 - ny),
+                    ];
+                    ring(&corners.map(|(x, y)| s.ctm.apply(x, y)))
+                };
+                if goes_on(0) {
+                    bands.push((band(-far / length, 0.0), 0.0));
+                }
+                for n in 0..BANDS {
+                    let share = n as f64 / BANDS as f64;
+                    // Each band goes on below the next, so that no gaps show.
+                    bands.push((band(share, 1.0), share + 0.5 / BANDS as f64));
+                }
+                if goes_on(1) {
+                    bands.push((band(1.0, 1.0 + far / length), 1.0));
+                }
+            }
+            (3, [x0, y0, r0, x1, y1, r1]) => {
+                let circle = |t: f64, r: f64| {
+                    let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+                    let points: Vec<(f64, f64)> = (0..72)
+                        .map(|n| f64::from(n) * 5.0_f64.to_radians())
+                        .map(|a| s.ctm.apply(x + r * a.cos(), y + r * a.sin()))
+                        .collect();
+                    ring(&points)
+                };
+                // From the outside to the inside
+                let grows = r1 >= r0;
+                let outer = if grows { 1.0 } else { 0.0 };
+                if goes_on(usize::from(grows)) {
+                    let (l, t, r, b) = (area.x0, area.y0, area.x1, area.y1);
+                    bands.push((ring(&[(l, t), (r, t), (r, b), (l, b)]), outer));
+                }
+                for n in 0..BANDS {
+                    let share = n as f64 / BANDS as f64;
+                    let t = if grows { 1.0 - share } else { share };
+                    let shift = 0.5 / BANDS as f64 * if grows { -1.0 } else { 1.0 };
+                    bands.push((circle(t, r0 + (r1 - r0) * t), t + shift));
+                }
+                if goes_on(usize::from(!grows)) && r0.min(*r1) > 0.0 {
+                    bands.push((circle(1.0 - outer, r0.min(*r1)), 1.0 - outer));
+                }
+            }
+            _ => return None,
+        }
+        for (steps, share) in bands {
+            let points: Vec<(f64, f64)> = steps
+                .iter()
+                .filter_map(|s| match s {
+                    Step::Move(p) | Step::Line(p) => Some(*p),
+                    _ => None,
+                })
+                .collect();
+            let Some(bounds) = area.common(&Rect::around(&points)) else {
+                continue;
+            };
+            let Some(fill) = color(share.clamp(0.0, 1.0), items) else {
+                continue;
+            };
+            items.painted.push(Painted {
+                steps,
+                bounds,
+                fill: Some(fill),
+                even_odd: false,
+                stroke: None,
+                clip: Some(area),
+                outlines: s.outlines.clone(),
+                is_drawing: true,
+                order: items.painted.len(),
+            });
+        }
+        Some(())
     }
 
     fn font(&mut self, resources: &'a Dictionary, name: &[u8]) -> Option<Rc<PdfFont<'a>>> {
@@ -685,7 +876,7 @@ impl<'a> Interpreter<'a> {
                 if let Some([a, b, c, d]) = frame.as_deref() {
                     let corners = [(*a, *b), (*c, *b), (*c, *d), (*a, *d)];
                     let corners = corners.map(|(x, y)| inner.ctm.apply(x, y));
-                    inner.cut(&mut true, Some(Rect::around(&corners)));
+                    inner.cut_to(Rect::around(&corners));
                 }
                 let own = stream
                     .dict
@@ -706,7 +897,7 @@ impl<'a> Interpreter<'a> {
                     }
                     index
                 });
-                place(index, s.ctm, items);
+                place(index, s.ctm, s.clip, items);
             }
             _ => {}
         }
@@ -715,6 +906,7 @@ impl<'a> Interpreter<'a> {
     /// Connects text with the links, underlines and coloured boxes drawn around it.
     fn finish(items: &mut PageItems) {
         let (width, height) = (items.width, items.height);
+        items.hidden_text = items.hidden_chars * 2 > items.chars.len();
         read_bullets(items);
         items
             .chars
@@ -744,7 +936,6 @@ fn read_bullets(items: &mut PageItems) {
     let squares = items.fills.iter().filter(|(r, _)| is_small(r));
     dots.extend(squares.map(|(r, color)| (*r, *color, "▪")));
     if dots.len() > MOST {
-        items.drawings += 1;
         return;
     }
     let mut found = Vec::new();
@@ -776,8 +967,7 @@ fn read_bullets(items: &mut PageItems) {
                 ..first.clone()
             });
             items.fills.retain(|(fill, _)| *fill != r);
-        } else if text != "▪" {
-            items.drawings += 1;
+            items.painted.retain(|p| p.bounds != r);
         }
     }
     items.chars.extend(found);
@@ -916,7 +1106,7 @@ fn show(
             continue;
         };
         if s.mode == 3 || s.mode == 7 || s.fill_opacity <= 0.0 {
-            items.hidden_text = true;
+            items.hidden_chars += 1;
         }
         if text.is_empty() || !(0.5..2000.0).contains(&size) || !x.is_finite() || !y.is_finite() {
             continue;
@@ -961,12 +1151,12 @@ fn show(
     }
 }
 
-fn place(picture: Option<usize>, ctm: Matrix, items: &mut PageItems) {
-    let bounds = Rect::around(
+fn place(picture: Option<usize>, ctm: Matrix, clip: Option<Rect>, items: &mut PageItems) {
+    let mut bounds = Rect::around(
         &[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| ctm.apply(x, y)),
     );
     let [a, b, c, d, ..] = ctm.0;
-    let (width, height) = (a.hypot(b), c.hypot(d));
+    let (mut width, mut height) = (a.hypot(b), c.hypot(d));
     let page = items.width.max(items.height);
     if !(1.5..page * 4.0).contains(&width) || !(1.5..page * 4.0).contains(&height) {
         return;
@@ -980,6 +1170,32 @@ fn place(picture: Option<usize>, ctm: Matrix, items: &mut PageItems) {
     };
     // Pictures are stored upside down relative to the page's direction of y.
     let flipped = a * d - b * c > 0.0;
+    let mut crop = [0.0; 4];
+    let is_level = b.abs() < 0.01 * a.abs() && a > 0.0;
+    if let Some(clip) = clip
+        && is_level
+    {
+        let Some(shown) = clip.common(&bounds) else {
+            return;
+        };
+        let cut = [
+            (shown.x0 - bounds.x0) / bounds.width(),
+            (shown.y0 - bounds.y0) / bounds.height(),
+            (bounds.x1 - shown.x1) / bounds.width(),
+            (bounds.y1 - shown.y1) / bounds.height(),
+        ];
+        if cut.iter().any(|v| *v > 0.005) {
+            if shown.width() < 1.0 || shown.height() < 1.0 {
+                return;
+            }
+            crop = cut;
+            if flipped {
+                crop.swap(1, 3);
+            }
+            bounds = shown;
+            (width, height) = (shown.width(), shown.height());
+        }
+    }
     items.images.push(PlacedImage {
         picture,
         bounds,
@@ -987,6 +1203,10 @@ fn place(picture: Option<usize>, ctm: Matrix, items: &mut PageItems) {
         height,
         degrees: b.atan2(a).to_degrees(),
         flipped,
+        crop,
+        behind: false,
+        alt: Rc::from(""),
+        order: items.painted.len(),
     });
 }
 
@@ -1036,19 +1256,26 @@ impl Part {
 #[derive(Default)]
 struct Path {
     parts: Vec<Part>,
+    steps: Vec<Step>,
 }
 
 /// How a path is painted.
-struct Paint {
+struct Paint<'a> {
     fill: Option<Color>,
     /// Overlapping parts cut holes into each other.
     even_odd: bool,
     stroke: Option<(Color, f64)>,
     clip: Option<Rect>,
+    outlines: &'a [Outline],
 }
 
 impl Path {
+    fn last_point(&self) -> Option<(f64, f64)> {
+        self.parts.last()?.points.last().copied()
+    }
+
     fn move_to(&mut self, p: (f64, f64)) {
+        self.steps.push(Step::Move(p));
         self.parts.push(Part {
             points: vec![p],
             curved: false,
@@ -1057,19 +1284,29 @@ impl Path {
 
     fn line_to(&mut self, p: (f64, f64)) {
         match self.parts.last_mut() {
-            Some(part) => part.points.push(p),
+            Some(part) => {
+                part.points.push(p);
+                self.steps.push(Step::Line(p));
+            }
             None => self.move_to(p),
         }
     }
 
-    fn curve_to(&mut self, p: (f64, f64)) {
-        self.line_to(p);
+    fn curve_to(&mut self, all: [(f64, f64); 3]) {
+        if self.parts.is_empty() {
+            self.move_to(all[0]);
+        }
         if let Some(part) = self.parts.last_mut() {
+            part.points.push(all[2]);
             part.curved = true;
+            self.steps.push(Step::Curve(all));
         }
     }
 
     fn close(&mut self) {
+        if !matches!(self.steps.last(), None | Some(Step::Close)) {
+            self.steps.push(Step::Close);
+        }
         if let Some(part) = self.parts.last_mut()
             && let Some(first) = part.points.first().copied()
             && part.points.last() != Some(&first)
@@ -1113,11 +1350,12 @@ impl Path {
         ])
     }
 
-    fn paint(&mut self, paint: &Paint, items: &mut PageItems) {
-        let path = std::mem::take(self);
+    fn paint(&self, paint: &Paint<'_>, items: &mut PageItems) {
+        let path = self;
         if paint.fill.is_none() && paint.stroke.is_none() {
             return;
         }
+        let mut is_drawing = false;
         if let Some(color) = paint.fill
             && let Some(sides) = path.frame(paint.even_odd)
         {
@@ -1131,7 +1369,11 @@ impl Path {
                 let Some(r) = part.bounds() else {
                     continue;
                 };
-                if part.is_box(&r) {
+                let is_full = || part.area().abs() / 2.0 > 0.9 * r.width() * r.height();
+                let has_corners = !part.curved && r.width().min(r.height()) > 3.05 && !is_full();
+                if paint.fill.is_some() && part.is_box(&r) && has_corners {
+                    is_drawing = true;
+                } else if part.is_box(&r) {
                     if let Some(color) = paint.fill {
                         add_fill(r, color, paint.clip, items);
                     }
@@ -1140,24 +1382,45 @@ impl Path {
                         continue;
                     }
                     let line = paint.stroke.map(|(color, _)| (color, "◦"));
-                    match paint.fill.map(|color| (color, "•")).or(line) {
-                        Some((color, text)) if part.is_dot(&r) => {
-                            items.dots.push((r, color, text));
-                        }
-                        Some(_) => items.drawings += 1,
-                        None => {}
+                    let look = paint.fill.map(|color| (color, "•")).or(line);
+                    is_drawing |= look.is_some();
+                    if let Some((color, text)) = look.filter(|_| part.is_dot(&r)) {
+                        items.dots.push((r, color, text));
                     }
                 }
+            }
+        }
+        let round = |part: &Part| part.curved && part.bounds().is_some_and(|r| part.is_box(&r));
+        is_drawing |= paint.stroke.is_some() && path.parts.iter().any(round);
+        if let Some(whole) = path.bounds() {
+            let half = paint.stroke.map_or(0.0, |s| s.1 / 2.0);
+            let shown = paint.clip.map_or(Some(whole), |clip| {
+                let room = Rect {
+                    x0: clip.x0 - half,
+                    y0: clip.y0 - half,
+                    x1: clip.x1 + half,
+                    y1: clip.y1 + half,
+                };
+                room.common(&whole)
+            });
+            if let Some(bounds) = shown {
+                items.painted.push(Painted {
+                    steps: path.steps.clone(),
+                    bounds,
+                    fill: paint.fill,
+                    even_odd: paint.even_odd,
+                    stroke: paint.stroke,
+                    clip: paint.clip,
+                    outlines: paint.outlines.to_vec(),
+                    is_drawing,
+                    order: items.painted.len(),
+                });
             }
         }
         let Some((color, thickness)) = paint.stroke else {
             return;
         };
         for part in &path.parts {
-            if part.curved && paint.fill.is_none() && part.bounds().is_some_and(|r| part.is_box(&r))
-            {
-                items.drawings += 1;
-            }
             if !part.is_straight() {
                 continue;
             }

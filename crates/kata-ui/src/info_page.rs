@@ -12,8 +12,8 @@ use crate::widgets::{UiRect, WidgetAction};
 
 const SECTION_W: f32 = 560.0;
 
-/// A button that does what a command does. One without a label is not there.
-type Buttons = [(&'static str, C); 4];
+/// Buttons of a section, and what they do
+type Buttons = Vec<(&'static str, C)>;
 
 pub(crate) fn draw(p: &mut Paint<'_>, ctrl: &AppController, x: f32, vw: f32) {
     let file = ctrl.current_file.as_ref();
@@ -46,6 +46,7 @@ pub(crate) fn draw(p: &mut Paint<'_>, ctrl: &AppController, x: f32, vw: f32) {
             state.push("Only certain styles can be used.");
         }
         Editing::Anything => {}
+        _ if !doc.signatures().is_empty() => state.push("It is signed."),
         _ => state.push("Editing is restricted."),
     }
     let protection = if state.is_empty() {
@@ -69,11 +70,15 @@ pub(crate) fn draw(p: &mut Paint<'_>, ctrl: &AppController, x: f32, vw: f32) {
         (
             "Protect Document",
             protection,
-            [
+            vec![
                 ("Mark as Final", C::MarkFinal),
                 ("Encrypt...", C::Form(F::EncryptFile)),
                 ("Restrict Editing...", C::Form(F::RestrictEditing)),
                 ("Open Read-Only", C::ReadOnlyAdvice),
+                (
+                    if doc.signatures().is_empty() { "Sign..." } else { "Signatures..." },
+                    C::Form(F::Signatures),
+                ),
             ],
         ),
         (
@@ -81,7 +86,7 @@ pub(crate) fn draw(p: &mut Paint<'_>, ctrl: &AppController, x: f32, vw: f32) {
             "Before you share the document: look for hidden or personal content, for what makes it \
              hard to read for some people, and for what other programs cannot show."
                 .into(),
-            [
+            vec![
                 ("Inspect...", C::Form(F::Inspect)),
                 (
                     "Accessibility",
@@ -91,13 +96,12 @@ pub(crate) fn draw(p: &mut Paint<'_>, ctrl: &AppController, x: f32, vw: f32) {
                     "Compatibility",
                     C::Pane(SidePane::Checks(CheckKind::Compatibility)),
                 ),
-                ("", C::AutoSave),
             ],
         ),
         (
             "Manage Document",
             manage,
-            [
+            vec![
                 ("Version History...", C::Form(F::Versions)),
                 ("Recover Unsaved...", C::Form(F::LostWork)),
                 (
@@ -108,18 +112,15 @@ pub(crate) fn draw(p: &mut Paint<'_>, ctrl: &AppController, x: f32, vw: f32) {
                     },
                     C::AutoSave,
                 ),
-                ("", C::AutoSave),
             ],
         ),
         (
             "Templates",
             "Keep this document as a starting point for new ones, or take over the styles of another."
                 .into(),
-            [
+            vec![
                 ("Save as Template...", C::SaveTemplate),
                 ("Document Template...", C::Form(F::Template)),
-                ("", C::AutoSave),
-                ("", C::AutoSave),
             ],
         ),
     ];
@@ -128,13 +129,13 @@ pub(crate) fn draw(p: &mut Paint<'_>, ctrl: &AppController, x: f32, vw: f32) {
         p.write((x, y), 15.0, true, p.pal.text, title);
         let used = p.write_lines((x, y + 20.0), SECTION_W, p.pal.text_muted, &about);
         let top = used - 4.0;
+        let rows = buttons.len().div_ceil(4);
         for (n, (label, action)) in buttons.into_iter().enumerate() {
-            if !label.is_empty() {
-                let r = UiRect::new(x + n as f32 * 142.0, top, 134.0, 30.0);
-                p.button(r, label, false, Some(WidgetAction::Word(action)));
-            }
+            let (row, column) = ((n / 4) as f32, (n % 4) as f32);
+            let r = UiRect::new(x + column * 142.0, top + row * 36.0, 134.0, 30.0);
+            p.button(r, label, false, Some(WidgetAction::Word(action)));
         }
-        y = top + 66.0;
+        y = top + 30.0 + rows as f32 * 36.0;
     }
     let beside = x + SECTION_W + 50.0;
     if beside + 260.0 < vw {

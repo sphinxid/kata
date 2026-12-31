@@ -116,6 +116,10 @@ impl<'a> Node<'a> {
         found.map(|(_, value)| value.as_str())
     }
 
+    pub fn attributes(&self) -> &[(String, String)] {
+        &self.attributes
+    }
+
     pub fn int(&self, name: &str) -> Option<i64> {
         self.attr(name)?.trim().parse().ok()
     }

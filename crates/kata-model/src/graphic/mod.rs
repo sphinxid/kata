@@ -6,19 +6,25 @@ pub mod chart;
 pub mod diagram;
 pub mod embedded;
 pub mod ink;
+mod layouts;
+mod pixels;
+mod recipe;
 
 use serde::{Deserialize, Serialize};
 
 pub use chart::{
-    Chart, ChartAxis, ChartColors, ChartColumn, ChartKind, ChartLabels, ChartPlace, ChartSeries,
-    ChartType, LabelPlace, Stacking,
+    Chart, ChartAxis, ChartBins, ChartColors, ChartColumn, ChartKind, ChartLabels, ChartMore,
+    ChartPlace, ChartSeries, ChartType, LabelPlace, Stacking,
 };
 pub use diagram::{
-    AddPlace, DIAGRAM_STYLES, Diagram, DiagramColors, DiagramLayout, DiagramNode, DiagramShape,
-    DiagramText, DrawnDiagram, EMPTY_ENTRY, LayoutEntry, OwnDefinitions,
+    AddPlace, DIAGRAM_STYLES, Diagram, DiagramColors, DiagramNode, DiagramPicture, DiagramShape,
+    DiagramText, DrawnDiagram, EMPTY_ENTRY, OwnDefinitions,
 };
 
-pub use embedded::{Blob, EmbeddedObject, SIGNING_NOTE, SignatureLine};
+pub use layouts::{DiagramFlow, DiagramLayout};
+pub use pixels::pixels;
+
+pub use embedded::{Blob, EmbeddedObject, SIGNING_NOTE, SignatureLine, SignedLine};
 pub use ink::{
     INK_UNIT, Ink, InkPen, InkPoint, InkStroke, PenTip, Recognized, USUAL_FORCE, recognize,
     simplified,
@@ -50,6 +56,18 @@ impl Graphic {
         match self {
             Self::Diagram(diagram) => Some(diagram),
             _ => None,
+        }
+    }
+
+    /// The names of the pictures in it.
+    pub fn media(&self) -> impl Iterator<Item = &str> {
+        self.diagram().into_iter().flat_map(Diagram::media)
+    }
+
+    /// Uses the picture `new` wherever `old` was used.
+    pub fn rename_media(&mut self, old: &str, new: &str) {
+        if let Self::Diagram(diagram) = self {
+            diagram.rename_media(old, new);
         }
     }
 

@@ -117,7 +117,7 @@ impl AppController {
 
     pub(crate) fn go_to_page(&mut self, page: usize) {
         let first = self.layout.pages.get(page).and_then(|p| {
-            let line = p.editable_lines().next()?;
+            let line = p.own_lines().next()?;
             Some((line.line.para_id, line.line.byte_start))
         });
         if let Some((para, at)) = first {

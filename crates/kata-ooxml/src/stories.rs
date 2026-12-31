@@ -17,7 +17,7 @@ use crate::math_xml::M_NS;
 use crate::reader::{SecurityLimits, attr_val, local_name, parse_blocks, parse_relationships};
 use crate::writer::{R_NS, W_NS, write_blocks, xml_escape};
 
-type Parts = BTreeMap<String, Vec<u8>>;
+type Parts = kata_model::Files;
 type Rels = BTreeMap<String, RawRelationship>;
 
 const REL_BASE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";

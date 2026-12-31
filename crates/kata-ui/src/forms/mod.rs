@@ -4,17 +4,23 @@ mod chart;
 mod controls;
 mod diagram;
 mod edit;
+mod email;
+pub(crate) use email::Sending;
 mod embed;
 mod envelopes;
 mod fields;
 mod files;
+mod icons;
 mod lists;
+mod looks;
 mod mailings;
 mod options;
 mod page;
 mod proofing;
 mod references;
 mod review;
+mod sheet;
+mod sign;
 mod sources;
 mod styles;
 mod table;
@@ -159,11 +165,25 @@ pub enum FormKind {
     ChartData,
     ChartOptions,
     InsertDiagram,
+    /// The colours of a gradient.
+    GradientFill,
+    /// Bevel, depth and rotation in space.
+    ThreeD,
+    Icons,
     DiagramText,
     InsertSheet,
     SheetObject,
     OpenObject,
+    /// How to get contacts out of Outlook
+    Contacts,
+    MergeEmail,
+    MailAccount,
+    MailReport,
+    /// Who is to sign on a line
     Signature,
+    Sign,
+    Signatures,
+    NewCertificate,
 }
 
 /// What a dialog works on besides its fields.
@@ -196,9 +216,16 @@ pub enum FormData {
     Merge(Box<MergeDraft>),
     Control(u32),
     Chart(Box<kata_model::graphic::Chart>),
+    Gradient(Box<kata_model::shape::Gradient>),
+    Solid(Box<kata_model::shape::Solid>),
     Diagram(Box<kata_model::graphic::Diagram>),
     Object(Box<kata_model::graphic::EmbeddedObject>),
     Signature(Box<kata_model::graphic::SignatureLine>),
+    /// The line to sign on, and the files with certificates
+    Sign(
+        Option<Box<kata_model::graphic::SignatureLine>>,
+        Vec<std::path::PathBuf>,
+    ),
     Ribbon(Vec<TabSetting>),
     Keys(Vec<OwnKey>),
 }
@@ -360,6 +387,7 @@ impl AppController {
             | FormKind::FindRecipient
             | FormKind::GoToRecipient
             | FormKind::CheckMerge
+            | FormKind::MergeEmail
             | FormKind::FinishMerge { .. } => {
                 if !self.has_recipients() {
                     return;
@@ -370,6 +398,7 @@ impl AppController {
                     FormKind::FindRecipient => self.find_recipient_form(),
                     FormKind::GoToRecipient => self.go_to_recipient_form(),
                     FormKind::FinishMerge { print } => self.finish_form(print),
+                    FormKind::MergeEmail => self.email_form(),
                     _ => self.check_merge_form(),
                 }
             }
@@ -392,11 +421,20 @@ impl AppController {
                     FormKind::ChartData => self.chart_data_form(),
                     FormKind::ChartOptions => self.chart_options_form(),
                     FormKind::InsertDiagram => Some(Self::diagram_form()),
+                    FormKind::GradientFill => self.gradient_form(),
+                    FormKind::ThreeD => self.solid_form(),
+                    FormKind::Icons => Some(Self::icons_form()),
                     FormKind::DiagramText => self.diagram_text_form(),
                     FormKind::InsertSheet => self.sheet_form(true),
                     FormKind::SheetObject => self.sheet_form(false),
                     FormKind::OpenObject => self.open_object_form(),
                     FormKind::Signature => Some(self.signature_form()),
+                    FormKind::Contacts => Some(Self::contacts_form()),
+                    FormKind::MailAccount => Some(self.account_form()),
+                    FormKind::MailReport => Some(self.mail_report_form()),
+                    FormKind::Sign => self.sign_form(),
+                    FormKind::Signatures => self.signatures_form(),
+                    FormKind::NewCertificate => Some(self.new_certificate_form()),
                     _ => None,
                 };
                 let Some(form) = form else {
@@ -467,9 +505,17 @@ impl AppController {
             FormKind::InsertChart | FormKind::ChartType => Self::chart_type_changed(&mut form, key),
             FormKind::ChartOptions => Self::chart_options_changed(&mut form, key),
             FormKind::InsertDiagram => Self::diagram_changed(&mut form, key),
+            FormKind::GradientFill => Self::gradient_changed(&mut form, key),
+            FormKind::ThreeD => Self::solid_changed(&mut form, key),
+            FormKind::Icons => Self::icons_changed(&mut form, key),
+            FormKind::InsertSheet | FormKind::SheetObject => {
+                self.sheet_form_changed(&mut form, key);
+            }
             FormKind::Recipients | FormKind::Duplicates => Self::recipients_changed(&mut form),
             FormKind::MergeField => self.merge_field_changed(&mut form, key),
             FormKind::FinishMerge { .. } => Self::finish_changed(&mut form, key),
+            FormKind::MergeEmail => Self::email_changed(&mut form, key),
+            FormKind::MailAccount => Self::account_changed(&mut form, key),
             _ => {}
         }
         self.form = Some(form);
@@ -506,7 +552,10 @@ impl AppController {
             | FormKind::ChartData
             | FormKind::ChartOptions => self.chart_sample(&form, room),
             FormKind::InsertDiagram | FormKind::DiagramText => self.diagram_sample(&form, room),
+            FormKind::GradientFill | FormKind::ThreeD => self.looks_sample(&form, room),
+            FormKind::Icons => self.icon_sample(&form, room),
             FormKind::Signature => Some(self.signature_sample(&form, room)),
+            FormKind::Sign => self.sign_sample(&form, room),
             _ => None,
         });
         self.form = Some(Form { picture, ..form });
@@ -628,6 +677,18 @@ impl AppController {
                 self.press_in_list_columns(key);
                 return;
             }
+            Some(FormKind::MergeEmail) => {
+                self.open_form(FormKind::MailAccount);
+                return;
+            }
+            Some(FormKind::Sign) => {
+                self.press_in_sign_form(key);
+                return;
+            }
+            Some(FormKind::Signatures) => {
+                self.press_in_signatures(key);
+                return;
+            }
             Some(FormKind::Recipients) => {
                 self.press_in_recipients(key);
                 return;
@@ -654,6 +715,7 @@ impl AppController {
             FormKind::SortFilter => Self::press_in_sort_filter(&mut form, key),
             FormKind::ChartData => Self::press_in_chart_data(&mut form, key),
             FormKind::DiagramText => Self::press_in_diagram_text(&mut form, key),
+            FormKind::GradientFill => self.press_in_gradient(&mut form, key),
             FormKind::InsertSheet | FormKind::SheetObject => Self::press_in_sheet(&mut form, key),
             FormKind::AutoCorrect => Self::press_in_auto_correct(&mut form, key),
             FormKind::CustomizeRibbon => Self::press_in_ribbon(&mut form, key),
@@ -721,6 +783,8 @@ impl AppController {
             | FormKind::Find
             | FormKind::ManageSources
             | FormKind::ListColumns
+            | FormKind::Signatures
+            | FormKind::MailReport
             | FormKind::CheckMerge => Ok(()),
             FormKind::PasteSpecial => {
                 self.apply_paste_form(form);
@@ -758,6 +822,15 @@ impl AppController {
             FormKind::NewTableStyle => self.apply_table_style_form(form, true),
             FormKind::ModifyTableStyle => self.apply_table_style_form(form, false),
             FormKind::NewLabel => self.apply_new_label(form),
+            FormKind::Contacts => {
+                let mode = FilePanelMode::LoadMailData;
+                self.open_builtin_file_browser(mode, "");
+                Ok(())
+            }
+            FormKind::MergeEmail => self.apply_email(form),
+            FormKind::MailAccount => self.apply_account(form),
+            FormKind::Sign => self.apply_sign_form(form),
+            FormKind::NewCertificate => self.apply_new_certificate(form),
             FormKind::CrossReference => self.apply_reference_form(form),
             FormKind::Contents => self.apply_contents_form(form),
             FormKind::MarkIndex => self.apply_index_mark(form),
@@ -839,6 +912,15 @@ impl AppController {
             }
             FormKind::InsertSheet | FormKind::SheetObject => self.apply_sheet_form(form),
             FormKind::OpenObject => self.lend_object(),
+            FormKind::GradientFill => {
+                self.apply_gradient(form);
+                Ok(())
+            }
+            FormKind::ThreeD => {
+                self.apply_solid(form);
+                Ok(())
+            }
+            FormKind::Icons => self.apply_icon(form),
             FormKind::Signature => {
                 self.apply_signature(form);
                 Ok(())
@@ -972,7 +1054,7 @@ impl AppController {
         let mut engine = LayoutEngine::new(fonts, LayoutConfig::default());
         let page = engine.layout_full(&doc).ok()?.pages.into_iter().next()?;
         Some(Sample {
-            commands: page.display_list.commands,
+            commands: page.display_list.commands.clone(),
             dpi: 96.0 * zoom,
         })
     }

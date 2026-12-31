@@ -1,12 +1,14 @@
 //! A table in a dialog whose cells can be typed in, such as a list of recipients or the data of a
 //! chart.
 
+use kata_primitives::Color;
 use kata_render::UiDrawCmd;
 
 use crate::controller::{Modifiers, UiKey};
 use crate::form::{FormAction, Key, act};
 use crate::paint::Paint;
 use crate::popups::{PopupList, draw_scroll_mark};
+use crate::sheet_grid::Draft;
 use crate::text_field::{FieldId, TextField};
 use crate::widgets::UiRect;
 
@@ -35,6 +37,12 @@ pub struct Grid {
     pub(crate) lettered: bool,
     /// A column to show as sorted, and whether downwards
     pub sorted: Option<(usize, bool)>,
+    /// The other corner of the chosen cells. Only sheets of workbooks can have several.
+    pub(crate) mark: (usize, usize),
+    /// Widths of the columns, if they are not all the same
+    pub(crate) widths: Vec<f32>,
+    /// The workbook that the cells belong to
+    pub(crate) draft: Option<Box<Draft>>,
 }
 
 /// What a key did in a table.
@@ -116,8 +124,40 @@ impl Grid {
         NUMBERS + if self.ticks.is_some() { TICKS } else { 0.0 }
     }
 
+    /// Where the columns that show are, from the left edge of the table.
+    fn places(&self) -> Vec<(usize, f32, f32)> {
+        let lead = self.lead();
+        if self.widths.is_empty() {
+            let across = self.across();
+            let wide = (self.wide - lead - 8.0) / across as f32;
+            let end = (self.start.1 + across).min(self.columns.len());
+            let place = |(n, c)| (c, lead + wide * n as f32, wide);
+            return (self.start.1..end).enumerate().map(place).collect();
+        }
+        let mut x = lead;
+        let mut out = Vec::new();
+        for (c, wide) in self.widths.iter().enumerate().skip(self.start.1) {
+            let room = self.wide - 8.0 - x;
+            if room < 20.0 {
+                break;
+            }
+            out.push((c, x, wide.min(room)));
+            x += wide;
+        }
+        out
+    }
+
     /// How many columns show at once.
     fn across(&self) -> usize {
+        if !self.widths.is_empty() {
+            let mut room = self.wide - self.lead() - 8.0;
+            let fits = |w: &&f32| {
+                room -= **w;
+                room >= 0.0
+            };
+            let from = self.start.1.min(self.widths.len());
+            return self.widths[from..].iter().take_while(fits).count().max(1);
+        }
         let room = (self.wide - self.lead() - 8.0) / self.narrowest();
         (room as usize).clamp(1, self.columns.len().max(1))
     }
@@ -138,13 +178,19 @@ impl Grid {
     pub fn go_to(&mut self, row: usize, col: usize) {
         let row = row.min(self.rows.len().saturating_sub(1));
         let col = col.min(self.columns.len().saturating_sub(1));
-        self.at = (row, col);
+        (self.at, self.mark) = ((row, col), (row, col));
         self.field = TextField::new(self.cell(row, col));
         self.field.select_all();
+        self.show_cell(row, col);
+    }
+
+    pub(crate) fn show_cell(&mut self, row: usize, col: usize) {
         let first = (row + 1).saturating_sub(self.shown);
         self.start.0 = self.start.0.clamp(first, row);
-        let first = (col + 1).saturating_sub(self.across());
-        self.start.1 = self.start.1.clamp(first, col);
+        self.start.1 = self.start.1.min(col);
+        while self.start.1 < col && self.start.1 + self.across() <= col {
+            self.start.1 += 1;
+        }
     }
 
     /// Takes over what was typed.
@@ -251,6 +297,9 @@ impl Grid {
     }
 
     pub(crate) fn press(&mut self, key: UiKey, mods: Modifiers) -> Pressed {
+        if let Some(done) = self.press_in_sheet(key, mods) {
+            return done;
+        }
         let (row, col) = self.at;
         let (last_row, last_col) = (
             self.rows.len().saturating_sub(1),
@@ -310,15 +359,17 @@ impl Grid {
         let pal = p.pal;
         p.fill(r, 4.0, pal.input_bg);
         let across = self.across();
-        let lead = self.lead();
+        let area = self.area();
+        let several = !area.is_cell();
         let head = UiRect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, CELL);
         p.fill(head, 3.0, pal.active_bg);
-        let wide = (r.w - lead - 8.0) / across as f32;
         let hidden = self.columns.len() > across;
-        let columns = self.start.1..(self.start.1 + across).min(self.columns.len());
-        let column_x = |c: usize| r.x + lead + wide * (c - self.start.1) as f32;
-        for c in columns.clone() {
-            let cell = UiRect::new(column_x(c), head.y, wide, CELL);
+        let columns = self.places();
+        for (c, x, wide) in columns.iter().copied() {
+            let cell = UiRect::new(r.x + x, head.y, wide, CELL);
+            if self.draft.is_some() && (area.cols[0]..=area.cols[1]).contains(&c) {
+                p.fill(cell, 0.0, pal.hover_bg);
+            }
             let label = UiRect::new(cell.x + 6.0, cell.y, cell.w - 24.0, cell.h);
             p.write_in(label, true, pal.text, &self.columns[c]);
             if let Some((_, down)) = self.sorted.filter(|s| s.0 == c) {
@@ -348,7 +399,7 @@ impl Grid {
         for row in start..(start + self.shown).min(self.rows.len()) {
             let y = r.y + 1.0 + CELL * (row - start + 1) as f32;
             let line = UiRect::new(r.x + 1.0, y, r.w - 2.0, CELL);
-            if row == self.at.0 {
+            if row == self.at.0 && self.draft.is_none() {
                 p.fill(line, 0.0, pal.hover_bg);
             }
             let number = format!("{}", row + 1);
@@ -359,8 +410,29 @@ impl Grid {
                 let at = (r.x + NUMBERS + 4.0, y + 4.0);
                 p.check_box(at, "", on, Some(act(FormAction::Tick(key, Some(row)))));
             }
-            for c in columns.clone() {
-                let cell = UiRect::new(column_x(c), y, wide, CELL);
+            if self.draft.is_some() {
+                let head = UiRect::new(r.x + 1.0, y, NUMBERS - 1.0, CELL);
+                if (area.rows[0]..=area.rows[1]).contains(&row) {
+                    p.fill(head, 0.0, pal.hover_bg);
+                    p.write((x, y + 16.0), 11.0, true, pal.text, &number);
+                }
+                p.hit(head, act(FormAction::Row(key, row)), "");
+            }
+            for (c, x, wide) in columns.iter().copied() {
+                let cell = UiRect::new(r.x + x, y, wide, CELL);
+                let sheet = self.draft.is_some();
+                if sheet && !(self.at == (row, c) && focused && self.is_typing()) {
+                    self.draw_cell(p, (row, c), cell);
+                    if several && area.holds(row, c) && self.at != (row, c) {
+                        let mark = Color {
+                            a: 60,
+                            ..pal.accent
+                        };
+                        p.fill(cell, 0.0, mark);
+                    }
+                    p.hit(cell, act(FormAction::Cell(key, row, c)), "");
+                    continue;
+                }
                 if self.at == (row, c) && focused && self.editable {
                     p.field(cell, FieldId::Form(key), &self.field, true);
                     continue;
@@ -377,9 +449,22 @@ impl Grid {
             p.line((r.x + 1.0, y), (r.x + r.w - 1.0, y), 1.0, pal.divider);
         }
         let bottom = r.y + 1.0 + CELL * (self.rows.len().min(self.shown) + 1) as f32;
-        for c in columns.skip(1) {
-            let x = column_x(c);
+        for (_, x, _) in columns.iter().skip(1) {
+            let x = r.x + x;
             p.line((x, r.y + 1.0), (x, bottom), 1.0, pal.divider);
+        }
+        if self.draft.is_some() {
+            let last = (start + self.shown).min(self.rows.len());
+            for row in start..last {
+                let y = r.y + 1.0 + CELL * (row - start + 1) as f32;
+                for (c, x, wide) in columns.iter().copied() {
+                    let cell = UiRect::new(r.x + x, y, wide, CELL);
+                    self.draw_cell_edges(p, (row, c), cell);
+                    if self.at == (row, c) && !(focused && self.is_typing()) {
+                        p.outline(cell, 1.0, 2.0, pal.accent);
+                    }
+                }
+            }
         }
         let edge = if focused { pal.accent } else { pal.border };
         p.outline(r, 4.0, 1.0, edge);

@@ -271,7 +271,7 @@ impl AppController {
             .layout
             .pages
             .iter()
-            .flat_map(|page| page.editable_lines().chain(page.margin_lines()))
+            .flat_map(|page| page.own_lines().chain(page.margin_lines()))
             .map(|placed| &placed.line)
             .filter(|line| line.para_id == pos.paragraph)
             .filter(|line| (line.byte_start..=line.byte_end).contains(&pos.byte_offset));

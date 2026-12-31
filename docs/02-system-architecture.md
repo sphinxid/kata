@@ -33,11 +33,11 @@ graph BT
 | Crate | What is in it | Main libraries |
 |---|---|---|
 | `kata-primitives` | Units, colors, rectangles, node numbers | |
-| `kata-model` | The document, styles, numbering, tables, fields, equations, tracked changes, edits, undo, the check of the rules of a valid document | `unicode-segmentation` |
-| `kata-ooxml` | Reading and saving `.docx` and `.dotx`, passwords, charts, SmartArt, ink, embedded files | `zip`, `quick-xml`, `aes`, `sha2` |
+| `kata-model` | The document, styles, numbering, tables, fields, equations, workbooks and their formulas, tracked changes, edits, undo, the check of the rules of a valid document | `unicode-segmentation` |
+| `kata-ooxml` | Reading and saving `.docx` and `.dotx`, passwords, signatures, charts, SmartArt, ink, embedded files | `zip`, `quick-xml`, `aes`, `sha2`, `ring` |
 | `kata-layout` | Fonts, lines, pages, tables, equations, shapes, hyphenation; the drawing commands of a page | `skrifa`, `harfrust`, `icu_segmenter`, `unicode-bidi`, `unicode-linebreak` |
 | `kata-review` | Spelling, grammar, thesaurus, search, compare and combine, fields, formulas, citations, mail merge | `regex` |
-| `kata-io` | PDF export and import, `.doc`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.tex`, clipboard, printing, lists of recipients | `krilla`, `lopdf`, `pulldown-cmark`, `arboard`, `image` |
+| `kata-io` | PDF export and import, `.doc`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.tex`, clipboard, printing, lists of recipients, e-mail | `krilla`, `lopdf`, `pulldown-cmark`, `arboard`, `image` |
 | `kata-render` | Turns the drawing commands into pixels; picture effects | `vello_cpu`, `vello`, `wgpu`, `image` |
 | `kata-ui` | The window: ribbon, dialogs, panes, mouse, keyboard, settings | `winit`, `softbuffer`, `taffy`, `accesskit`, `accesskit_winit` |
 | `kata-app` | The program `kata`: command line and crash recovery | `clap` |
@@ -56,7 +56,7 @@ crates/              the crates above
 docs/                these documents
 packaging/linux/     .deb and .rpm, desktop entry, icon, AppStream data
 packaging/windows/   the .msi installer
-tests/corpus/        small .docx and .pdf files made for the tests
+tests/corpus/        small .docx, .doc and .pdf files and certificates made for the tests
 tests/golden_images/ the picture that the drawing of a page is compared with
 xtask/               checks and tasks
 .github/workflows/   ci.yml (checks), release.yml (packages)
@@ -71,10 +71,10 @@ because only the changed part of a document is laid out again (see
 [04](04-layout-and-rendering-engine.md#only-what-changed)). `vello_cpu` uses several threads to draw.
 
 Other threads are used for what can take long outside of Kata: downloading a font, asking for the
-printers, printing, and waiting for programs that Kata starts.
+printers, printing, sending e-mail, and waiting for programs that Kata starts.
 
-Opening and saving run on the main thread, so the window waits for a very large file. Doing layout and
-files in the background is planned.
+Opening and saving run on the main thread. Reading and saving a file of 400 pages takes about half a
+second, and laying it out for the first time about a second. Doing this in the background is planned.
 
 ## Keeping work safe
 

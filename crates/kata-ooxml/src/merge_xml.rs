@@ -11,11 +11,12 @@ use crate::xml_tree::Node;
 pub(crate) const LEFT_OUT: &str = "KataLeftOut";
 pub(crate) const SOURCE_ID: &str = "rIdMailMergeSource";
 
-const KINDS: [(MergeKind, &str); 4] = [
+const KINDS: [(MergeKind, &str); 5] = [
     (MergeKind::Letters, "formLetters"),
     (MergeKind::Envelopes, "envelopes"),
     (MergeKind::Labels, "mailingLabels"),
     (MergeKind::Directory, "catalog"),
+    (MergeKind::Email, "email"),
 ];
 
 fn name_in_query(name: &str) -> String {
@@ -210,6 +211,11 @@ pub(crate) fn read(settings: &str, source: Option<&str>) -> Option<MergeSettings
                     }
                 }
             }
+            "addressFieldName" => out.mail_column = val.to_string(),
+            "mailSubject" => out.mail_subject = val.to_string(),
+            "mailAsAttachment" => out.mail_attached = !matches!(val, "0" | "false" | "off"),
+            // It goes with the kind.
+            "destination" if val == "email" => {}
             "dataType" | "connectString" | "dataSource" | "activeRecord" | "viewMergedData"
             | "linkToQuery" => {}
             _ => out.extras.push(node.outer.to_string()),
@@ -304,9 +310,30 @@ pub(crate) fn write(m: &MergeSettings, out: &mut String) {
             SOURCE_ID
         );
     }
-    for extra in &m.extras {
-        out.push_str(extra);
+    // The order of the elements is fixed; `checkErrors` is the only other one after these.
+    let is_last = |e: &&String| e.contains("checkErrors");
+    m.extras
+        .iter()
+        .filter(|e| !is_last(e))
+        .for_each(|e| out.push_str(e));
+    if m.kind == MergeKind::Email {
+        out.push_str(r#"<w:destination w:val="email"/>"#);
     }
+    if !m.mail_column.is_empty() {
+        let name = xml_escape(&m.mail_column);
+        let _ = write!(out, r#"<w:addressFieldName w:val="{name}"/>"#);
+    }
+    if !m.mail_subject.is_empty() {
+        let subject = xml_escape(&m.mail_subject);
+        let _ = write!(out, r#"<w:mailSubject w:val="{subject}"/>"#);
+    }
+    if m.mail_attached {
+        out.push_str("<w:mailAsAttachment/>");
+    }
+    m.extras
+        .iter()
+        .filter(is_last)
+        .for_each(|e| out.push_str(e));
     if !m.matches.is_empty() {
         out.push_str("<w:odso>");
         for (part, name) in &m.matches {

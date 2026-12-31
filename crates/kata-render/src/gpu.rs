@@ -47,7 +47,14 @@ impl GpuPageRenderer {
     /// to be a card are slower than Kata itself; they are taken only if `also_software` is set, and never on Windows.
     pub fn new(also_software: bool) -> Result<Self, RenderError> {
         let failed = |e: &dyn std::fmt::Display| RenderError::GpuInit(e.to_string());
-        let instance = wgpu::Instance::default();
+        // As in a finished program. Debug builds would also give each object a name, on which the
+        // Vulkan loader crashes now and then. `WGPU_DEBUG=1` and `WGPU_VALIDATION=1` switch it on.
+        let flags = wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+        let setup = wgpu::InstanceDescriptor {
+            flags,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        };
+        let instance = wgpu::Instance::new(setup.with_env());
         let wanted = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..wgpu::RequestAdapterOptions::default()

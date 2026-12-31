@@ -32,6 +32,10 @@ tests/golden_images/*.diff.png
 !/tests/corpus/pdf/*.pdf
 *.docx
 !/tests/corpus/docx/*.docx
+*.doc
+!/tests/corpus/doc/*.doc
+*.xlsx
+*.eml
 
 # Passwords, keys and certificates
 .env

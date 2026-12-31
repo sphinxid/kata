@@ -75,7 +75,16 @@ impl AppController {
     }
 
     /// What a graphic looks like as the bytes of a picture, for programs that do not draw it.
-    fn picture_of(&self, graphic: &Graphic, (w, h): (Twip, Twip)) -> Option<Vec<u8>> {
+    fn picture_of(&self, graphic: &Graphic, size: (Twip, Twip)) -> Option<Vec<u8>> {
+        kata_render::png_bytes(&self.image_of(graphic, size, 288.0)).ok()
+    }
+
+    pub(crate) fn image_of(
+        &self,
+        graphic: &Graphic,
+        (w, h): (Twip, Twip),
+        dpi: f32,
+    ) -> kata_render::RgbaImage {
         let rect = RectTwip::new(Twip::ZERO, Twip::ZERO, w, h);
         let page = PageDisplayList {
             page_index: 0,
@@ -84,8 +93,7 @@ impl AppController {
             commands: graphic_commands(graphic, &self.doc.theme, self.fonts(), rect),
         };
         let mut renderer = kata_render::CpuPageRenderer::new();
-        let image = renderer.render_page_to_rgba(&page, self.fonts(), 288.0);
-        kata_render::png_bytes(&image).ok()
+        renderer.render_page_to_rgba(&page, self.fonts(), dpi)
     }
 
     /// The same without a background. It comes from one picture on white and one on black.
@@ -219,7 +227,7 @@ impl AppController {
         };
         match command {
             ObjectCommand::FromFile => {}
-            ObjectCommand::Open if object.is_sheet() && Self::is_plain_sheet(&object) => {
+            ObjectCommand::Open if object.is_sheet() && Self::book_of(&object).is_ok() => {
                 self.open_form(FormKind::SheetObject);
             }
             ObjectCommand::Open | ObjectCommand::OpenElsewhere => {
@@ -250,13 +258,6 @@ impl AppController {
                 self.change_old_graphic(label, Graphic::Object(object), Some(size));
             }
         }
-    }
-
-    /// Whether a workbook has nothing but values, so that Kata can change it without losing
-    /// anything.
-    pub(crate) fn is_plain_sheet(object: &EmbeddedObject) -> bool {
-        kata_io::embed_sheet(&object.file_name, &object.cells)
-            .is_some_and(|new| new.data == object.data)
     }
 
     pub(crate) fn save_embedded(&mut self, path: &Path) -> bool {

@@ -28,6 +28,7 @@ fn line(
         let (font_id, glyph_id, advance) =
             fonts.measure_char_with_fallback(font, props.bold, props.italic, size, c);
         commands.push(DrawCommand::DrawGlyphRun {
+            scale: 100,
             font_id,
             font_size: size,
             origin_x: x,

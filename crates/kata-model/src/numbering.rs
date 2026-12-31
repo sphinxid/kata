@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kata_primitives::Twip;
 use serde::{Deserialize, Serialize};
@@ -314,10 +314,13 @@ impl NumberingRegistry {
 }
 
 /// Evaluates multi-level list counters in document order (`TC-STY-006`).
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListCounterEvaluator {
-    /// `(num_id) -> [counter per ilvl 0..9]`
+    /// Counters of each level by the definition of the list: lists that share it go on with the
+    /// numbers of each other.
     counters: BTreeMap<u32, [Option<u32>; 9]>,
+    /// Levels of lists that have started with a number of their own.
+    restarted: BTreeSet<(u32, u8)>,
 }
 
 impl ListCounterEvaluator {
@@ -336,7 +339,17 @@ impl ListCounterEvaluator {
         let lvl_idx = (list_ref.ilvl as usize).min(8);
         let lvl_def = abs.levels.get(&(lvl_idx as u8))?;
 
-        let state = self.counters.entry(list_ref.num_id).or_insert([None; 9]);
+        let state = self.counters.entry(inst.abstract_num_id);
+        let state = state.or_insert([None; 9]);
+
+        // The first item of a list with a start of its own begins there.
+        for level in 0..=lvl_idx as u8 {
+            if inst.start_overrides.contains_key(&level)
+                && self.restarted.insert((list_ref.num_id, level))
+            {
+                state[usize::from(level)..].fill(None);
+            }
+        }
 
         // Ensure any uninitialized ancestor levels start at their default/override start
         for (anc, slot) in state.iter_mut().enumerate().take(lvl_idx) {

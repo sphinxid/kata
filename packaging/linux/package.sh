@@ -27,8 +27,8 @@ cd "$REPO"
 install -Dm644 packaging/linux/kata.desktop "$ROOT/usr/share/applications/kata.desktop"
 install -Dm644 "packaging/linux/$ID.metainfo.xml" "$ROOT/usr/share/metainfo/$ID.metainfo.xml"
 install -Dm644 "packaging/linux/$ID.svg" "$ROOT/usr/share/icons/hicolor/scalable/apps/$ID.svg"
-install -Dm644 -t "$LICENSES" README.md LICENSE-MIT LICENSE-APACHE assets/fonts/LICENSES/LIBERATION-OFL.txt
-install -Dm644 crates/kata-ui/assets/icons/LICENSE-MIT "$LICENSES/LICENSE-ICONS"
+install -Dm644 -t "$LICENSES" README.md LICENSE-MIT LICENSE-APACHE assets/fonts/LICENSES/LIBERATION-OFL.txt \
+    crates/kata-review/assets/LICENSE-WORDNET
 mkdir -p "$(dirname "$RESULT")"
 
 # The libraries for windows and graphics are opened while Kata runs, so no tool finds them by itself.
@@ -48,7 +48,7 @@ Section: editors
 Priority: optional
 Homepage: https://github.com/sphinxid/kata
 Depends: $LINKED, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
-Recommends: libegl1, libwayland-egl1, libvulkan1, cups-client, xdg-utils
+Recommends: libegl1, libwayland-egl1, libvulkan1, cups-client, xdg-utils, curl
 Suggests: hunspell-en-us, espeak-ng
 Description: $SUMMARY
 CONTROL
@@ -57,7 +57,7 @@ CONTROL
     cat >"$LICENSES/copyright" <<COPYRIGHT
 Kata is licensed under MIT or Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
 The Liberation fonts inside are under the SIL Open Font License, see LIBERATION-OFL.txt.
-Most icons on the buttons are from WordCraft under MIT, see LICENSE-ICONS.
+The words of the thesaurus are from WordNet 3.0, see LICENSE-WORDNET.
 COPYRIGHT
     chmod 644 "$LICENSES/copyright"
     dpkg-deb --root-owner-group --build "$ROOT" "$RESULT"
@@ -71,10 +71,10 @@ Name: kata
 Version: $VERSION
 Release: 1
 Summary: $SUMMARY
-License: (MIT OR Apache-2.0) AND MIT AND OFL-1.1
+License: (MIT OR Apache-2.0) AND MIT AND OFL-1.1 AND LicenseRef-WordNet
 URL: https://github.com/sphinxid/kata
 Requires: libX11, libX11-xcb, libXcursor, libXi, libxkbcommon, libxkbcommon-x11, libwayland-client
-Recommends: libglvnd-egl, libwayland-egl, vulkan-loader, cups-client, xdg-utils
+Recommends: libglvnd-egl, libwayland-egl, vulkan-loader, cups-client, xdg-utils, curl
 Suggests: hunspell-en-US, espeak-ng
 
 %description

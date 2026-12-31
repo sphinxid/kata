@@ -1,10 +1,13 @@
 //! Converts the pictures in a PDF to JPEG or PNG.
+use std::collections::HashMap;
 use std::io::Cursor;
+use std::rc::Rc;
 
 use image::{DynamicImage, GrayImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use kata_primitives::Color;
 use lopdf::{Dictionary, Document as Pdf, Object, Stream};
 
+use super::functions::Function;
 use super::{MAX_STREAM, number};
 
 const MAX_PIXELS: u64 = 80_000_000;
@@ -22,6 +25,14 @@ pub(super) enum Space {
     Cmyk,
     /// Amount of ink: 1 is dark.
     Tint(usize),
+    /// Inks that a function turns into another space
+    Ink {
+        count: usize,
+        base: Box<Space>,
+        function: Rc<Function>,
+    },
+    /// The range of the two color axes
+    Lab([f64; 4]),
     Indexed {
         base: Box<Space>,
         table: Vec<u8>,
@@ -32,9 +43,9 @@ impl Space {
     pub fn components(&self) -> usize {
         match self {
             Self::Gray | Self::Indexed { .. } => 1,
-            Self::Rgb => 3,
+            Self::Rgb | Self::Lab(..) => 3,
             Self::Cmyk => 4,
-            Self::Tint(n) => *n,
+            Self::Tint(n) | Self::Ink { count: n, .. } => *n,
         }
     }
 
@@ -72,12 +83,21 @@ impl Space {
                     _ => None,
                 }
             }
-            b"Separation" => Some(Self::Tint(1)),
+            b"Separation" => Some(Self::ink(pdf, parts, 1, resources, depth)),
+            b"Lab" => {
+                let about = pdf.dereference(parts.get(1)?).ok()?.1.as_dict().ok()?;
+                let list = |key: &[u8]| -> Option<Vec<f64>> {
+                    let list = about.get_deref(key, pdf).ok()?.as_array().ok()?;
+                    Some(list.iter().filter_map(number).collect())
+                };
+                let range = list(b"Range").and_then(|v| v.try_into().ok());
+                Some(Self::Lab(range.unwrap_or([-100.0, 100.0, -100.0, 100.0])))
+            }
             b"DeviceN" => {
                 let names = pdf.dereference(parts.get(1)?).ok()?.1.as_array().ok()?;
                 (1..=8)
                     .contains(&names.len())
-                    .then_some(Self::Tint(names.len()))
+                    .then(|| Self::ink(pdf, parts, names.len(), resources, depth))
             }
             b"Indexed" | b"I" if depth < 4 => {
                 let base = Self::resolve(pdf, parts.get(1)?, resources, depth + 1)?;
@@ -100,7 +120,36 @@ impl Space {
         }
     }
 
-    /// `values` are in `0.0..=1.0`, except for the index of an indexed space.
+    /// The space of `count` inks. Without its function they are shown in gray.
+    fn ink(
+        pdf: &Pdf,
+        parts: &[Object],
+        count: usize,
+        resources: Option<&Dictionary>,
+        depth: u8,
+    ) -> Self {
+        let known = || {
+            let base = Self::resolve(pdf, parts.get(2)?, resources, depth + 1)?;
+            let function = Function::read(pdf, parts.get(3)?, 0)?;
+            (depth < 4 && !matches!(base, Self::Indexed { .. })).then(|| Self::Ink {
+                count,
+                base: Box::new(base),
+                function: Rc::new(function),
+            })
+        };
+        known().unwrap_or(Self::Tint(count))
+    }
+
+    /// What the values of a picture stand for that says nothing about them.
+    pub fn usual_range(&self, component: usize) -> (f64, f64) {
+        match (self, component) {
+            (Self::Lab(..), 0) => (0.0, 100.0),
+            (Self::Lab(r), n) => (r[(n * 2 - 2).min(2)], r[(n * 2 - 1).min(3)]),
+            _ => (0.0, 1.0),
+        }
+    }
+
+    /// `values` are in `0.0..=1.0`, except for the index of an indexed space and for Lab.
     pub fn to_rgb(&self, values: &[f64]) -> [u8; 3] {
         let v = |i: usize| values.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
         let byte = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -112,11 +161,46 @@ impl Space {
                 let ink = (0..*n).map(v).fold(0.0, f64::max);
                 [byte(1.0 - ink); 3]
             }
+            Self::Ink { base, function, .. } => base.to_rgb(&function.call(values)),
+            Self::Lab(range) => {
+                let raw = |i: usize| values.get(i).copied().unwrap_or(0.0);
+                let light = (raw(0).clamp(0.0, 100.0) + 16.0) / 116.0;
+                let a = raw(1).clamp(range[0], range[1].max(range[0])) / 500.0;
+                let b = raw(2).clamp(range[2], range[3].max(range[2])) / 200.0;
+                let back = |t: f64| {
+                    if t > 6.0 / 29.0 {
+                        t.powi(3)
+                    } else {
+                        (t - 4.0 / 29.0) * 108.0 / 841.0
+                    }
+                };
+                // As if the white of the paper were the white of the screen
+                let x = back(light + a) * 0.9505;
+                let y = back(light);
+                let z = back(light - b) * 1.089;
+                let bent = |v: f64| {
+                    if v > 0.003_130_8 {
+                        1.055 * v.powf(1.0 / 2.4) - 0.055
+                    } else {
+                        12.92 * v
+                    }
+                };
+                [
+                    3.2406 * x - 1.5372 * y - 0.4986 * z,
+                    -0.9689 * x + 1.8758 * y + 0.0415 * z,
+                    0.0557 * x - 0.204 * y + 1.057 * z,
+                ]
+                .map(|v| byte(bent(v)))
+            }
             Self::Indexed { base, table } => {
                 let n = base.components();
                 let index = values.first().copied().unwrap_or(0.0).max(0.0) as usize;
                 let entry: Vec<f64> = (0..n)
-                    .map(|i| f64::from(table.get(index * n + i).copied().unwrap_or(0)) / 255.0)
+                    .map(|i| {
+                        let share = f64::from(table.get(index * n + i).copied().unwrap_or(0));
+                        let (lo, hi) = base.usual_range(i);
+                        lo + share / 255.0 * (hi - lo)
+                    })
                     .collect();
                 base.to_rgb(&entry)
             }
@@ -349,16 +433,33 @@ fn to_rgb_image(
     let indexed = matches!(space, Space::Indexed { .. });
     let mut out = RgbImage::new(width, height);
     let mut values = vec![0.0; n];
+    // Some colors take long to work out, and most come up again and again.
+    let is_slow = matches!(space, Space::Ink { .. } | Space::Lab(_));
+    let mut known: HashMap<Vec<u32>, [u8; 3]> = HashMap::new();
+    let mut raws = vec![0; n];
     for (x, y, pixel) in out.enumerate_pixels_mut() {
+        for (c, raw) in raws.iter_mut().enumerate() {
+            *raw = samples.get(x, y, c);
+        }
+        if is_slow && let Some(color) = known.get(&raws) {
+            *pixel = Rgb(*color);
+            continue;
+        }
         for (c, value) in values.iter_mut().enumerate() {
-            let raw = f64::from(samples.get(x, y, c));
+            let raw = f64::from(raws[c]);
             *value = match (decode.get(2 * c), decode.get(2 * c + 1)) {
                 (Some(lo), Some(hi)) => lo + raw / max * (hi - lo),
                 _ if indexed => raw,
-                _ => raw / max,
+                _ => {
+                    let (lo, hi) = space.usual_range(c);
+                    lo + raw / max * (hi - lo)
+                }
             };
         }
         *pixel = Rgb(space.to_rgb(&values));
+        if is_slow && known.len() < 200_000 {
+            known.insert(raws.clone(), pixel.0);
+        }
     }
     Some(out)
 }
@@ -391,8 +492,17 @@ fn with_mask(pdf: &Pdf, mut picture: RgbaImage, mask: &Stream) -> RgbaImage {
         mask.get_plain_content_with_limit(MAX_STREAM)
             .ok()
             .and_then(|data| {
-                let decode: &[f64] = if stencil { &[1.0, 0.0] } else { &[] };
-                let rgb = to_rgb_image(&data, w, h, bits.clamp(1, 16), &Space::Gray, decode)?;
+                let own = mask.dict.get_deref(b"Decode", pdf);
+                let own = own.and_then(Object::as_array).ok();
+                let mut decode: Vec<f64> = own
+                    .map(|list| list.iter().filter_map(number).collect())
+                    .filter(|list: &Vec<f64>| list.len() == 2)
+                    .unwrap_or_else(|| vec![0.0, 1.0]);
+                // Black is where a stencil lets paint through.
+                if stencil {
+                    decode.reverse();
+                }
+                let rgb = to_rgb_image(&data, w, h, bits.clamp(1, 16), &Space::Gray, &decode)?;
                 Some(DynamicImage::ImageRgb8(rgb).to_luma8())
             })
     };

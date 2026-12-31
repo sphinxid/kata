@@ -29,6 +29,8 @@ pub enum SidePane {
     /// Tracked changes
     Changes,
     Checks(CheckKind),
+    /// The way through a mail merge
+    MergeSteps,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,9 +46,10 @@ pub enum PaneAction {
     ClearFormats,
     GoToRow(usize),
     SettleRow(usize, bool),
+    MergeStep(usize),
 }
 
-fn act(action: PaneAction) -> WidgetAction {
+pub(crate) fn act(action: PaneAction) -> WidgetAction {
     WidgetAction::Pane(Box::new(action))
 }
 
@@ -63,6 +66,7 @@ impl AppController {
         }
         let (total, row) = match self.side_pane {
             Some(SidePane::Styles) => (self.style_list(self.all_styles_in_pane).len(), STYLE_ROW),
+            Some(SidePane::MergeSteps) => (0, STYLE_ROW),
             _ => (self.clips.len(), CLIP_ROW),
         };
         PopupList {
@@ -107,6 +111,7 @@ impl AppController {
                 }
             }
             PaneAction::ClearClips => self.clips.clear(),
+            PaneAction::MergeStep(n) => self.go_to_merge_step(n),
             PaneAction::GoToRow(n) => self.go_to_pane_row(n),
             PaneAction::SettleRow(n, accept) => self.settle_pane_row(n, accept),
             PaneAction::ClearFormats => {
@@ -131,6 +136,7 @@ pub(crate) fn draw_side_pane(paint: &mut Paint<'_>, ctrl: &AppController, pane: 
     let title = match which {
         SidePane::Styles => "Styles",
         SidePane::Changes => "Revisions",
+        SidePane::MergeSteps => "Mail Merge",
         SidePane::Checks(CheckKind::Accessibility) => "Accessibility",
         SidePane::Checks(CheckKind::Compatibility) => "Compatibility",
         _ => "Clipboard",
@@ -141,6 +147,9 @@ pub(crate) fn draw_side_pane(paint: &mut Paint<'_>, ctrl: &AppController, pane: 
     let muted = pal.text_muted;
     paint.write((close.x + 6.0, close.y + 14.5), 12.0, true, muted, "x");
 
+    if which == SidePane::MergeSteps {
+        return crate::merge_steps::draw_merge_steps(paint, ctrl, pane);
+    }
     if matches!(which, SidePane::Changes | SidePane::Checks(_)) {
         return crate::review_panes::draw_review_pane(paint, ctrl, pane, which);
     }
